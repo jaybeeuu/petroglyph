@@ -163,6 +163,16 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
       }),
     );
     expect(legacyRow.Item).toBeUndefined();
+
+    // Connect establishes the connection only. Choosing which folder maps to
+    // which vault path is the user's own profile action, so nothing exists yet.
+    const profileRow = await vault.send(
+      new GetCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Key: { userId: "user-42", profileId: "default" },
+      }),
+    );
+    expect(profileRow.Item).toBeUndefined();
   }, 60_000);
 
   it("leaves a GitHub-shaped refresh-token row untouched even when its key collides", async () => {
