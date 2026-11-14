@@ -165,6 +165,34 @@ describe("buildFeed", () => {
     expect(decodeCursor(result.nextToken ?? "")).toEqual({ profileId: "p1", seq: 8 });
   });
 
+  it("projects the record's version onto the entry", async () => {
+    const { changeLog } = changeLogSpy([createChange()]);
+    const { objectStore } = presignSpy();
+
+    const result = await buildFeed({
+      changeLog,
+      index: indexSpy([createRecord({ eTag: '"{GUID},22"' })]),
+      objectStore,
+      profileId: "p1",
+    });
+
+    expect(result.files[0]).toMatchObject({ itemId: "item-1", eTag: '"{GUID},22"' });
+  });
+
+  it("omits the version when the record carries none", async () => {
+    const { changeLog } = changeLogSpy([createChange()]);
+    const { objectStore } = presignSpy();
+
+    const result = await buildFeed({
+      changeLog,
+      index: indexSpy([createRecord()]),
+      objectStore,
+      profileId: "p1",
+    });
+
+    expect(result.files[0]).not.toHaveProperty("eTag");
+  });
+
   it("echoes the caller's cursor when the log has nothing after it", async () => {
     const { changeLog, queries } = changeLogSpy([]);
     const { objectStore } = presignSpy();

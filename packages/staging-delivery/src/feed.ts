@@ -18,6 +18,11 @@ export interface FeedEntry {
   mimeType: string;
   s3PresignedUrl: string;
   createdAt: string;
+  /**
+   * The source item's version, so a reader can tell "changed" from "unchanged"
+   * without downloading. Absent when the staged record carries none.
+   */
+  eTag?: string;
 }
 
 export interface FeedResult {
@@ -152,6 +157,7 @@ async function entryFromRecord(
     mimeType: record.mimeType,
     s3PresignedUrl: await presign(record.s3Key, record.name, objectStore, presignTtlSeconds),
     createdAt: record.createdAt,
+    ...(record.eTag === undefined ? {} : { eTag: record.eTag }),
   };
 }
 
