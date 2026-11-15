@@ -2,6 +2,7 @@ import { GetCommand, PutCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib
 import { z } from "zod";
 import { tokenRecordSchema } from "./token-store.js";
 import type { TokenRecord, TokenStore } from "./token-store.js";
+import { consoleLogger, type Logger } from "../log.js";
 
 export { tokenRecordSchema };
 
@@ -34,8 +35,8 @@ export interface TokenStoreDocumentClient {
 export interface DynamoDBTokenStoreOptions {
   client: TokenStoreDocumentClient;
   tableName: string;
-  /** Where a vault row skipped by the sweep is reported; defaults to console.error. */
-  log?: (message: string) => void;
+  /** Where a vault row skipped by the sweep is reported; defaults to a WARN line. */
+  log?: Logger;
 }
 
 const CAS_FAILURE_NAME = "ConditionalCheckFailedException";
@@ -57,12 +58,12 @@ function isConditionalCheckFailure(error: unknown): boolean {
 export class DynamoDBTokenStore implements TokenStore {
   readonly #client: TokenStoreDocumentClient;
   readonly #tableName: string;
-  readonly #log: (message: string) => void;
+  readonly #log: Logger;
 
   constructor(options: DynamoDBTokenStoreOptions) {
     this.#client = options.client;
     this.#tableName = options.tableName;
-    this.#log = options.log ?? console.error;
+    this.#log = options.log ?? consoleLogger;
   }
 
   async read(userId: string, provider: string): Promise<TokenRecord | null> {
@@ -103,7 +104,7 @@ export class DynamoDBTokenStore implements TokenStore {
       for (const item of result.Items ?? []) {
         const connection = storedConnectionSchema.safeParse(item);
         if (!connection.success) {
-          this.#log(
+          this.#log.warn(
             `[ingest-onedrive] skipping malformed connection in token vault: ${describeConnection(item)}`,
           );
           continue;
