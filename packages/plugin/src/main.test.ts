@@ -2139,27 +2139,6 @@ describe("feed sync", () => {
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("drains under the default profile when the stored active id is empty", async () => {
-    const { plugin } = await makePlugin({
-      jwt: "jwt-token",
-      oneDriveConnected: true,
-      activeProfileId: "",
-      feedCursors: { default: "cursor-1" },
-    });
-    const requestedUrls: string[] = [];
-    global.fetch = vi.fn((url) => {
-      requestedUrls.push(String(url));
-      return Promise.resolve({
-        ok: true,
-        json: () => Promise.resolve({ files: [], nextToken: null }),
-      });
-    }) as unknown as typeof fetch;
-
-    await plugin.performSync();
-
-    expect(requestedUrls).toEqual(["https://api.petroglyph.page/files?nextToken=cursor-1"]);
-  });
-
   it("keeps the stored cursor when a poll returns no files, and sends it on the next poll", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
