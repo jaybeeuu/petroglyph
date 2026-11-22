@@ -368,6 +368,9 @@ importers:
       '@aws-sdk/client-dynamodb':
         specifier: ^3.1024.0
         version: 3.1024.0
+      '@aws-sdk/client-dynamodb-streams':
+        specifier: 3.1024.0
+        version: 3.1024.0
       '@types/jszip':
         specifier: ^3.4.1
         version: 3.4.1

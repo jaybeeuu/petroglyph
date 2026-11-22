@@ -155,14 +155,14 @@ function stubSyncFetch(profile: {
     },
   ];
   return vi.fn((url: string) => {
-    if (url.includes("/profiles")) {
-      return Promise.resolve({ ok: true, json: () => Promise.resolve(profiles) });
-    }
     if (url.includes("/files")) {
       return Promise.resolve({
         ok: true,
         json: () => Promise.resolve({ files: profile.files, nextToken: null }),
       });
+    }
+    if (url.includes("/profiles")) {
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(profiles) });
     }
     return Promise.resolve({
       ok: true,
@@ -228,7 +228,7 @@ function stubTriggerFetch(
 ): { files: string[] } {
   const files: string[] = [];
   global.fetch = vi.fn((url: string) => {
-    if (url.endsWith("/onedrive/sync-trigger")) return Promise.resolve(trigger);
+    if (url.endsWith("/sync-trigger")) return Promise.resolve(trigger);
     if (url.includes("/files")) files.push(url);
     return answer(url);
   }) as unknown as typeof fetch;
@@ -1195,14 +1195,17 @@ describe("syncNow", () => {
 
     await runSync(plugin);
 
-    expect(global.fetch).toHaveBeenCalledWith("https://api.petroglyph.page/onedrive/sync-trigger", {
-      method: "POST",
-      headers: { Authorization: "Bearer jwt-token" },
-    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      "https://api.petroglyph.page/profiles/profile-1/sync-trigger",
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer jwt-token" },
+      },
+    );
     const urls = (global.fetch as Mock).mock.calls.map(([url]) => url as string);
     expect(urls.slice(0, 2)).toEqual([
-      "https://api.petroglyph.page/onedrive/sync-trigger",
-      "https://api.petroglyph.page/files",
+      "https://api.petroglyph.page/profiles/profile-1/sync-trigger",
+      "https://api.petroglyph.page/profiles/profile-1/files",
     ]);
   });
 
@@ -1395,7 +1398,7 @@ describe("syncNow", () => {
     const files: string[] = [];
     let answerTrigger: (response: Response) => void = () => undefined;
     global.fetch = vi.fn((url: string) => {
-      if (url.endsWith("/onedrive/sync-trigger")) {
+      if (url.endsWith("/sync-trigger")) {
         return new Promise<Response>((resolve) => {
           answerTrigger = resolve;
         });
@@ -1428,7 +1431,7 @@ describe("syncNow", () => {
     const files: string[] = [];
     let answerDrain: (response: Response) => void = () => undefined;
     global.fetch = vi.fn((url: string) => {
-      if (url.endsWith("/onedrive/sync-trigger")) return Promise.resolve(queuedTrigger());
+      if (url.endsWith("/sync-trigger")) return Promise.resolve(queuedTrigger());
       if (url.includes("/files")) {
         files.push(url);
         return new Promise<Response>((resolve) => {
@@ -1597,7 +1600,7 @@ describe("syncNow", () => {
     });
     const files: string[] = [];
     global.fetch = vi.fn((url: string) => {
-      if (url.endsWith("/onedrive/sync-trigger")) return Promise.reject(new Error("offline"));
+      if (url.endsWith("/sync-trigger")) return Promise.reject(new Error("offline"));
       files.push(url);
       return Promise.resolve(jsonResponse(emptyFeed()));
     }) as unknown as typeof fetch;
@@ -1724,6 +1727,71 @@ describe("syncNow", () => {
 
     expect(Notice).toHaveBeenCalledWith("Sync failed: network or server error");
   });
+
+  it("stops without draining when the profile is deleted, so a deleted profile is never emptied", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+    });
+    const recorder = stubTriggerFetch(
+      statusResponse(410, {
+        error: { code: "profile_deleted", message: "This profile has been deleted." },
+      }),
+      () => Promise.resolve(jsonResponse(emptyFeed())),
+    );
+
+    await plugin.syncNow();
+
+    expect(Notice).toHaveBeenCalledWith("Sync stopped: this profile was deleted");
+    expect(recorder.files).toEqual([]);
+  });
+
+  it("stops on a 410, keeps the stored cursor and says the profile was deleted", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      feedCursors: { "profile-1": "cursor-1" },
+    });
+    let feedRequests = 0;
+    stubTriggerFetch(queuedTrigger(), (url) => {
+      if (!url.includes("/files")) return Promise.resolve(bytesResponse());
+      feedRequests += 1;
+      return Promise.resolve(failureResponse(410));
+    });
+
+    await plugin.syncNow();
+
+    // A deleted profile is not an empty one: the drain stops, says why, and
+    // leaves the cursor where it was so nothing already written is forgotten.
+    expect(Notice).toHaveBeenCalledWith("Sync stopped: this profile was deleted");
+    expect(feedRequests).toBe(1);
+    expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
+  });
+
+  it("keeps the stored cursor when a rejected cursor is followed by a 410", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      feedCursors: { "profile-1": "stale-cursor" },
+    });
+    let feedRequests = 0;
+    stubTriggerFetch(queuedTrigger(), (url) => {
+      if (!url.includes("/files")) return Promise.resolve(bytesResponse());
+      feedRequests += 1;
+      return Promise.resolve(failureResponse(feedRequests === 1 ? 400 : 410));
+    });
+
+    await plugin.syncNow();
+
+    // The 400 only drops the cursor from the next request. The profile turned
+    // out to be deleted, so the stored cursor is still the one already written.
+    expect(Notice).toHaveBeenCalledWith("Sync stopped: this profile was deleted");
+    expect(feedRequests).toBe(2);
+    expect(plugin.data.feedCursors?.["profile-1"]).toBe("stale-cursor");
+  });
 });
 
 describe("feed sync", () => {
@@ -1763,6 +1831,25 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("requests nothing and keeps the stored cursor when no profile is known", async () => {
+    const { plugin } = await makePlugin({
+      activeProfileId: "",
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedCursors: { "profile-1": "cursor-1" },
+    });
+    global.fetch = vi.fn(() =>
+      Promise.resolve(jsonResponse(emptyFeed())),
+    ) as unknown as typeof fetch;
+
+    await plugin.performSync();
+
+    // Profile ids are UUIDs, so there is no id to fall back to: a request for
+    // "default" would answer 404 on every interval, so no request is made.
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
   });
 
   it("writes each feed file into the vault under its relative path", async () => {
@@ -1998,7 +2085,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/files?nextToken=page-2-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=page-2-cursor",
       expect.anything(),
     );
     expect(mockVault.adapter.writeBinary).toHaveBeenCalledTimes(2);
@@ -2019,7 +2106,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/files?nextToken=after-p2",
+      "https://api.petroglyph.page/profiles/p2/files?nextToken=after-p2",
       expect.anything(),
     );
   });
@@ -2079,8 +2166,8 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      "https://api.petroglyph.page/files?nextToken=stale-cursor",
-      "https://api.petroglyph.page/files",
+      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=stale-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files",
     ]);
     expect(mockVault.adapter.writeBinary).toHaveBeenCalledWith(
       "handwritten/note.pdf",
@@ -2122,8 +2209,8 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      `https://api.petroglyph.page/files?nextToken=${legacyCursor}`,
-      "https://api.petroglyph.page/files",
+      `https://api.petroglyph.page/profiles/profile-1/files?nextToken=${legacyCursor}`,
+      "https://api.petroglyph.page/profiles/profile-1/files",
     ]);
     expect(plugin.data.feedCursors?.["profile-1"]).toBeUndefined();
   });
@@ -2167,8 +2254,8 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      "https://api.petroglyph.page/files?nextToken=old-cursor",
-      "https://api.petroglyph.page/files?nextToken=old-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=old-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=old-cursor",
     ]);
   });
 
@@ -2562,7 +2649,7 @@ describe("failed downloads", () => {
 
     await plugin.performSync();
 
-    expect(filesRequests).toEqual(["https://api.petroglyph.page/files"]);
+    expect(filesRequests).toEqual(["https://api.petroglyph.page/profiles/profile-1/files"]);
     expect(plugin.data.feedCursors?.["profile-1"]).toBeUndefined();
   });
 
@@ -3510,7 +3597,10 @@ describe("diagnostics log", () => {
     });
 
     global.fetch = vi.fn((url) => {
-      if (typeof url === "string" && url.startsWith("https://api.petroglyph.page/files")) {
+      if (
+        typeof url === "string" &&
+        url.startsWith("https://api.petroglyph.page/profiles/profile-1/files")
+      ) {
         return Promise.resolve({
           ok: true,
           json: () =>

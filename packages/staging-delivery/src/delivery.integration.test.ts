@@ -38,7 +38,7 @@ interface FeedBody {
   nextToken: string | null;
 }
 
-describe("delivery surface /files against LocalStack S3 + DDB", () => {
+describe("delivery surface /profiles/{id}/files against LocalStack S3 + DDB", () => {
   let container: StartedTestContainer;
   let index: StagedIndexStore;
   let changeLog: StagedChangeLog;
@@ -59,7 +59,12 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
         index,
         changeLog,
         objectStore,
-        listProfiles: () => Promise.resolve([{ ...profile, profileId }]),
+        readProfile: (userId, requestedId) =>
+          Promise.resolve(
+            userId === profile.userId && requestedId === profileId
+              ? { ...profile, profileId }
+              : null,
+          ),
       }),
     );
     return scoped;
@@ -111,13 +116,16 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
 
   async function fetchPage(
     target: Hono<{ Variables: FilesRouterVariables }>,
+    profileId: string,
     nextToken: string | null,
     limit?: number,
   ): Promise<FeedBody> {
     const params = [limit === undefined ? "" : `limit=${String(limit)}`];
     if (nextToken !== null) params.push(`nextToken=${encodeURIComponent(nextToken)}`);
     const query = params.filter((part) => part !== "").join("&");
-    const response = await target.request(`/files${query === "" ? "" : `?${query}`}`);
+    const response = await target.request(
+      `/profiles/${profileId}/files${query === "" ? "" : `?${query}`}`,
+    );
     expect(response.status).toBe(200);
     return (await response.json()) as FeedBody;
   }
@@ -198,7 +206,7 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
       s3Key,
     });
 
-    const feed = await fetchPage(target, null);
+    const feed = await fetchPage(target, "p-download", null);
     expect(feed.files).toHaveLength(1);
     expect(feed.files[0]?.itemId).toBe("item-1");
 
@@ -225,15 +233,15 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     const target = appFor("p-deleted");
     await stage({ profileId: "p-deleted", itemId: "item-1", eTag: "etag-1" });
 
-    const feed = await fetchPage(target, null);
+    const feed = await fetchPage(target, "p-deleted", null);
     expect(feed.files).toHaveLength(1);
 
     await index.remove("p-deleted", "item-1");
 
-    const afterDelete = await fetchPage(target, null);
+    const afterDelete = await fetchPage(target, "p-deleted", null);
     expect(afterDelete.files).toEqual([]);
 
-    const download = await target.request("/files/item-1");
+    const download = await target.request("/profiles/p-deleted/files/item-1");
     expect(download.status).toBe(404);
   }, 30_000);
 
@@ -247,8 +255,8 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
       relativePath: "inbox",
     });
 
-    expect((await target.request("/files/item-9")).status).toBe(404);
-    const feed = await fetchPage(target, null);
+    expect((await target.request("/profiles/p-m5/files/item-9")).status).toBe(404);
+    const feed = await fetchPage(target, "p-m5", null);
     expect(feed.files).toEqual([]);
   }, 30_000);
 
@@ -256,17 +264,17 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     const target = appFor("p-restage");
     await stage({ profileId: "p-restage", itemId: "item-1", eTag: "etag-1" });
 
-    const first = await fetchPage(target, null, 1);
+    const first = await fetchPage(target, "p-restage", null, 1);
     expect(first.files.map((file) => file.itemId)).toEqual(["item-1"]);
     if (first.nextToken === null) throw new Error("expected a cursor after the first page");
 
     await stage({ profileId: "p-restage", itemId: "item-1", eTag: "etag-2" });
 
-    const second = await fetchPage(target, first.nextToken, 1);
+    const second = await fetchPage(target, "p-restage", first.nextToken, 1);
     expect(second.files.map((file) => file.itemId)).toEqual(["item-1"]);
     expect(second.files[0]?.name).toBe("a.pdf");
 
-    const caughtUp = await fetchPage(target, second.nextToken, 1);
+    const caughtUp = await fetchPage(target, "p-restage", second.nextToken, 1);
     expect(caughtUp.files).toEqual([]);
     expect(caughtUp.nextToken).toBe(second.nextToken);
   }, 30_000);
@@ -276,7 +284,7 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     await stage({ profileId: "p-order", itemId: "item-9", eTag: "etag-1", name: "nine.pdf" });
     await stage({ profileId: "p-order", itemId: "item-10", eTag: "etag-1", name: "ten.pdf" });
 
-    const feed = await fetchPage(target, null);
+    const feed = await fetchPage(target, "p-order", null);
 
     expect(feed.files.map((file) => file.itemId)).toEqual(["item-9", "item-10"]);
   }, 30_000);
@@ -285,7 +293,7 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     const target = appFor("p-empty-page");
     await stage({ profileId: "p-empty-page", itemId: "item-1", eTag: "etag-1" });
 
-    const first = await fetchPage(target, null, 1);
+    const first = await fetchPage(target, "p-empty-page", null, 1);
     expect(first.files.map((file) => file.itemId)).toEqual(["item-1"]);
     if (first.nextToken === null) throw new Error("expected a cursor after the first page");
 
@@ -294,13 +302,13 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     // cursor side of that property: an empty page echoes the same cursor and
     // the next logged change resumes from it. It does not delete delta state or
     // run the adapter.
-    const emptyPage = await fetchPage(target, first.nextToken, 1);
+    const emptyPage = await fetchPage(target, "p-empty-page", first.nextToken, 1);
     expect(emptyPage.files).toEqual([]);
     expect(emptyPage.nextToken).toBe(first.nextToken);
 
     // The same cursor resumes the next real change.
     await stage({ profileId: "p-empty-page", itemId: "item-1", eTag: "etag-2" });
-    const resumed = await fetchPage(target, first.nextToken, 1);
+    const resumed = await fetchPage(target, "p-empty-page", first.nextToken, 1);
     expect(resumed.files.map((file) => file.itemId)).toEqual(["item-1"]);
   }, 30_000);
 
@@ -319,8 +327,8 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     });
     await index.remove("p-delete", "item-1");
 
-    const first = await fetchPage(target, null, 1);
-    const second = await fetchPage(target, first.nextToken, 1);
+    const first = await fetchPage(target, "p-delete", null, 1);
+    const second = await fetchPage(target, "p-delete", first.nextToken, 1);
 
     expect(second.files).toEqual([]);
     expect(second.nextToken).not.toBeNull();

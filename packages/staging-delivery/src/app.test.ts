@@ -185,8 +185,13 @@ function buildApp(options: {
   objectStore: StagedObjectStore;
   /** Only the tests that assert feed contents stage changes; the rest read an empty log. */
   changeLog?: MemoryChangeLog;
-}): { app: Hono<{ Variables: FilesRouterVariables }>; listProfiles: ReturnType<typeof vi.fn> } {
-  const listProfiles = vi.fn().mockResolvedValue(options.profiles.map((p) => ({ ...p })));
+}): { app: Hono<{ Variables: FilesRouterVariables }>; readProfile: ReturnType<typeof vi.fn> } {
+  const readProfile = vi.fn((userId: string, profileId: string) => {
+    const found = options.profiles.find(
+      (candidate) => candidate.userId === userId && candidate.profileId === profileId,
+    );
+    return Promise.resolve(found === undefined ? null : { ...found });
+  });
   const changeLog = options.changeLog ?? new MemoryChangeLog();
   const app = new Hono<{ Variables: FilesRouterVariables }>();
   app.use("*", async (c, next) => {
@@ -199,13 +204,13 @@ function buildApp(options: {
       index: options.index,
       changeLog,
       objectStore: options.objectStore,
-      listProfiles,
+      readProfile,
     }),
   );
-  return { app, listProfiles };
+  return { app, readProfile };
 }
 
-describe("GET /files feed", () => {
+describe("GET /profiles/:id/files feed", () => {
   it("answers 500 instead of a page that violates the contract the operation declares", async () => {
     const index = new MemoryIndex();
     const changeLog = new MemoryChangeLog();
@@ -219,78 +224,102 @@ describe("GET /files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files");
+    const res = await app.request("/profiles/p1/files");
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ error: { code: "response_contract_mismatch" } });
   });
 
-  it("returns an empty feed when the user has no active profile (M8 read-back)", async () => {
-    const { app } = buildApp({
-      profiles: [profile({ active: false })],
-      index: new MemoryIndex(),
-      objectStore: objectStoreSpy().objectStore,
-    });
-
-    const res = await app.request("/files");
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ files: [], nextToken: null });
-  });
-
-  it("returns an empty feed when the active profile is not sync-enabled (M8, read-only)", async () => {
+  it("serves the profile named in the path, not a profile found by a flag", async () => {
     const index = new MemoryIndex();
     const changeLog = new MemoryChangeLog();
-    await stageItem(index, changeLog, { itemId: "item-1" });
-    const { app, listProfiles } = buildApp({
-      profiles: [Object.freeze(profile({ enabled: false }))],
+    await stageItem(index, changeLog, { itemId: "item-1", profileId: "p1" });
+    await stageItem(index, changeLog, { itemId: "item-2", profileId: "p2" });
+    const { app, readProfile } = buildApp({
+      profiles: [profile({ profileId: "p1" }), profile({ profileId: "p2" })],
       index,
       changeLog,
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files");
+    const res = await app.request("/profiles/p2/files");
+    const body = (await res.json()) as { files: { itemId: string }[] };
+
+    expect(res.status).toBe(200);
+    expect(body.files.map((file) => file.itemId)).toEqual(["item-2"]);
+    expect(readProfile).toHaveBeenCalledWith("user-1", "p2");
+  });
+
+  it("answers 404 for a profile the caller does not own, and lists nothing from any other", async () => {
+    const index = new MemoryIndex();
+    const changeLog = new MemoryChangeLog();
+    await stageItem(index, changeLog, { itemId: "item-1" });
+    const { app } = buildApp({
+      profiles: [profile()],
+      index,
+      changeLog,
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    const res = await app.request("/profiles/unknown-profile/files");
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Profile not found" });
+  });
+
+  it("answers 410 with a branchable code once the profile is soft-deleted", async () => {
+    const index = new MemoryIndex();
+    const changeLog = new MemoryChangeLog();
+    await stageItem(index, changeLog, { itemId: "item-1" });
+    const { app } = buildApp({
+      profiles: [profile({ deletedAt: "2026-11-21T00:00:00.000Z" })],
+      index,
+      changeLog,
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    const res = await app.request("/profiles/p1/files");
+
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ error: { code: "profile_deleted" } });
+  });
+
+  it("answers 410 for a deleted profile before it validates the query", async () => {
+    const index = new MemoryIndex();
+    const changeLog = new MemoryChangeLog();
+    await stageItem(index, changeLog, { itemId: "item-1" });
+    const { app } = buildApp({
+      profiles: [profile({ deletedAt: "2026-11-21T00:00:00.000Z" })],
+      index,
+      changeLog,
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    const badLimit = await app.request("/profiles/p1/files?limit=0");
+    const emptyCursor = await app.request("/profiles/p1/files?nextToken=");
+
+    // The profile answers first: a 400 for the query would let the client clear
+    // and persist its cursor before it ever reads the 410 that stops it.
+    expect(badLimit.status).toBe(410);
+    expect(emptyCursor.status).toBe(410);
+  });
+
+  it("serves an empty feed when the named profile is disabled", async () => {
+    const index = new MemoryIndex();
+    const changeLog = new MemoryChangeLog();
+    await stageItem(index, changeLog, { itemId: "item-1" });
+    const { app } = buildApp({
+      profiles: [profile({ enabled: false })],
+      index,
+      changeLog,
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    const res = await app.request("/profiles/p1/files");
+
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ files: [], nextToken: null });
     // READ-ONLY: the change log was read back as-is; the profile was never written.
     expect(changeLog.changes).toHaveLength(1);
-    expect(listProfiles).toHaveBeenCalledWith("user-1");
-  });
-
-  it("returns an empty feed when no profile is both active and sync-enabled", async () => {
-    const index = new MemoryIndex();
-    const changeLog = new MemoryChangeLog();
-    await stageItem(index, changeLog, { itemId: "item-1" });
-    const { app } = buildApp({
-      // Neither candidate qualifies: the first is disabled, the second is inactive.
-      profiles: [
-        profile({ profileId: "p1", enabled: false }),
-        profile({ profileId: "p2", active: false }),
-      ],
-      index,
-      changeLog,
-      objectStore: objectStoreSpy().objectStore,
-    });
-
-    const res = await app.request("/files");
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ files: [], nextToken: null });
-  });
-
-  it("serves the active+enabled profile when an earlier active profile is disabled", async () => {
-    const index = new MemoryIndex();
-    const changeLog = new MemoryChangeLog();
-    await stageItem(index, changeLog, { itemId: "item-1", profileId: "p2" });
-    const { app } = buildApp({
-      // Listed first, so a scan-order-dependent pick would blank the feed.
-      profiles: [profile({ profileId: "p1", enabled: false }), profile({ profileId: "p2" })],
-      index,
-      changeLog,
-      objectStore: objectStoreSpy().objectStore,
-    });
-
-    const res = await app.request("/files");
-    const body = (await res.json()) as { files: { itemId: string }[]; nextToken: string | null };
-    expect(res.status).toBe(200);
-    expect(body.files.map((file) => file.itemId)).toEqual(["item-1"]);
   });
 
   it("serves the change log in seq order with cursor paging (M1, M7 monitor semantics)", async () => {
@@ -305,7 +334,7 @@ describe("GET /files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files?limit=1");
+    const res = await app.request("/profiles/p1/files?limit=1");
     const body = (await res.json()) as { files: { itemId: string }[]; nextToken: string | null };
     expect(res.status).toBe(200);
     // Appended first, served first — the order is the log's, not itemId's.
@@ -315,7 +344,7 @@ describe("GET /files feed", () => {
     // A change logged after this page is served on the next one.
     await stageItem(index, changeLog, { itemId: "item-3", name: "c.pdf" });
     const next = await app.request(
-      `/files?nextToken=${encodeURIComponent(body.nextToken ?? "")}&limit=2`,
+      `/profiles/p1/files?nextToken=${encodeURIComponent(body.nextToken ?? "")}&limit=2`,
     );
     const nextBody = (await next.json()) as {
       files: { itemId: string }[];
@@ -337,7 +366,7 @@ describe("GET /files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const first = await app.request("/files?limit=2");
+    const first = await app.request("/profiles/p1/files?limit=2");
     const firstBody = (await first.json()) as {
       files: { itemId: string }[];
       nextToken: string | null;
@@ -345,7 +374,9 @@ describe("GET /files feed", () => {
     const cursor = firstBody.nextToken;
     if (cursor === null) throw new Error("expected the first page to offer a next page");
 
-    const second = await app.request(`/files?limit=2&nextToken=${encodeURIComponent(cursor)}`);
+    const second = await app.request(
+      `/profiles/p1/files?limit=2&nextToken=${encodeURIComponent(cursor)}`,
+    );
     const secondBody = (await second.json()) as {
       files: { itemId: string }[];
       nextToken: string | null;
@@ -357,7 +388,7 @@ describe("GET /files feed", () => {
     // The third page echoes the cursor it was given when the log is caught up, so
     // a polling client keeps its position.
     const third = await app.request(
-      `/files?limit=2&nextToken=${encodeURIComponent(secondBody.nextToken ?? "")}`,
+      `/profiles/p1/files?limit=2&nextToken=${encodeURIComponent(secondBody.nextToken ?? "")}`,
     );
     expect(await third.json()).toEqual({ files: [], nextToken: secondBody.nextToken });
   });
@@ -375,7 +406,7 @@ describe("GET /files feed", () => {
 
     // `after` is the name this surface used to take: it must be loud now, not stripped.
     const cursor = encodeFeedCursor({ profileId: "p1", seq: 1 });
-    const res = await app.request(`/files?after=${encodeURIComponent(cursor)}`);
+    const res = await app.request(`/profiles/p1/files?after=${encodeURIComponent(cursor)}`);
 
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
@@ -398,7 +429,7 @@ describe("GET /files feed", () => {
       "utf8",
     ).toString("base64url");
 
-    const res = await app.request(`/files?nextToken=${encodeURIComponent(legacy)}`);
+    const res = await app.request(`/profiles/p1/files?nextToken=${encodeURIComponent(legacy)}`);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid files cursor" });
   });
@@ -412,7 +443,9 @@ describe("GET /files feed", () => {
 
     for (const seq of [0, 10 ** 20]) {
       const outOfRange = encodeFeedCursor({ profileId: "p1", seq });
-      const res = await app.request(`/files?nextToken=${encodeURIComponent(outOfRange)}`);
+      const res = await app.request(
+        `/profiles/p1/files?nextToken=${encodeURIComponent(outOfRange)}`,
+      );
 
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: "Invalid files cursor" });
@@ -427,20 +460,22 @@ describe("GET /files feed", () => {
     });
 
     const foreign = encodeFeedCursor({ profileId: "p9", seq: 1 });
-    const res = await app.request(`/files?nextToken=${encodeURIComponent(foreign)}`);
+    const res = await app.request(`/profiles/p1/files?nextToken=${encodeURIComponent(foreign)}`);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid files cursor" });
   });
 
-  it("rejects a cursor pinned to a non-active owned profile (active-profile scoping)", async () => {
+  it("rejects a cursor bound to a profile other than the one in the path", async () => {
     const { app } = buildApp({
       profiles: [profile(), profile({ profileId: "p2", active: false })],
       index: new MemoryIndex(),
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const nonActive = encodeFeedCursor({ profileId: "p2", seq: 1 });
-    const res = await app.request(`/files?nextToken=${encodeURIComponent(nonActive)}`);
+    const otherProfile = encodeFeedCursor({ profileId: "p2", seq: 1 });
+    const res = await app.request(
+      `/profiles/p1/files?nextToken=${encodeURIComponent(otherProfile)}`,
+    );
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid files cursor" });
   });
@@ -452,7 +487,7 @@ describe("GET /files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files?limit=0");
+    const res = await app.request("/profiles/p1/files?limit=0");
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       error: "Invalid files query: limit must be an integer between 1 and 100",
@@ -466,7 +501,7 @@ describe("GET /files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files?nextToken=");
+    const res = await app.request("/profiles/p1/files?nextToken=");
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       error: "Invalid files query: nextToken must be a non-empty string",
@@ -480,21 +515,21 @@ describe("GET /files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    expect((await app.request("/files?nextToken=not-a-cursor")).status).toBe(400);
-    expect((await app.request("/files?limit=0")).status).toBe(400);
-    expect((await app.request("/files?limit=101")).status).toBe(400);
-    expect((await app.request("/files?limit=abc")).status).toBe(400);
+    expect((await app.request("/profiles/p1/files?nextToken=not-a-cursor")).status).toBe(400);
+    expect((await app.request("/profiles/p1/files?limit=0")).status).toBe(400);
+    expect((await app.request("/profiles/p1/files?limit=101")).status).toBe(400);
+    expect((await app.request("/profiles/p1/files?limit=abc")).status).toBe(400);
   });
 });
 
-describe("GET /files/:itemId download", () => {
+describe("GET /profiles/:id/files/:itemId download", () => {
   it("resolves an owned staged record to a presigned entry (M5)", async () => {
     const index = new MemoryIndex();
     index.put(stagedRecord);
     const { objectStore, presigned } = objectStoreSpy();
     const { app } = buildApp({ profiles: [profile()], index, objectStore });
 
-    const res = await app.request("/files/item-1");
+    const res = await app.request("/profiles/p1/files/item-1");
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
       itemId: "item-1",
@@ -513,7 +548,7 @@ describe("GET /files/:itemId download", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files/item-1");
+    const res = await app.request("/profiles/p1/files/item-1");
     expect(res.status).toBe(404);
   });
 
@@ -526,29 +561,55 @@ describe("GET /files/:itemId download", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    expect((await app.request("/files/missing-item")).status).toBe(404);
+    expect((await app.request("/profiles/p1/files/missing-item")).status).toBe(404);
 
     await index.remove("p1", "item-1");
-    expect((await app.request("/files/item-1")).status).toBe(404);
+    expect((await app.request("/profiles/p1/files/item-1")).status).toBe(404);
 
     const noProfiles = buildApp({ profiles: [], index, objectStore: objectStoreSpy().objectStore });
-    expect((await noProfiles.app.request("/files/item-1")).status).toBe(404);
+    expect((await noProfiles.app.request("/profiles/p1/files/item-1")).status).toBe(404);
   });
 
-  it("returns 404 when the record is under a non-active owned profile (active-profile scoping)", async () => {
+  it("answers 404 for a record another profile owns, or one that is gone", async () => {
     const index = new MemoryIndex();
     index.put({ ...stagedRecord, profileId: "p2" });
     const { app } = buildApp({
-      profiles: [profile(), profile({ profileId: "p2", active: false })],
+      profiles: [profile()],
       index,
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files/item-1");
+    expect((await app.request("/profiles/p1/files/item-1")).status).toBe(404);
+  });
+
+  it("answers 404 for a profile the caller does not own", async () => {
+    const index = new MemoryIndex();
+    index.put(stagedRecord);
+    const { app } = buildApp({
+      profiles: [profile()],
+      index,
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    const res = await app.request("/profiles/unknown-profile/files/item-1");
     expect(res.status).toBe(404);
   });
 
-  it("returns 404 when the active profile is not sync-enabled (consistent with the feed gate)", async () => {
+  it("answers 410 once the profile is soft-deleted", async () => {
+    const index = new MemoryIndex();
+    index.put(stagedRecord);
+    const { app } = buildApp({
+      profiles: [profile({ deletedAt: "2026-11-21T00:00:00.000Z" })],
+      index,
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    const res = await app.request("/profiles/p1/files/item-1");
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ error: { code: "profile_deleted" } });
+  });
+
+  it("returns 404 when the named profile is not sync-enabled (consistent with the feed gate)", async () => {
     const index = new MemoryIndex();
     index.put(stagedRecord);
     const { app } = buildApp({
@@ -557,24 +618,22 @@ describe("GET /files/:itemId download", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/files/item-1");
+    const res = await app.request("/profiles/p1/files/item-1");
     expect(res.status).toBe(404);
   });
 
-  it("resolves the item under the active profile when owned profiles share an itemId", async () => {
+  it("resolves the item under the profile named in the path when owned profiles share an itemId", async () => {
     const index = new MemoryIndex();
     index.put({ ...stagedRecord, profileId: "p2", s3Key: "staging/v1/p2/notes/a.pdf" });
     index.put({ ...stagedRecord, profileId: "p1", s3Key: "staging/v1/p1/notes/a.pdf" });
     const { objectStore, presigned } = objectStoreSpy();
     const { app } = buildApp({
-      // Non-active profile listed first: resolution must follow the active
-      // profile, not profile order.
-      profiles: [profile({ profileId: "p2", active: false }), profile()],
+      profiles: [profile({ profileId: "p2" }), profile()],
       index,
       objectStore,
     });
 
-    const res = await app.request("/files/item-1");
+    const res = await app.request("/profiles/p1/files/item-1");
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
       s3PresignedUrl: "https://presigned.example/staging/v1/p1/notes/a.pdf",
