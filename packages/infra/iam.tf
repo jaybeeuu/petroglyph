@@ -93,7 +93,6 @@ resource "aws_iam_role_policy" "petroglyph_api_policy" {
           "${local.ssm_parameter_arn_prefix}/github/*",
           "${local.ssm_parameter_arn_prefix}/jwt/*",
           "${local.ssm_parameter_arn_prefix}/onedrive/*",
-          "${local.ssm_parameter_arn_prefix}/config/*",
         ]
       },
       {
@@ -141,7 +140,6 @@ resource "aws_iam_role_policy" "petroglyph_ingest_onedrive_policy" {
         Action = "ssm:GetParameter"
         Resource = [
           "${local.ssm_parameter_arn_prefix}/onedrive/*",
-          "${local.ssm_parameter_arn_prefix}/graph/*",
         ]
       },
       {
@@ -201,7 +199,6 @@ resource "aws_iam_role_policy" "petroglyph_processor_policy" {
         Effect = "Allow"
         Action = [
           "ssm:GetParameter",
-          "ssm:PutParameter",
         ]
         Resource = "${local.ssm_parameter_arn_prefix}/onedrive/*"
       },
@@ -347,7 +344,6 @@ resource "aws_iam_role_policy" "petroglyph_sync_worker_policy" {
         Effect = "Allow"
         Action = [
           "ssm:GetParameter",
-          "ssm:PutParameter",
         ]
         Resource = "${local.ssm_parameter_arn_prefix}/onedrive/*"
       },
