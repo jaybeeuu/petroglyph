@@ -20,14 +20,33 @@ import { z } from "zod";
  * - `failed` keeps whatever the failed attempt left behind, which may be
  *   nothing more than the root the row was written for.
  */
-export const subscriptionRegistryItemSchema = z.discriminatedUnion("subscriptionState", [
-  z.object({
+/**
+ * The provider a row records. The partition key is `(profileId, provider)`, so
+ * a value this enum does not name would sit in a partition the renewer's
+ * per-provider query never reads. Only `onedrive` is a real provider today.
+ */
+export const subscriptionProviderSchema = z.enum(["onedrive"]);
+
+/**
+ * The fields every state carries: the key and the folder that key walks.
+ *
+ * Each state below extends this object, and `.extend()` keeps the strict policy.
+ * The policy matters because every registry write is conditional on the value
+ * read: a silently stripped key would delete an attribute a later field adds.
+ */
+const registryRowBaseSchema = z
+  .object({
     profileId: z.string().min(1),
-    provider: z.string().min(1),
+    provider: subscriptionProviderSchema,
     /** The profile's source root, its `sourceFolderPath`; a root change rewrites this row. */
     root: z.string().min(1),
     /** The Graph drive-item id of that root, so a recreate addresses the folder without a profile read. */
     folderItemId: z.string().min(1),
+  })
+  .strict();
+
+export const subscriptionRegistryItemSchema = z.discriminatedUnion("subscriptionState", [
+  registryRowBaseSchema.extend({
     subscriptionState: z.literal("pending"),
     subscriptionId: z.string().min(1).optional(),
     deltaLink: z.string().min(1).optional(),
@@ -36,13 +55,7 @@ export const subscriptionRegistryItemSchema = z.discriminatedUnion("subscription
     /** Epoch seconds, which is the type the `expiry` index sorts and ranges over. */
     expiry: z.number().int().positive().optional(),
   }),
-  z.object({
-    profileId: z.string().min(1),
-    provider: z.string().min(1),
-    /** The profile's source root, its `sourceFolderPath`; a root change rewrites this row. */
-    root: z.string().min(1),
-    /** The Graph drive-item id of that root, so a recreate addresses the folder without a profile read. */
-    folderItemId: z.string().min(1),
+  registryRowBaseSchema.extend({
     subscriptionState: z.literal("active"),
     subscriptionId: z.string().min(1),
     deltaLink: z.string().min(1).optional(),
@@ -51,13 +64,7 @@ export const subscriptionRegistryItemSchema = z.discriminatedUnion("subscription
     /** Epoch seconds, which is the type the `expiry` index sorts and ranges over. */
     expiry: z.number().int().positive(),
   }),
-  z.object({
-    profileId: z.string().min(1),
-    provider: z.string().min(1),
-    /** The profile's source root, its `sourceFolderPath`; a root change rewrites this row. */
-    root: z.string().min(1),
-    /** The Graph drive-item id of that root, so a recreate addresses the folder without a profile read. */
-    folderItemId: z.string().min(1),
+  registryRowBaseSchema.extend({
     subscriptionState: z.literal("failed"),
     subscriptionId: z.string().min(1).optional(),
     deltaLink: z.string().min(1).optional(),

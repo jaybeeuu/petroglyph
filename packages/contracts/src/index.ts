@@ -23,6 +23,7 @@ export {
   type DeltaTriggerSend,
 } from "./delta-trigger.js";
 export {
+  subscriptionProviderSchema,
   subscriptionRegistryItemSchema,
   type SubscriptionRegistryItem,
 } from "./subscription-registry.js";

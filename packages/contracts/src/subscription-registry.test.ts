@@ -78,6 +78,33 @@ describe("subscriptionRegistryItemSchema", () => {
     expect(subscriptionRegistryItemSchema.safeParse(row).success).toBe(false);
   });
 
+  it("keeps a failed row that carries only the root the attempt was written for, and reads no subscription id", () => {
+    const row = createRegistryItem({
+      subscriptionState: "failed",
+      subscriptionId: undefined,
+      deltaLink: undefined,
+      clientStateSecret: undefined,
+      expiry: undefined,
+    });
+
+    const parsed = subscriptionRegistryItemSchema.parse(row);
+
+    expect(parsed.subscriptionState).toBe("failed");
+    expect(parsed.subscriptionId).toBeUndefined();
+  });
+
+  it("rejects a row that carries a key the schema does not name", () => {
+    const row = createRegistryItem({ watchStatus: "watching" });
+
+    expect(subscriptionRegistryItemSchema.safeParse(row).success).toBe(false);
+  });
+
+  it("rejects a provider the enum does not name", () => {
+    const row = createRegistryItem({ provider: "dropbox" });
+
+    expect(subscriptionRegistryItemSchema.safeParse(row).success).toBe(false);
+  });
+
   it("rejects a stored stale state, which the walk derives and never writes", () => {
     const row = createRegistryItem({ subscriptionState: "stale" });
 
