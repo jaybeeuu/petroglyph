@@ -1,25 +1,5 @@
 import { z } from "zod";
-/**
- * The registry item — one Graph subscription per profile, keyed
- * `(profileId, provider)` — as `petroglyph-graph-subscriptions` stores it.
- *
- * It is the only record of that subscription: the profile row holds no Graph
- * state, so the subscribe action, the renewer and the webhook lookup all read
- * this shape. Every field they need in order to act without a profile read is
- * here, which is why `root`, `folderItemId` and `clientStateSecret` are part of
- * the contract rather than of a caller's memory.
- *
- * The state decides what the row must carry. `stale` and `removed` are not
- * states this table holds: a stale delta token belongs to the walk, and a
- * removed subscription is a deleted row.
- * - `pending` is the intent written before any Graph call, so it has no
- *   `subscriptionId` and no `expiry` until that call answers.
- * - `active` has both, because a renewal reads the expiry and the webhook
- *   answers on the id. `deltaLink` stays optional: a fresh subscription has no
- *   cursor until its first walk returns one.
- * - `failed` keeps whatever the failed attempt left behind, which may be
- *   nothing more than the root the row was written for.
- */
+
 /**
  * The provider a row records. The partition key is `(profileId, provider)`, so
  * a value this enum does not name would sit in a partition the renewer's
@@ -45,6 +25,27 @@ const registryRowBaseSchema = z
   })
   .strict();
 
+/**
+ * The registry item — one Graph subscription per profile, keyed
+ * `(profileId, provider)` — as `petroglyph-graph-subscriptions` stores it.
+ *
+ * It is the only record of that subscription: the profile row holds no Graph
+ * state, so the subscribe action, the renewer and the webhook lookup all read
+ * this shape. Every field they need in order to act without a profile read is
+ * here, which is why `root`, `folderItemId` and `clientStateSecret` are part of
+ * the contract rather than of a caller's memory.
+ *
+ * The state decides what the row must carry. `stale` and `removed` are not
+ * states this table holds: a stale delta token belongs to the walk, and a
+ * removed subscription is a deleted row.
+ * - `pending` is the intent written before any Graph call, so it has no
+ *   `subscriptionId` and no `expiry` until that call answers.
+ * - `active` has both, because a renewal reads the expiry and the webhook
+ *   answers on the id. `deltaLink` stays optional: a fresh subscription has no
+ *   cursor until its first walk returns one.
+ * - `failed` keeps whatever the failed attempt left behind, which may be
+ *   nothing more than the root the row was written for.
+ */
 export const subscriptionRegistryItemSchema = z.discriminatedUnion("subscriptionState", [
   registryRowBaseSchema.extend({
     subscriptionState: z.literal("pending"),
