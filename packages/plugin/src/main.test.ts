@@ -1164,6 +1164,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), () => Promise.resolve(jsonResponse(emptyFeed())));
 
@@ -1188,6 +1189,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const message = "This OneDrive connection can no longer be used. Reconnect OneDrive.";
     const recorder = stubTriggerFetch(
@@ -1206,6 +1208,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const message = "No OneDrive connection is stored for this user.";
     const recorder = stubTriggerFetch(
@@ -1224,6 +1227,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     // The shared JWT middleware still answers this flat body, with no `code`.
     const recorder = stubTriggerFetch(statusResponse(401, { error: "UNAUTHORIZED" }), () =>
@@ -1241,6 +1245,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const recorder = stubTriggerFetch(
       statusResponse(410, {
@@ -1260,6 +1265,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const vault = makeVaultStub();
     // @ts-expect-error — minimal stub
@@ -1299,6 +1305,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const recorder = stubTriggerFetch(queuedTrigger(), () =>
       Promise.resolve(jsonResponse(emptyFeed())),
@@ -1317,6 +1324,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const vault = makeVaultStub();
     // @ts-expect-error — minimal stub
@@ -1344,6 +1352,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const recorder = stubTriggerFetch(queuedTrigger(), () =>
       Promise.resolve(jsonResponse(emptyFeed())),
@@ -1397,6 +1406,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const vault = makeVaultStub();
     // @ts-expect-error — minimal stub
@@ -1439,6 +1449,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const vault = makeVaultStub();
     // The unload lands after the drain reached the file, so the write lands but
@@ -1501,6 +1512,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const vault = makeVaultStub();
     // @ts-expect-error — minimal stub
@@ -1529,6 +1541,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const vault = makeVaultStub();
     // @ts-expect-error — minimal stub
@@ -1566,6 +1579,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const files: string[] = [];
     global.fetch = vi.fn((url: string) => {
@@ -1589,6 +1603,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const recorder = stubTriggerFetch(
       statusResponse(409, { error: { code: "conflict", message: "The walk is already running." } }),
@@ -1610,6 +1625,7 @@ describe("syncNow", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     plugin.saveData = vi.fn(() => Promise.reject(new Error("disk full")));
     const recorder = stubTriggerFetch(queuedTrigger(), () =>
@@ -1645,6 +1661,7 @@ describe("syncNow", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), () => Promise.resolve(failureResponse(500)));
 
@@ -1659,6 +1676,7 @@ describe("syncNow", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), () =>
       Promise.resolve(jsonResponse({ files: [{ itemId: "item-1" }], nextToken: null })),
@@ -1674,6 +1692,7 @@ describe("syncNow", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), () => Promise.reject(new Error("offline")));
 
@@ -1700,6 +1719,7 @@ describe("feed sync", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
 
     const mockPdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
@@ -1759,6 +1779,7 @@ describe("feed sync", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
 
     global.fetch = vi.fn((url) => {
@@ -1862,6 +1883,7 @@ describe("feed sync", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
 
     let callCount = 0;
@@ -1939,6 +1961,7 @@ describe("feed sync", () => {
       oneDriveConnected: true,
       activeProfileId: "p2",
       feedCursors: { p2: "after-p2" },
+      profileDestinations: { p2: "handwritten" },
     });
     global.fetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -1959,6 +1982,7 @@ describe("feed sync", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       feedCursors: { p1: "stale-cursor" },
+      profileDestinations: { p1: "handwritten" },
     });
 
     const requestedUrls: string[] = [];
@@ -2023,6 +2047,7 @@ describe("feed sync", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       feedCursors: { p1: "stale-cursor" },
+      profileDestinations: { p1: "handwritten" },
     });
     global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 400 });
 
@@ -2056,6 +2081,7 @@ describe("feed sync", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       feedCursors: { p1: "old-cursor" },
+      profileDestinations: { p1: "handwritten" },
     });
     let callCount = 0;
     global.fetch = vi.fn((url) => {
@@ -2080,6 +2106,7 @@ describe("feed sync", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
     let callCount = 0;
     global.fetch = vi.fn((url) => {
@@ -2107,6 +2134,7 @@ describe("feed sync", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       feedCursors: { p1: "cursor-1" },
+      profileDestinations: { p1: "handwritten" },
     });
     let feedRequests = 0;
     stubTriggerFetch(queuedTrigger(), (url) => {
@@ -2130,6 +2158,7 @@ describe("feed sync", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       feedCursors: { p1: "stale-cursor" },
+      profileDestinations: { p1: "handwritten" },
     });
     let feedRequests = 0;
     stubTriggerFetch(queuedTrigger(), (url) => {
@@ -2152,6 +2181,7 @@ describe("feed sync", () => {
       activeProfileId: "p1",
       jwt: "jwt-token",
       oneDriveConnected: true,
+      profileDestinations: { p1: "handwritten" },
     });
     global.fetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -2226,8 +2256,21 @@ describe("destination vault path", () => {
     );
   });
 
-  it("writes under the default root when the profile names no destination", async () => {
-    const plugin = await makePluginWithDestination("");
+  it("writes under the destination from profileDestinations when the cached profile has no mirror", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "p1",
+      profileDestinations: { p1: "map-folder" },
+      profiles: [
+        {
+          profileId: "p1",
+          name: "Proofs",
+          sourceFolderPath: "onyx/proofs",
+          destinationVaultPath: "",
+        },
+      ],
+    });
     const vault = makeVaultStub();
     // @ts-expect-error — minimal stub
     plugin.app = { vault };
@@ -2235,14 +2278,38 @@ describe("destination vault path", () => {
 
     await plugin.performSync();
 
-    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(
-      "handwritten/notes/2026/note.pdf",
-      expect.any(Uint8Array),
-    );
-    expect(vault.adapter.write).toHaveBeenCalledWith(
-      "handwritten/notes/2026/note.md",
-      expect.any(String),
-    );
+    expect(writtenPaths(vault)).toEqual([
+      "map-folder/notes/2026/note.pdf",
+      "map-folder/notes/2026/note.md",
+    ]);
+  });
+
+  it("writes nothing and reports a missing destination when the profile has no stored destination", async () => {
+    const plugin = await makePluginWithDestination("");
+    const vault = makeVaultStub();
+    // @ts-expect-error — minimal stub
+    plugin.app = { vault };
+    global.fetch = stubSyncFetch([makeFeedEntry({ name: "note.pdf", relativePath: "notes/2026" })]);
+
+    await plugin.syncNow();
+
+    expect(writtenPaths(vault)).toEqual([]);
+    expect(Notice).toHaveBeenCalledWith("Sync failed: destination is missing or outside the vault");
+  });
+
+  it("shows the missing-destination notice once across repeated sync polls", async () => {
+    const plugin = await makePluginWithDestination("");
+    const vault = makeVaultStub();
+    // @ts-expect-error — minimal stub
+    plugin.app = { vault };
+    global.fetch = vi.fn();
+
+    await plugin.performSync();
+    await plugin.performSync();
+
+    expect(writtenPaths(vault)).toEqual([]);
+    expect(Notice).toHaveBeenCalledTimes(1);
+    expect(Notice).toHaveBeenCalledWith("Sync failed: destination is missing or outside the vault");
   });
 
   it("normalises slashes around the destination", async () => {
@@ -2270,7 +2337,7 @@ describe("destination vault path", () => {
     await plugin.syncNow();
 
     expect(writtenPaths(vault)).toEqual([]);
-    expect(Notice).toHaveBeenCalledWith("Sync failed: destination path is not inside the vault");
+    expect(Notice).toHaveBeenCalledWith("Sync failed: destination is missing or outside the vault");
   });
 
   it.each(["..\\x", "..\\..", "a\\..\\..\\b", "../..", "a/../../b", "..\\../x"])(
@@ -2285,7 +2352,9 @@ describe("destination vault path", () => {
       await plugin.syncNow();
 
       expect(writtenPaths(vault)).toEqual([]);
-      expect(Notice).toHaveBeenCalledWith("Sync failed: destination path is not inside the vault");
+      expect(Notice).toHaveBeenCalledWith(
+        "Sync failed: destination is missing or outside the vault",
+      );
     },
   );
 
@@ -2332,6 +2401,7 @@ describe("failed downloads", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), (url) => {
       if (url.includes("/files")) {
@@ -2366,6 +2436,7 @@ describe("failed downloads", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), (url) => {
       if (url.includes("/files")) {
@@ -2394,6 +2465,7 @@ describe("failed downloads", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), (url) =>
       Promise.resolve(
@@ -2417,6 +2489,7 @@ describe("failed downloads", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     stubTriggerFetch(queuedTrigger(), (url) =>
       Promise.resolve(
@@ -2438,6 +2511,7 @@ describe("failed downloads", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     const filesRequests: string[] = [];
     global.fetch = vi.fn((url: string) => {
@@ -2463,6 +2537,7 @@ describe("failed downloads", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
     let page = 0;
     global.fetch = vi.fn((url: string) => {
@@ -3012,6 +3087,50 @@ describe("createProfile", () => {
     expect(plugin.data.profiles?.[0]?.destinationVaultPath).toBe("twiy-proof");
   });
 
+  it("records the destination before the list read saves plugin data", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token" });
+    const savedSnapshots: unknown[] = [];
+    plugin.saveData = vi.fn((data: unknown) => {
+      savedSnapshots.push(data);
+      return Promise.resolve();
+    });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ profileId: "p1" }))
+      .mockResolvedValueOnce(
+        jsonResponse([{ profileId: "p1", name: "My Profile", sourceFolderPath: "src" }]),
+      );
+
+    await plugin.createProfile({
+      name: "My Profile",
+      sourceFolderPath: "src",
+      destinationVaultPath: "twiy-proof",
+    });
+
+    expect(savedSnapshots[0]).toMatchObject({ profileDestinations: { p1: "twiy-proof" } });
+  });
+
+  it("says the profile was created when saving its destination fails locally", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token" });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ profileId: "p1" }))
+      .mockResolvedValueOnce(
+        jsonResponse([{ profileId: "p1", name: "My Profile", sourceFolderPath: "src" }]),
+      );
+    plugin.saveData = vi.fn(() => Promise.reject(new Error("disk full")));
+
+    await plugin.createProfile({
+      name: "My Profile",
+      sourceFolderPath: "src",
+      destinationVaultPath: "twiy-proof",
+    });
+
+    expect(Notice).toHaveBeenCalledWith(
+      "Profile created, but its destination was not saved locally",
+    );
+  });
+
   it("saves the destination the user typed when the profile list fails", async () => {
     const { plugin, savedData } = await makePlugin({ jwt: "jwt-token" });
     global.fetch = vi
@@ -3532,6 +3651,7 @@ describe("diagnostics log", () => {
       jwt: "jwt-token",
       oneDriveConnected: true,
       activeProfileId: "p1",
+      profileDestinations: { p1: "handwritten" },
     });
 
     global.fetch = vi.fn((url) => {
@@ -3604,6 +3724,7 @@ describe("diagnostics log", () => {
       oneDriveStatus: "connected",
       activeProfileId: "profile-2",
       feedCursors: { "profile-2": "cursor-1" },
+      profileDestinations: { "profile-2": "handwritten" },
     });
 
     const files: { [path: string]: string } = {};

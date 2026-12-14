@@ -4,7 +4,7 @@ import { z } from "zod";
  * A profile as the plugin holds it. The name, source path and active flag mirror
  * the server's profile; `destinationVaultPath` is the plugin's own state, since
  * the server neither accepts nor returns a destination. A stored profile that
- * predates the field keeps the `handwritten` root.
+ * predates the field has no destination until one is saved.
  */
 export const syncProfileSchema = z.object({
   profileId: z.string(),

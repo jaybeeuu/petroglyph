@@ -144,7 +144,7 @@ const FEED_FAILURE_NOTICES: { [reason in FeedFailure]: string } = {
   invalid: "Sync failed: invalid files list",
   network: "Sync failed: network or server error",
   stalled: "Sync failed: files feed did not finish",
-  destination: "Sync failed: destination path is not inside the vault",
+  destination: "Sync failed: destination is missing or outside the vault",
   deleted: PROFILE_DELETED_NOTICE,
 };
 
@@ -438,13 +438,21 @@ export class PetroglyphPlugin extends Plugin {
     const jwt = this._data.jwt;
     if (jwt === undefined) return { ok: false, reason: "rejected", synced: 0, failed: 0 };
 
-    // The destination comes from the profile this feed is scoped to, so the
-    // files land where the settings UI promised. A destination that escapes the
-    // vault stops the drain before the first write.
-    const destinationVaultPath = this.profileFor(profileId)?.destinationVaultPath;
+    // The destination comes from the plugin's destination map, which no profile
+    // list read rewrites; a cached profile's mirror may be stale or absent. A
+    // profile with no stored destination stops the drain before the first write
+    // rather than falling back to the legacy `handwritten` root.
+    const destinationVaultPath = this.destinationFor(profileId);
+    if (destinationVaultPath === undefined || destinationVaultPath.trim() === "") {
+      this._log.error("feed", "destination missing", { profileId });
+      return { ok: false, reason: "destination", synced: 0, failed: 0 };
+    }
     const destination = resolveVaultRoot(destinationVaultPath);
     if (!destination.ok) {
-      this._log.error("feed", "destination rejected", { path: destinationVaultPath ?? "" });
+      this._log.error("feed", "destination rejected", {
+        profileId,
+        path: destinationVaultPath,
+      });
       return { ok: false, reason: "destination", synced: 0, failed: 0 };
     }
 
@@ -667,6 +675,7 @@ export class PetroglyphPlugin extends Plugin {
   private _statusPollIntervalId: number | null = null;
   private _syncPollIntervalId: number | null = null;
   private _logFlushIntervalId: number | null = null;
+  private readonly _noticedMissingDestination = new Set<string>();
 
   get data(): Readonly<PluginData> {
     return this._data;
@@ -773,7 +782,17 @@ export class PetroglyphPlugin extends Plugin {
 
     const profileId = this.resolveProfileId();
     if (profileId === undefined) return;
-    await this.drainFilesFeed(profileId);
+    const drain = await this.drainFilesFeed(profileId);
+    if (!drain.ok && drain.reason === "destination") {
+      // A poll must not repeat the notice every interval, and setting a
+      // destination clears the flag so a later removal can notify again.
+      if (!this._noticedMissingDestination.has(profileId)) {
+        this._noticedMissingDestination.add(profileId);
+        new Notice(FEED_FAILURE_NOTICES.destination);
+      }
+    } else if (drain.ok) {
+      this._noticedMissingDestination.delete(profileId);
+    }
     await this._log.flush();
   }
 
@@ -1058,7 +1077,7 @@ export class PetroglyphPlugin extends Plugin {
           profileId,
           name: typeof p["name"] === "string" ? p["name"] : "",
           sourceFolderPath: typeof p["sourceFolderPath"] === "string" ? p["sourceFolderPath"] : "",
-          destinationVaultPath: this.destinationFor(profileId),
+          destinationVaultPath: this.destinationFor(profileId) ?? "",
           active: p["active"] === true,
         };
       });
@@ -1138,8 +1157,9 @@ export class PetroglyphPlugin extends Plugin {
     destinationVaultPath: string;
   }): Promise<void> {
     if (this._data.jwt === undefined) return;
+    let response: Response;
     try {
-      const response = await fetch(`${this._data.apiBaseUrl}/profiles`, {
+      response = await fetch(`${this._data.apiBaseUrl}/profiles`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${this._data.jwt}`,
@@ -1147,21 +1167,29 @@ export class PetroglyphPlugin extends Plugin {
         },
         body: JSON.stringify({ name: data.name, sourceFolderPath: data.sourceFolderPath }),
       });
-      if (!response.ok) {
-        new Notice(await this.failureNotice("Failed to create profile", response));
-        return;
-      }
-      // The request carries no destination, so the plugin records the one the
-      // user typed against the profile the server just created. A body with no
-      // id leaves that profile on the `handwritten` root until it is edited.
-      const created: unknown = await response.json().catch(() => undefined);
-      const profileId = readProfileId(created);
-      // The list read below decides nothing about the destination: the
-      // destination has its own key, which no list read rewrites, so a failure or
-      // an eventually consistent answer cannot drop it.
-      await this.loadProfiles();
+    } catch {
+      new Notice("Failed to create profile: network error");
+      return;
+    }
+    if (!response.ok) {
+      new Notice(await this.failureNotice("Failed to create profile", response));
+      return;
+    }
+    // The request carries no destination, so the plugin records the one the
+    // user typed against the profile the server just created. A body with no
+    // id leaves that profile without a destination until it is edited.
+    const created: unknown = await response.json().catch(() => undefined);
+    const profileId = readProfileId(created);
+    try {
+      // Record the destination before the list read saves plugin data, so the
+      // destination is saved with the created profile. The list read decides
+      // nothing about the destination: it has its own key, which no list read
+      // rewrites, so a failure or an eventually consistent answer cannot drop it.
       if (profileId !== undefined) {
         this.storeDestination(profileId, data.destinationVaultPath);
+      }
+      await this.loadProfiles();
+      if (profileId !== undefined) {
         // Show the profile the POST created even when the list read has not
         // caught up with it, so the destination the user just typed takes effect
         // on the next sync instead of on some later refresh.
@@ -1177,7 +1205,7 @@ export class PetroglyphPlugin extends Plugin {
         await this.savePluginData();
       }
     } catch {
-      new Notice("Failed to create profile: network error");
+      new Notice("Profile created, but its destination was not saved locally");
     }
   }
 
@@ -1218,25 +1246,27 @@ export class PetroglyphPlugin extends Plugin {
   }
 
   /**
-   * The destination the plugin holds for a profile, or `""` for the `handwritten`
-   * root. This map is the destination's only home, because the server neither
+   * The destination the plugin holds for a profile, or undefined when it has
+   * none. This map is the destination's only home, because the server neither
    * accepts nor returns one. No profile list read writes to it, so a list that
    * omits a profile cannot drop that profile's destination. Only a delete this
    * device performs removes an entry: a list that omits a profile is not evidence
    * of deletion, since an eventually consistent read omits rows that exist. A
    * profile deleted on another device therefore leaves its entry behind, and that
-   * entry costs one string until a list returns that id again.
+   * entry costs one string until a list returns that id again. A profile with no
+   * entry stops the drain; there is no fallback destination.
    */
-  private destinationFor(profileId: string): string {
-    return this._data.profileDestinations?.[profileId] ?? "";
+  private destinationFor(profileId: string): string | undefined {
+    return this._data.profileDestinations?.[profileId];
   }
 
   /**
    * Records the destination the user chose for a profile, in the map that no list
-   * read rewrites and on the profile's row so settings and sync read it without a
+   * read rewrites and on the profile's entry so settings can render it without a
    * lookup.
    */
   private storeDestination(profileId: string, destinationVaultPath: string): void {
+    this._noticedMissingDestination.delete(profileId);
     const profiles = this._data.profiles?.map((profile) =>
       profile.profileId === profileId ? { ...profile, destinationVaultPath } : profile,
     );
@@ -1249,6 +1279,7 @@ export class PetroglyphPlugin extends Plugin {
 
   /** Forgets the destination of a profile this device confirmed deleted. */
   private forgetDestination(profileId: string): void {
+    this._noticedMissingDestination.delete(profileId);
     const kept = Object.entries(this._data.profileDestinations ?? {}).filter(
       ([id]) => id !== profileId,
     );
