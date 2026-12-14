@@ -282,9 +282,9 @@ Microsoft sends lifecycle events to a dedicated `lifecycleNotificationUrl`, hand
 
 #### How `/status` answers `reconnect_required`
 
-No code writes `reconnect_required`. A stored `oneDriveStatus` on the user record is ignored. `GET /status` derives the answer from the subscription registry: `reconnect_required` when the connection has at least one live profile and every live profile's `onedrive` row holds `subscriptionState = failed`; `connected` when any live profile's row is `active`. A profile carrying `deletedAt` is excluded, so its subscription says nothing about the connection.
+No code writes `reconnect_required`. A stored `oneDriveStatus` on the user record is ignored. `GET /status` derives the answer from the subscription registry rows of the live profiles: `reconnect_required` when at least one registry row was read and every row read holds `subscriptionState = failed`; `connected` when any row is `active`. A live profile with no row — a subscription queued behind, or the legacy `default` profile row — does not count, so it cannot defeat the derivation. A profile carrying `deletedAt` is excluded, so its subscription says nothing about the connection.
 
-The derivation is not complete. Nothing writes registry rows until the subscription consumer and the renewer land, so `/status` still falls through to the legacy `sync_profiles` `oneDriveConnected` marker. That happens when every live profile is `pending`, and when the registry holds no row.
+The derivation is not complete. Nothing writes registry rows until the subscription consumer and the renewer land, so `/status` still falls through to the legacy `sync_profiles` `oneDriveConnected` marker. That happens when every registry row read is `pending`, and when the registry holds no row.
 
 A passed `expiry` on an `active` row still answers `connected`. The renewer owns expiry; `/status` does not judge it.
 
