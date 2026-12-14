@@ -328,8 +328,10 @@ async function handleReauthorizationRequired(notification: LifecycleNotification
 
 async function processLifecycleNotification(notification: LifecycleNotification): Promise<void> {
   if (notification.lifecycleEvent === "subscriptionRemoved") {
-    // A removed subscription marks one profile's registry row failed; it is not
-    // by itself a broken connection, so no connection status is written here.
+    // Logs the removal and writes nothing else. `petroglyph-j4n4` owns the
+    // write that marks that profile's registry row failed; no connection
+    // status is written here, because one removed subscription is not by
+    // itself a broken connection.
     console.warn("[onedrive-lifecycle] subscription removed", {
       subscriptionId: notification.subscriptionId ?? null,
     });
