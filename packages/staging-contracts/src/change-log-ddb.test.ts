@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { DynamoDBStagedChangeLog } from "./change-log-ddb.js";
+import { DynamoDBStagedChangeLog, type ChangeLogDocumentClient } from "./change-log-ddb.js";
 import type { StagedChangeInput } from "./change-log.js";
 
 function createChange(overrides: Partial<StagedChangeInput> = {}): StagedChangeInput {
@@ -28,9 +27,16 @@ function inputAt(send: ReturnType<typeof vi.fn>, index: number): CommandInput {
   return (send.mock.calls[index] as [{ input: CommandInput }])[0].input;
 }
 
-function createStore(send: ReturnType<typeof vi.fn>): DynamoDBStagedChangeLog {
+type SendResult = Awaited<ReturnType<ChangeLogDocumentClient["send"]>>;
+
+function createStore(send: (command: unknown) => Promise<SendResult>): DynamoDBStagedChangeLog {
+  const client: ChangeLogDocumentClient = {
+    send(command) {
+      return send(command);
+    },
+  };
   return new DynamoDBStagedChangeLog({
-    client: { send } as unknown as DynamoDBDocumentClient,
+    client,
     tableName: "petroglyph-staged-changes",
   });
 }

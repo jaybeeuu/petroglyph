@@ -205,7 +205,7 @@ describe("applyStaged", () => {
     ]);
   });
 
-  it("a redelivered change logs one row and the next change keeps the next seq", async () => {
+  it("a redelivered change logs one row and the next change logs after it", async () => {
     const index = createIndexStore();
     const changeLog = createChangeLog();
     const delivery = {
@@ -447,6 +447,61 @@ describe("applyDeleted", () => {
     // The folder itself, then one row per swept record, each with its own
     // change id — one event legitimises several removals.
     expect(changeLog.changes.map((change) => [change.itemId, change.changeId])).toEqual([
+      ["folder-1", "p1:folder-1:deleted:"],
+      ["deep-item", "p1:folder-1:deleted::deep-item"],
+      ["deeper-item", "p1:folder-1:deleted::deeper-item"],
+    ]);
+  });
+
+  it("keeps swept records in the index until every delete row is logged, so a failed sweep retries from the event", async () => {
+    const index = createIndexStore();
+    const child = {
+      ...staged2,
+      itemId: "deep-item",
+      name: "c.pdf",
+      relativePath: "notes/sub",
+      s3Key: "staging/v1/p1/notes/sub/c.pdf",
+    };
+    const deeper = {
+      ...staged2,
+      itemId: "deeper-item",
+      name: "d.pdf",
+      relativePath: "notes/sub/deep",
+      s3Key: "staging/v1/p1/notes/sub/deep/d.pdf",
+    };
+    index.records.push(recordFor(child), recordFor(deeper));
+    const { objectStore } = objectStoreSpy();
+    const log = createChangeLog();
+    let failed = false;
+    const changeLog: StagedChangeLog = {
+      append(change) {
+        if (!failed && change.changeId === "p1:folder-1:deleted::deeper-item") {
+          failed = true;
+          return Promise.reject(new Error("change log unavailable"));
+        }
+        return log.append(change);
+      },
+      read(options) {
+        return log.read(options);
+      },
+    };
+
+    const sweep = {
+      index,
+      objectStore,
+      changeLog,
+      changeId: "p1:folder-1:deleted:",
+      data: deletedFolder,
+      createdAt: "2026-09-01T00:00:02.000Z",
+    };
+    await expect(applyDeleted(sweep)).rejects.toThrow("change log unavailable");
+
+    expect(index.records.map((r) => r.itemId)).toEqual(["deep-item", "deeper-item"]);
+
+    await applyDeleted(sweep);
+
+    expect(index.records).toEqual([]);
+    expect(log.changes.map((change) => [change.itemId, change.changeId])).toEqual([
       ["folder-1", "p1:folder-1:deleted:"],
       ["deep-item", "p1:folder-1:deleted::deep-item"],
       ["deeper-item", "p1:folder-1:deleted::deeper-item"],

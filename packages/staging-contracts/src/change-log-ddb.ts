@@ -1,9 +1,4 @@
-import {
-  QueryCommand,
-  TransactWriteCommand,
-  UpdateCommand,
-  type DynamoDBDocumentClient,
-} from "@aws-sdk/lib-dynamodb";
+import { QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import type { CancellationReason } from "@aws-sdk/client-dynamodb";
 import {
   stagedChangeSchema,
@@ -35,6 +30,14 @@ const MARKER_RETENTION_SECONDS = 7 * 24 * 60 * 60;
 
 const DEFAULT_PAGE_SIZE = 100;
 
+/** The narrow slice of DynamoDBDocumentClient the change log uses. */
+export interface ChangeLogDocumentClient {
+  send(command: QueryCommand | TransactWriteCommand | UpdateCommand): Promise<{
+    Items?: { [key: string]: unknown }[];
+    Attributes?: { [key: string]: unknown };
+  }>;
+}
+
 export function seqKeyFor(seq: number): string {
   if (seq <= 0 || seq >= SEQ_LIMIT) {
     throw new Error(`Change log seq ${String(seq)} is out of range`);
@@ -47,11 +50,12 @@ const CONDITIONAL_CHECK_FAILED = "ConditionalCheckFailed";
 const TRANSACTION_CANCELLED = "TransactionCanceledException";
 
 /**
- * A cancellation whose only cause was the marker's condition: the change is
- * already logged, so nothing was written and the outcome is a duplicate.
+ * A cancellation carrying the marker's `ConditionalCheckFailed` reason: the
+ * marker put is the transaction's only conditional write, so that reason means
+ * the change is already logged and the outcome is a duplicate.
  *
- * Any other cancellation - a conflict on the marker, say - is NOT a duplicate:
- * the append did not land, so the caller must retry it.
+ * Any other cancellation - a conflict, say - is NOT a duplicate: the append did
+ * not land, so the caller must retry it.
  */
 function isDuplicateCancellation(error: unknown): boolean {
   if (!(error instanceof Error) || error.name !== TRANSACTION_CANCELLED) {
@@ -88,9 +92,10 @@ function parseChange(item: { [key: string]: unknown }): StagedChange {
  *
  * A cancelled transaction is the duplicate outcome: the marker already exists,
  * because a redelivery of a change that was logged before carries the same id.
- * A crash therefore loses nothing — the seq it allocated leaves a gap, which is
- * harmless because readers ask for `seq > cursor` — and a lost response leaves
- * both items, so the redelivery is recognised as a duplicate rather than
+ * The redelivered change appends no second row and burns the seq it allocated
+ * before the transaction, leaving a gap; readers ask for `seq > cursor`, so
+ * gaps are expected. A crash leaves the same kind of gap, and a lost response
+ * leaves both items, so the redelivery is recognised as a duplicate rather than
  * appended twice.
  *
  * The class names the transport (DynamoDB); `StagedChangeLog` stays the
@@ -98,10 +103,10 @@ function parseChange(item: { [key: string]: unknown }): StagedChange {
  * substituting fakes.
  */
 export class DynamoDBStagedChangeLog implements StagedChangeLog {
-  readonly #client: DynamoDBDocumentClient;
+  readonly #client: ChangeLogDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+  constructor(options: { client: ChangeLogDocumentClient; tableName: string }) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }
@@ -166,6 +171,14 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
     return (result.Items ?? []).map(parseChange);
   }
 
+  /**
+   * Allocates the next seq from the profile's counter. This relies on a
+   * single-writer-per-profile invariant: two concurrent appenders for one
+   * profile can allocate 9 and 10, commit 10 first, and let a reader pass
+   * cursor 10 before 9 commits, permanently hiding that change. The log does
+   * not serialise appenders; the dispatch path must keep one writer per
+   * profile.
+   */
   async #nextSeq(profileId: string): Promise<number> {
     const result = await this.#client.send(
       new UpdateCommand({

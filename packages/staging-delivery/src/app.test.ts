@@ -162,11 +162,20 @@ function objectStoreSpy(): {
   return {
     presigned,
     objectStore: {
-      presignGet(key: string) {
+      put() {
+        return Promise.resolve({});
+      },
+      get() {
+        return Promise.resolve(null);
+      },
+      delete() {
+        return Promise.resolve();
+      },
+      presignGet(key) {
         presigned.push({ key });
         return Promise.resolve(`https://presigned.example/${key}`);
       },
-    } as unknown as StagedObjectStore,
+    },
   };
 }
 
@@ -345,11 +354,12 @@ describe("GET /files feed", () => {
     expect(second.status).toBe(200);
     expect(firstBody.files.map((file) => file.itemId)).toEqual(["item-1", "item-2"]);
     expect(secondBody.files.map((file) => file.itemId)).toEqual(["item-3"]);
-    // The third page reports the cursor caught up, so the client stops asking.
+    // The third page echoes the cursor it was given when the log is caught up, so
+    // a polling client keeps its position.
     const third = await app.request(
       `/files?limit=2&nextToken=${encodeURIComponent(secondBody.nextToken ?? "")}`,
     );
-    expect(await third.json()).toEqual({ files: [], nextToken: null });
+    expect(await third.json()).toEqual({ files: [], nextToken: secondBody.nextToken });
   });
 
   it("rejects a parameter the feed does not declare, instead of restarting at page 1", async () => {
@@ -391,6 +401,22 @@ describe("GET /files feed", () => {
     const res = await app.request(`/files?nextToken=${encodeURIComponent(legacy)}`);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid files cursor" });
+  });
+
+  it("rejects a cursor whose seq is outside the log's valid range as an invalid cursor", async () => {
+    const { app } = buildApp({
+      profiles: [profile()],
+      index: new MemoryIndex(),
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    for (const seq of [0, 10 ** 20]) {
+      const outOfRange = encodeFeedCursor({ profileId: "p1", seq });
+      const res = await app.request(`/files?nextToken=${encodeURIComponent(outOfRange)}`);
+
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "Invalid files cursor" });
+    }
   });
 
   it("rejects a cursor bound to a profile the user does not own (auth scoping)", async () => {

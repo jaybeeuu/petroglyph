@@ -43,9 +43,7 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
   let index: StagedIndexStore;
   let changeLog: StagedChangeLog;
   let objectStore: StagedObjectStore;
-  let app: Hono<{ Variables: FilesRouterVariables }>;
 
-  const S3_KEY = "staging/v1/p1/notes/a.pdf";
   const BODY = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n%%EOF");
 
   /** A delivery app scoped to one profile, so a test owns its own change log. */
@@ -184,8 +182,6 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     const documentClient = DynamoDBDocumentClient.from(dynamoClient);
     index = new DynamoDBStagedIndexStore({ client: documentClient, tableName: RECORDS_TABLE });
     changeLog = new DynamoDBStagedChangeLog({ client: documentClient, tableName: CHANGES_TABLE });
-
-    app = appFor("p1");
   }, 180_000);
 
   afterAll(async () => {
@@ -193,9 +189,16 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
   }, 30_000);
 
   it("M6: feed-issued presigned GET downloads the real object with a filename override", async () => {
-    await stage({ profileId: "p1", itemId: "item-1", eTag: "etag-1" });
+    const target = appFor("p-download");
+    const s3Key = "staging/v1/p-download/notes/a.pdf";
+    await stage({
+      profileId: "p-download",
+      itemId: "item-1",
+      eTag: "etag-1",
+      s3Key,
+    });
 
-    const feed = await fetchPage(app, null);
+    const feed = await fetchPage(target, null);
     expect(feed.files).toHaveLength(1);
     expect(feed.files[0]?.itemId).toBe("item-1");
 
@@ -204,10 +207,10 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     const parsed = new URL(url);
     if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
       // LocalStack addresses buckets path-style: bucket and key sit in the path.
-      expect(parsed.pathname).toBe(`/${BUCKET}/${S3_KEY}`);
+      expect(parsed.pathname).toBe(`/${BUCKET}/${s3Key}`);
     } else {
       // Real AWS virtual-hosts the bucket: the bucket root is the host.
-      expect(parsed.pathname).toBe(`/${S3_KEY}`);
+      expect(parsed.pathname).toBe(`/${s3Key}`);
     }
 
     const downloaded = await fetch(url);
@@ -219,19 +222,23 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
   }, 30_000);
 
   it("M2/M7: a deleted record is never served — feed drops it, download 404s", async () => {
-    const feed = await fetchPage(app, null);
+    const target = appFor("p-deleted");
+    await stage({ profileId: "p-deleted", itemId: "item-1", eTag: "etag-1" });
+
+    const feed = await fetchPage(target, null);
     expect(feed.files).toHaveLength(1);
 
-    await index.remove("p1", "item-1");
+    await index.remove("p-deleted", "item-1");
 
-    const afterDelete = await fetchPage(app, null);
+    const afterDelete = await fetchPage(target, null);
     expect(afterDelete.files).toEqual([]);
 
-    const download = await app.request("/files/item-1");
+    const download = await target.request("/files/item-1");
     expect(download.status).toBe(404);
   }, 30_000);
 
   it("M5: a record under a foreign profile is never served, even when bytes exist", async () => {
+    const target = appFor("p-m5");
     await stage({
       profileId: "p-other",
       itemId: "item-9",
@@ -240,8 +247,8 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
       relativePath: "inbox",
     });
 
-    expect((await app.request("/files/item-9")).status).toBe(404);
-    const feed = await fetchPage(app, null);
+    expect((await target.request("/files/item-9")).status).toBe(404);
+    const feed = await fetchPage(target, null);
     expect(feed.files).toEqual([]);
   }, 30_000);
 
@@ -261,7 +268,7 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
 
     const caughtUp = await fetchPage(target, second.nextToken, 1);
     expect(caughtUp.files).toEqual([]);
-    expect(caughtUp.nextToken).toBeNull();
+    expect(caughtUp.nextToken).toBe(second.nextToken);
   }, 30_000);
 
   it("orders the feed by seq — an item appended last is served last, whatever its itemId", async () => {
@@ -274,23 +281,25 @@ describe("delivery surface /files against LocalStack S3 + DDB", () => {
     expect(feed.files.map((file) => file.itemId)).toEqual(["item-9", "item-10"]);
   }, 30_000);
 
-  it("keeps a client cursor valid when the server discards its delta state and re-enumerates", async () => {
-    const target = appFor("p-delta-reset");
-    await stage({ profileId: "p-delta-reset", itemId: "item-1", eTag: "etag-1" });
+  it("keeps a client cursor valid across an empty page and resumes at the next logged change", async () => {
+    const target = appFor("p-empty-page");
+    await stage({ profileId: "p-empty-page", itemId: "item-1", eTag: "etag-1" });
 
     const first = await fetchPage(target, null, 1);
     expect(first.files.map((file) => file.itemId)).toEqual(["item-1"]);
     if (first.nextToken === null) throw new Error("expected a cursor after the first page");
 
-    // The delta token is discarded and the root re-enumerated: unchanged bytes
-    // are skipped, so no change is logged and no seq moves. The client's cursor
-    // still means what it meant — it is not invalidated and nothing is replayed.
-    const afterReset = await fetchPage(target, first.nextToken, 1);
-    expect(afterReset.files).toEqual([]);
-    expect(afterReset.nextToken).toBeNull();
+    // The delta state is separate from the cursor: the cursor is
+    // `{profileId, seq}` and carries no delta state. This test exercises the
+    // cursor side of that property: an empty page echoes the same cursor and
+    // the next logged change resumes from it. It does not delete delta state or
+    // run the adapter.
+    const emptyPage = await fetchPage(target, first.nextToken, 1);
+    expect(emptyPage.files).toEqual([]);
+    expect(emptyPage.nextToken).toBe(first.nextToken);
 
     // The same cursor resumes the next real change.
-    await stage({ profileId: "p-delta-reset", itemId: "item-1", eTag: "etag-2" });
+    await stage({ profileId: "p-empty-page", itemId: "item-1", eTag: "etag-2" });
     const resumed = await fetchPage(target, first.nextToken, 1);
     expect(resumed.files.map((file) => file.itemId)).toEqual(["item-1"]);
   }, 30_000);

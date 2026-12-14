@@ -51,28 +51,40 @@ function changeLogSpy(changes: StagedChange[]): {
   queries: { profileId: string; after?: number; limit?: number }[];
 } {
   const queries: { profileId: string; after?: number; limit?: number }[] = [];
-  const changeLog = {
+  const changeLog: StagedChangeLog = {
     append() {
       return Promise.resolve({ status: "appended" as const });
     },
-    read(options: { profileId: string; after?: number; limit?: number }) {
+    read(options) {
       queries.push(options);
       return Promise.resolve(changes);
     },
-  } as unknown as StagedChangeLog;
+  };
   return { changeLog, queries };
 }
 
 /** An index holding exactly these records, keyed by the item they describe. */
 function indexSpy(records: StagedRecord[]): StagedIndexStore {
   return {
-    get(profileId: string, itemId: string) {
+    upsert() {
+      return Promise.resolve();
+    },
+    get(profileId, itemId) {
       return Promise.resolve(
         records.find((record) => record.profileId === profileId && record.itemId === itemId) ??
           null,
       );
     },
-  } as unknown as StagedIndexStore;
+    remove() {
+      return Promise.resolve();
+    },
+    listUnderPath() {
+      return Promise.resolve([]);
+    },
+    removeUnderPath() {
+      return Promise.resolve();
+    },
+  };
 }
 
 function presignSpy(): {
@@ -80,15 +92,21 @@ function presignSpy(): {
   calls: { key: string; ttlSeconds?: number; responseContentDisposition?: string }[];
 } {
   const calls: { key: string; ttlSeconds?: number; responseContentDisposition?: string }[] = [];
-  const objectStore = {
-    presignGet(
-      key: string,
-      options?: { ttlSeconds?: number; responseContentDisposition?: string },
-    ) {
+  const objectStore: StagedObjectStore = {
+    put() {
+      return Promise.resolve({});
+    },
+    get() {
+      return Promise.resolve(null);
+    },
+    delete() {
+      return Promise.resolve();
+    },
+    presignGet(key, options) {
       calls.push({ key, ...options });
       return Promise.resolve(`https://presigned.example/${key}?x=sig`);
     },
-  } as unknown as StagedObjectStore;
+  };
   return { objectStore, calls };
 }
 
@@ -147,7 +165,7 @@ describe("buildFeed", () => {
     expect(decodeCursor(result.nextToken ?? "")).toEqual({ profileId: "p1", seq: 8 });
   });
 
-  it("reports no next token when the log has nothing after the cursor", async () => {
+  it("echoes the caller's cursor when the log has nothing after it", async () => {
     const { changeLog, queries } = changeLogSpy([]);
     const { objectStore } = presignSpy();
 
@@ -160,6 +178,21 @@ describe("buildFeed", () => {
     });
 
     expect(queries).toEqual([{ profileId: "p1", after: 7, limit: DEFAULT_PAGE_SIZE }]);
+    expect(result.files).toEqual([]);
+    expect(decodeCursor(result.nextToken ?? "")).toEqual({ profileId: "p1", seq: 7 });
+  });
+
+  it("reports no next token when a caller with no cursor reads an empty log", async () => {
+    const { changeLog } = changeLogSpy([]);
+    const { objectStore } = presignSpy();
+
+    const result = await buildFeed({
+      changeLog,
+      index: indexSpy([createRecord()]),
+      objectStore,
+      profileId: "p1",
+    });
+
     expect(result.files).toEqual([]);
     expect(result.nextToken).toBeNull();
   });

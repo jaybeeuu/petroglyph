@@ -76,7 +76,9 @@ export interface ApplyDeletedOptions {
  * key must not remove the record while leaving the object behind.
  *
  * A record that was never staged is a true no-op for storage — the re-delete of
- * an already removed record included.
+ * an already removed record included. Every delete still appends a log row, so
+ * a delete for an item that was never staged has `relativePath: ""` because no
+ * stored record carries its path.
  *
  * Both the item and every record removed by a folder sweep append a delete row,
  * so a client can learn that what it holds is gone. Each swept row derives its
@@ -114,7 +116,6 @@ export async function applyDeleted(options: ApplyDeletedOptions): Promise<void> 
     for (const record of under) {
       await options.objectStore.delete(record.s3Key);
     }
-    await options.index.removeUnderPath(data.profileId, data.relativePath);
     for (const record of under) {
       await options.changeLog.append(
         deleteChange({
@@ -128,6 +129,7 @@ export async function applyDeleted(options: ApplyDeletedOptions): Promise<void> 
         }),
       );
     }
+    await options.index.removeUnderPath(data.profileId, data.relativePath);
   }
 }
 

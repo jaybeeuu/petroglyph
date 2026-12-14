@@ -11,12 +11,20 @@ import { createFilesRouter } from "./app.js";
 import { authMiddleware } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`${name} env var not set`);
+  }
+  return value;
+}
+
 function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
 }
 
 function stagedChangesTableName(): string {
-  return process.env["STAGED_CHANGES_TABLE"] ?? "petroglyph-staged-changes-default";
+  return requiredEnv("STAGED_CHANGES_TABLE");
 }
 
 function syncProfilesTableName(): string {

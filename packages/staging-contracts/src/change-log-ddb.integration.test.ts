@@ -87,7 +87,7 @@ describe("change log against LocalStack DynamoDB", () => {
     expect(changes.map((entry) => entry.itemId)).toEqual(["item-9", "item-10", "item-1"]);
   }, 30_000);
 
-  it("a redelivered change appends exactly one row and leaves only a counter gap", async () => {
+  it("a redelivered change appends no second row and burns the allocated seq", async () => {
     await log.append(change({ profileId: "p-retry" }));
     const redelivered = await log.append(change({ profileId: "p-retry" }));
     await log.append(

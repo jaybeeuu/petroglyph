@@ -7,9 +7,11 @@ import { z } from "zod";
  * cannot silently re-scope the reader, and it carries the change log's `seq`
  * — never a provider token and never an itemId.
  */
+const MAX_SEQ = 10 ** 20 - 1;
+
 export const feedCursorSchema = z.object({
   profileId: z.string().min(1),
-  seq: z.number().int().nonnegative(),
+  seq: z.number().int().min(1).max(MAX_SEQ),
 });
 
 export type FeedCursor = z.infer<typeof feedCursorSchema>;

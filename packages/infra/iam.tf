@@ -464,13 +464,11 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
         Sid    = "DynamoDBChangeLogAppend"
         Effect = "Allow"
         Action = [
-          # The append commits both items as one TransactWriteItems call, which
-          # needs the transaction action as well as the item actions.
+          # The append increments the profile counter with UpdateItem and
+          # commits both rows as one TransactWriteItems call.
           "dynamodb:TransactWriteItems",
           "dynamodb:PutItem",
-          "dynamodb:DeleteItem",
           "dynamodb:UpdateItem",
-          "dynamodb:Query",
         ]
         Resource = aws_dynamodb_table.staged_changes.arn
       },

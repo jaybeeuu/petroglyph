@@ -23,6 +23,7 @@ describe("staging delivery auth middleware", () => {
 
   beforeEach(() => {
     vi.stubEnv("JWT_PUBLIC_KEY", publicKeyPem);
+    vi.stubEnv("STAGED_CHANGES_TABLE", "petroglyph-staged-changes-test");
     vi.stubEnv("STAGED_PDFS_BUCKET", "petroglyph-staged-pdfs-test");
     app = createApp();
   });

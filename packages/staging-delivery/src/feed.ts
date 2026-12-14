@@ -23,9 +23,9 @@ export interface FeedEntry {
 export interface FeedResult {
   files: FeedEntry[];
   /**
-   * Opaque cursor for the next page; null when the log holds nothing after the
-   * rows this page read. A client that writes this page and asks again with the
-   * cursor gets nothing until a new change is logged.
+   * Opaque cursor for the next page. An empty page echoes the caller's cursor,
+   * so a poll that found nothing keeps its position; it is null only when a
+   * caller with no cursor read an empty log.
    */
   nextToken: string | null;
 }
@@ -72,13 +72,13 @@ export async function buildFeed(options: BuildFeedOptions): Promise<FeedResult> 
     ),
   );
 
-  const lastSeq = changes.at(-1)?.seq;
+  const resumeSeq = changes.at(-1)?.seq ?? options.after;
   return {
     files,
     nextToken:
-      lastSeq === undefined
+      resumeSeq === undefined
         ? null
-        : encodeFeedCursor({ profileId: options.profileId, seq: lastSeq }),
+        : encodeFeedCursor({ profileId: options.profileId, seq: resumeSeq }),
   };
 }
 

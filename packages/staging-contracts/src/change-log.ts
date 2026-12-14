@@ -29,7 +29,8 @@ export const stagedChangeSchema = z.object({
   /**
    * The change's identity — the CloudEvent id the adapter derives from
    * (profile, item, kind, eTag). A redelivered change carries the same id, so
-   * the append is a no-op: no second row and no second `seq`.
+   * it appends no second row; the seq allocated before the transaction is
+   * burned, leaving a gap. Readers ask for `seq > cursor`, so gaps are expected.
    */
   changeId: z.string().min(1),
   itemId: z.string().min(1),
