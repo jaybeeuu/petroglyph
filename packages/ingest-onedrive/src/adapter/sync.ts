@@ -48,14 +48,21 @@ export interface RunDeltaSyncOptions {
   deltaCursorStore: DeltaCursorStore;
   connection: { userId: string; provider: string };
   profiles: DeltaWalkProfile[];
+  /** First-call (no token) full-enumeration URL, and the reset URL after a 410. */
   initialUrl: string;
+  /**
+   * A continuation's resume link from the bell. When present, the walk starts
+   * there instead of at the stored cursor, because the stored cursor names the
+   * last finished walk while this message carries a mid-walk position.
+   */
+  resumeLink?: string;
   /** Pages this invocation may walk; see DeltaWalkOptions.pageBudget. */
   pageBudget?: number;
   /**
    * Enqueues a continuation naming one profile: the next bell after a walk
    * spends its page budget, or the hand-off for a profile a multi-profile bell
    * did not walk. Required: a deferred walk with nothing to continue it stops
-   * the catch-up dead, and the stored resume link silently goes stale.
+   * the catch-up dead.
    */
   requestContinuation: (continuation: DeltaContinuation) => Promise<void>;
   log?: (message: string) => void;
@@ -84,9 +91,10 @@ export interface RunDeltaSyncOptions {
  * re-emission ("deduped") counts as skipped.
  *
  * A walk that spends its page budget is not a failure: the page it did fetch is
- * already landed, the resume point becomes the profile's stored cursor, and a
- * continuation bell carries the walk on. That keeps one invocation well inside
- * the Lambda timeout, which a first walk over a whole drive never was.
+ * already landed, the profile's cursor row stays at the last terminal
+ * `@odata.deltaLink`, and a continuation bell carries the walk's resume
+ * `@odata.nextLink` on. That keeps one invocation well inside the Lambda
+ * timeout, which a first walk over a whole drive never was.
  */
 export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaSyncResult> {
   const log = options.log ?? console.error;
@@ -124,6 +132,7 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
     store: options.deltaCursorStore,
     profile,
     initialUrl: options.initialUrl,
+    ...(options.resumeLink === undefined ? {} : { resumeLink: options.resumeLink }),
     ...(options.pageBudget === undefined ? {} : { pageBudget: options.pageBudget }),
     // Land each page as the walk hands it over: the walk holds nothing between
     // pages, so peak memory is one page's changes and one item's content, not
@@ -175,16 +184,13 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   }
 
   if (walk.resumeLink !== undefined) {
-    // Persist the resume point only now, with every change this invocation
-    // fetched already in the event log. This profile's walk runs alone before
-    // the cursor moves, so a crash anywhere above leaves the previous cursor
-    // authoritative and the retry re-walks the same pages while the event log
-    // dedupes the repeats — nothing is skipped. Remaining profiles were already
-    // handed on before this walk began.
-    await options.deltaCursorStore.write(profile.profileId, {
-      deltaLink: walk.resumeLink,
-      updatedAt: new Date().toISOString(),
-    });
+    // A deferred walk leaves the cursor row untouched: the row holds only the
+    // terminal `@odata.deltaLink` of a finished walk, and the continuation bell
+    // carries this walk's transient `@odata.nextLink`. Every change this
+    // invocation fetched is already in the event log, so a crash before the
+    // terminal write leaves the previous cursor authoritative: the retry
+    // re-walks the pages and the event log dedupes the repeats. Remaining
+    // profiles were already handed on before this walk began.
     await options.requestContinuation({
       connection,
       profileId: profile.profileId,

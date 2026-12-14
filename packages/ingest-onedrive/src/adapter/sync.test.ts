@@ -558,7 +558,7 @@ describe("runDeltaSync — adapter driver", () => {
       pagesRemaining: 0,
     });
   });
-  it("a walk that spends its page budget lands what it fetched, moves the cursor to the resume point and re-enqueues a continuation", async () => {
+  it("a walk that spends its page budget lands what it fetched, leaves the cursor untouched and re-enqueues a continuation carrying the resume link", async () => {
     const { client, requested } = twoPageClient();
     const deltaCursor = makeDeltaCursorStore();
     const continuations: DeltaContinuation[] = [];
@@ -587,11 +587,10 @@ describe("runDeltaSync — adapter driver", () => {
       pagesRemaining: null,
     });
     expect(requested).not.toContain(SECOND_PAGE);
-    // The cursor stands at the resume point, so the continuation continues the
-    // walk instead of restarting the whole drive.
-    const written = deltaCursor.write.mock.calls[0];
-    expect(written?.[0]).toBe("p1");
-    expect(written?.[1]).toMatchObject({ deltaLink: SECOND_PAGE });
+    // A first walk has no terminal cursor yet, and a deferred walk leaves the
+    // row untouched: the bell carries the resume link instead.
+    expect(deltaCursor.write).not.toHaveBeenCalled();
+    expect(await deltaCursor.read("p1")).toBeNull();
     expect(continuations).toEqual([
       {
         connection: { userId: "u1", provider: "onedrive" },
@@ -599,6 +598,53 @@ describe("runDeltaSync — adapter driver", () => {
         resumeLink: SECOND_PAGE,
       },
     ]);
+  });
+
+  it("resumes a continuation from the bell's resumeLink, keeps the old terminal cursor, and re-enqueues its own link when it defers again", async () => {
+    const oldCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=old-terminal";
+    const nextAfterResume = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=page-3";
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.nextLink": nextAfterResume }));
+      },
+    };
+    const deltaCursor = makeDeltaCursorStore();
+    deltaCursor.read.mockResolvedValue({
+      deltaLink: oldCursor,
+      updatedAt: "2026-09-01T00:00:00.000Z",
+    });
+    const continuations: DeltaContinuation[] = [];
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: deltaCursor,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [profile],
+      initialUrl: INITIAL_URL,
+      resumeLink: SECOND_PAGE,
+      pageBudget: 1,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+    });
+
+    expect(requested).toEqual([SECOND_PAGE]);
+    expect(deltaCursor.write).not.toHaveBeenCalled();
+    expect((await deltaCursor.read("p1"))?.deltaLink).toBe(oldCursor);
+    expect(continuations).toEqual([
+      {
+        connection: { userId: "u1", provider: "onedrive" },
+        profileId: "p1",
+        resumeLink: nextAfterResume,
+      },
+    ]);
+    expect(result.pagesCompleted).toBe(1);
+    expect(result.pagesRemaining).toBeNull();
   });
   it("leaves the token and the continuation alone when landing fails, so the retry re-walks the same pages", async () => {
     const { client } = twoPageClient();

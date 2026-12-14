@@ -184,6 +184,7 @@ export function buildDeltaRunner(): (trigger: DeltaTrigger) => Promise<DeltaSync
       connection,
       profiles,
       initialUrl: env("GRAPH_DRIVE_ROOT_DELTA_URL", DEFAULT_DRIVE_ROOT_DELTA_URL),
+      ...(trigger.resumeLink === undefined ? {} : { resumeLink: trigger.resumeLink }),
       requestContinuation: async (continuation) => {
         await sqsClient().send(
           new SendMessageCommand(
@@ -193,6 +194,9 @@ export function buildDeltaRunner(): (trigger: DeltaTrigger) => Promise<DeltaSync
                 userId: continuation.connection.userId,
                 provider: continuation.connection.provider,
                 profileId: continuation.profileId,
+                ...(continuation.resumeLink === undefined
+                  ? {}
+                  : { resumeLink: continuation.resumeLink }),
               } satisfies DeltaTrigger,
               // A deferred continuation keeps the existing profileId:resumeLink
               // identity, so two sends of the same resume point collapse into

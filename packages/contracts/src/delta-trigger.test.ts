@@ -32,10 +32,15 @@ describe("createDeltaTriggerSend", () => {
     });
   });
 
-  it("accepts a continuation body that names one profile", () => {
+  it("accepts a continuation body that names one profile and carries its resume link", () => {
     const send = createDeltaTriggerSend({
       queueUrl: QUEUE_URL,
-      bell: { userId: "user-42", provider: "onedrive", profileId: "profile-notes" },
+      bell: {
+        userId: "user-42",
+        provider: "onedrive",
+        profileId: "profile-notes",
+        resumeLink: "https://graph.example/delta?token=resume",
+      },
       dedupeIdentity: "profile-notes:https://graph.example/delta?token=resume",
     });
 
@@ -43,6 +48,7 @@ describe("createDeltaTriggerSend", () => {
       userId: "user-42",
       provider: "onedrive",
       profileId: "profile-notes",
+      resumeLink: "https://graph.example/delta?token=resume",
     });
     expect(send.MessageGroupId).toBe("user-42:onedrive");
   });

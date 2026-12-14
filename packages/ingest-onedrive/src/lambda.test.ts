@@ -120,10 +120,14 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
   });
 
-  it("passes a profile-addressed continuation through to the runner", async () => {
+  it("passes a profile-addressed continuation and its resume link through to the runner", async () => {
     const runDelta = vi.fn().mockResolvedValue(completed);
     const handler = createAdapterHandler({ runDelta });
-    const continuation = { ...trigger, profileId: "p2" };
+    const continuation = {
+      ...trigger,
+      profileId: "p2",
+      resumeLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=resume",
+    };
 
     const response = await handler(sqsEvent([JSON.stringify(continuation)]));
 

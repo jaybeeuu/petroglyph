@@ -172,10 +172,10 @@ export interface DeltaWalkResult {
   pagesCompleted: number;
   /**
    * The nextLink the walk stopped on when the page budget ran out (outcome
-   * `deferred`). The CALLER persists it: it becomes the stored token only after
-   * this invocation's events are landed, so a crash before then leaves the
-   * previous token authoritative and the retry re-walks the same pages instead
-   * of skipping changes it never processed.
+   * `deferred`). The CALLER puts it on the continuation bell; the cursor row is
+   * left at the previous terminal deltaLink, so a crash before the terminal
+   * write leaves the previous cursor authoritative and the retry re-walks the
+   * pages instead of skipping changes it never processed.
    */
   resumeLink?: string;
   /**
@@ -223,8 +223,13 @@ export interface DeltaWalkOptions {
   store: DeltaCursorStore;
   /** The one profile this walk reads for, and whose cursor it advances. */
   profile: DeltaWalkProfile;
-  /** First-call (no token) full-enumeration URL. */
+  /** First-call (no token) full-enumeration URL, and the reset URL after a 410. */
   initialUrl: string;
+  /**
+   * A continuation's resume link. When present, the walk starts there instead
+   * of at the stored cursor, which names the last finished walk.
+   */
+  resumeLink?: string;
   /**
    * Maximum delta pages fetched in one invocation; defaults to
    * DEFAULT_PAGE_BUDGET. The walk stops at a page boundary, reports `deferred`,
@@ -334,8 +339,8 @@ type Page =
  * `timeBudgetMs` milliseconds and reports `deferred` with a `resumeLink`
  * instead of paging on: a first walk over a whole drive is more work than one
  * Lambda invocation has, and running into the timeout advances nothing. The
- * caller lands the page it was given, persists the resume link, and bells a
- * continuation.
+ * caller lands the page it was given and bells a continuation carrying that
+ * resume link; the cursor row stays at the last terminal `@odata.deltaLink`.
  *
  * Each page is handed to `handlePage` before the next one is requested, and the
  * walk retains nothing across that call, so peak memory follows the page size
@@ -411,7 +416,7 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
     };
   };
 
-  let page = await requestPage(stored?.deltaLink ?? options.initialUrl);
+  let page = await requestPage(options.resumeLink ?? stored?.deltaLink ?? options.initialUrl);
 
   while (true) {
     if (page.kind === "unavailable") {
@@ -449,6 +454,9 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
 
     const deltaLink = parsed.data["@odata.deltaLink"];
     if (deltaLink !== undefined) {
+      // Commit the terminal deltaLink only after this last page is handled: a
+      // crash before the write leaves the previous cursor authoritative, so the
+      // retry re-walks the pages and the event log dedupes the repeats.
       await options.store.write(options.profile.profileId, {
         deltaLink,
         updatedAt: new Date().toISOString(),

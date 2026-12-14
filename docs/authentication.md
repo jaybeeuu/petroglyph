@@ -399,18 +399,18 @@ The adapter's connection-keyed token vault (Delivery 1). One record per (user, p
 
 ### `delta_tokens`
 
-The adapter's per-profile Graph delta cursor: one row per profile, holding the delta link that profile's walk resumes from. The connection-keyed `delta_states` table is retired — its `(userId, provider)` key could not keep two profiles on one connection apart.
+The adapter's per-profile Graph delta cursor: one row per profile, holding the terminal delta link of that profile's last finished walk. The connection-keyed `delta_states` table is retired — its `(userId, provider)` key could not keep two profiles on one connection apart.
 
-| Attribute    | Type        | Description                                                           |
-| ------------ | ----------- | --------------------------------------------------------------------- |
-| `profileId`  | String (PK) | The profile the walk reads for                                        |
-| `deltaLink`  | String?     | The Graph delta link the adapter resumes from; absent on a legacy row |
-| `deltaToken` | String?     | The legacy sync worker's token; not a cursor                          |
-| `updatedAt`  | String      | ISO 8601                                                              |
+| Attribute    | Type        | Description                                                                                       |
+| ------------ | ----------- | ------------------------------------------------------------------------------------------------- |
+| `profileId`  | String (PK) | The profile the walk reads for                                                                    |
+| `deltaLink`  | String?     | The terminal `@odata.deltaLink` the profile's last finished walk ended on; absent on a legacy row |
+| `deltaToken` | String?     | The legacy sync worker's token; not a cursor                                                      |
+| `updatedAt`  | String      | ISO 8601                                                                                          |
 
 **Two writers share this row, and neither may replace it.** The adapter writes `deltaLink` and `updatedAt`; the legacy sync worker writes `deltaToken` and `updatedAt`, until it retires. The write domains are disjoint: the adapter owns `deltaLink` and the legacy worker owns `deltaToken`; `updatedAt` is shared and moved by either writer. Each write sets only its own cursor attribute, because a whole-item put from either side replaces the row and drops the other's cursor — a `/sync/run` that put the item would erase the adapter's `deltaLink`, and the next walk would re-enumerate the whole drive. That constraint is not cosmetic: it is what lets the two sync paths share one row while the legacy worker is still live. A conditional commit on this row must compare the exact `deltaLink` it read, never `updatedAt`, because a legacy `/sync/run` write moves `updatedAt` without touching the cursor (`petroglyph-n20i.10` owns the conditional commit).
 
-The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. The adapter writes the resume `@odata.nextLink` into `deltaLink` after a deferred walk lands the page it stopped on, so the row holds either a terminal `@odata.deltaLink` or, after a deferral, the resume `@odata.nextLink`; the bell carries no resume link — a connection bell carries only the connection, and a continuation bell names one `profileId`.
+The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A stored cursor always names a finished walk: the adapter writes only the terminal `@odata.deltaLink`, after every page has been handed to the event log, and a deferred walk leaves the cursor row untouched. The continuation bell carries the walk's resume `@odata.nextLink` for the one profile it names, so the row never holds a transient pagination position. If a continuation message is lost, the next nudge restarts from the last terminal cursor and re-walks pages already landed; the event log dedupes the repeats, so nothing is lost.
 
 ### `sync_profiles`
 
