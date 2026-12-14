@@ -203,6 +203,20 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("connected");
     });
 
+    it("returns 410 with the deleted-profile error when only a soft-deleted profile exists", async () => {
+      mockStatusReads({
+        connectionItem: makeConnectionRow(),
+        profileItems: [makeProfileRow({ deletedAt: "2026-11-21T00:00:00.000Z" })],
+      });
+      const token = await makeValidToken();
+
+      const res = await app.request("/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      expect(res.status).toBe(410);
+      expect(await res.json()).toEqual({ error: "This profile has been deleted." });
+    });
     it("reports reconnect_required when the vault row requires a reconnect", async () => {
       mockStatusReads({
         connectionItem: makeConnectionRow({ reconnectRequired: true }),
