@@ -1,6 +1,7 @@
 export { syncProfileSchema, isDeletedProfile } from "./sync-profile.js";
 export type { SyncProfile } from "./sync-profile.js";
 export { normalizeSourceFolderPath } from "./source-folder-path.js";
+export { defaultProfileIdForUser } from "./default-profile.js";
 export {
   getProfile,
   listProfiles,

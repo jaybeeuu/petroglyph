@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
@@ -14,7 +15,7 @@ import {
 import { DynamoDBTokenStore } from "./tokens/token-store-ddb.js";
 import { OAuthTokenClient } from "./tokens/token-client.js";
 import { MicrosoftGraphClient } from "./tokens/graph-client.js";
-import { DynamoDBDeltaStateStore } from "./delta/delta-state-store-ddb.js";
+import { DynamoDBDeltaCursorStore } from "./delta/delta-cursor-store-ddb.js";
 import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
 
 /**
@@ -26,7 +27,7 @@ import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
  * unparseable trigger is poison — logged loudly, never retried.
  */
 export function createAdapterHandler(deps: {
-  runDelta: (connection: { userId: string; provider: string }) => Promise<DeltaSyncResult>;
+  runDelta: (trigger: DeltaTrigger) => Promise<DeltaSyncResult>;
   log?: (message: string) => void;
 }): (event: SQSEvent) => Promise<SQSBatchResponse> {
   const log = deps.log ?? console.error;
@@ -131,11 +132,9 @@ function requiredEnv(name: string): string {
 const DEFAULT_DRIVE_ROOT_DELTA_URL =
   "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id,name,eTag,parentReference,file,folder,deleted";
 
-export function buildDeltaRunner(): (connection: {
-  userId: string;
-  provider: string;
-}) => Promise<DeltaSyncResult> {
-  return async (connection) => {
+export function buildDeltaRunner(): (trigger: DeltaTrigger) => Promise<DeltaSyncResult> {
+  return async (trigger) => {
+    const connection = { userId: trigger.userId, provider: trigger.provider };
     const [clientId, clientSecret] = await Promise.all([
       readSsmParameter(
         env("ONEDRIVE_CLIENT_ID_SSM_PATH", "/petroglyph/production/onedrive/client-id"),
@@ -159,6 +158,9 @@ export function buildDeltaRunner(): (connection: {
       await listProfiles(docClient(), requiredEnv("SYNC_PROFILES_TABLE"), connection.userId)
     )
       .filter((profile) => profile.enabled && profile.active)
+      .filter(
+        (profile) => trigger.profileId === undefined || profile.profileId === trigger.profileId,
+      )
       .map((profile) => ({ profileId: profile.profileId, rootPath: profile.sourceFolderPath }));
 
     return runDeltaSync({
@@ -175,13 +177,14 @@ export function buildDeltaRunner(): (connection: {
         client: docClient(),
         tableName: requiredEnv("EVENT_LOG_TABLE"),
       }),
-      deltaStateStore: new DynamoDBDeltaStateStore({
+      deltaCursorStore: new DynamoDBDeltaCursorStore({
         client: docClient(),
-        tableName: requiredEnv("DELTA_TOKENS_TABLE"),
+        tableName: requiredEnv("DELTA_CURSOR_TABLE"),
       }),
       connection,
       profiles,
       initialUrl: env("GRAPH_DRIVE_ROOT_DELTA_URL", DEFAULT_DRIVE_ROOT_DELTA_URL),
+      ...(trigger.resumeLink === undefined ? {} : { resumeLink: trigger.resumeLink }),
       requestContinuation: async (continuation) => {
         await sqsClient().send(
           new SendMessageCommand(
@@ -190,11 +193,20 @@ export function buildDeltaRunner(): (connection: {
               bell: {
                 userId: continuation.connection.userId,
                 provider: continuation.connection.provider,
+                profileId: continuation.profileId,
+                ...(continuation.resumeLink === undefined
+                  ? {}
+                  : { resumeLink: continuation.resumeLink }),
               } satisfies DeltaTrigger,
-              // The resume link is the identity of one continuation: one per page
-              // boundary, so two sends of the same point collapse into one walk
-              // while two different points do not.
-              dedupeIdentity: continuation.resumeLink,
+              // A deferred continuation keeps the existing profileId:resumeLink
+              // identity, so two sends of the same resume point collapse into
+              // one bell. A not-yet-walked profile has no resume link yet, so
+              // each hand-off is distinct rather than collapsing inside SQS's
+              // five-minute window and losing a later change.
+              dedupeIdentity:
+                continuation.resumeLink === undefined
+                  ? `${continuation.profileId}:pending:${randomUUID()}`
+                  : `${continuation.profileId}:${continuation.resumeLink}`,
             }),
           ),
         );

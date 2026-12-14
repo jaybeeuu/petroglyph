@@ -1,4 +1,5 @@
 import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { SendMessageCommand } from "@aws-sdk/client-sqs";
 import type { SyncProfile } from "@petroglyph/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -48,6 +49,7 @@ vi.stubGlobal("fetch", mockFetch);
 
 import { buildDeltaRunner } from "./lambda.js";
 import { DEFAULT_PAGE_BUDGET } from "./delta/delta-walk.js";
+import type { DeltaCursor } from "./delta/delta-cursor-store.js";
 
 /**
  * The real adapter shell reads every table from the environment; these are the
@@ -126,15 +128,19 @@ function deltaResponse(items: { [key: string]: unknown }[]): Response {
   );
 }
 
-function wireDynamo(profiles: SyncProfile[] = []): void {
+function wireDynamo(profiles: SyncProfile[] = [], cursor?: DeltaCursor): void {
   mockDocSend.mockImplementation((command: unknown) => {
     if (command instanceof QueryCommand) {
       return Promise.resolve({ Items: profiles });
     }
     if (command instanceof GetCommand) {
-      return Promise.resolve(
-        command.input.TableName === TABLES.refreshTokens ? { Item: makeTokenRecord() } : {},
-      );
+      if (command.input.TableName === TABLES.refreshTokens) {
+        return Promise.resolve({ Item: makeTokenRecord() });
+      }
+      if (command.input.TableName === TABLES.deltaTokens && cursor !== undefined) {
+        return Promise.resolve({ Item: cursor });
+      }
+      return Promise.resolve({});
     }
     if (command instanceof PutCommand || command instanceof UpdateCommand) {
       return Promise.resolve({});
@@ -173,7 +179,7 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     vi.stubEnv("REFRESH_TOKENS_TABLE", TABLES.refreshTokens);
     vi.stubEnv("SYNC_PROFILES_TABLE", TABLES.syncProfiles);
     vi.stubEnv("EVENT_LOG_TABLE", TABLES.eventLog);
-    vi.stubEnv("DELTA_TOKENS_TABLE", TABLES.deltaTokens);
+    vi.stubEnv("DELTA_CURSOR_TABLE", TABLES.deltaTokens);
     vi.stubEnv("STAGED_PDFS_BUCKET", STAGED_BUCKET);
     vi.stubEnv("DELTA_TRIGGER_QUEUE_URL", DELTA_TRIGGER_QUEUE_URL);
   });
@@ -241,7 +247,7 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     ["REFRESH_TOKENS_TABLE"],
     ["SYNC_PROFILES_TABLE"],
     ["EVENT_LOG_TABLE"],
-    ["DELTA_TOKENS_TABLE"],
+    ["DELTA_CURSOR_TABLE"],
     ["STAGED_PDFS_BUCKET"],
     ["DELTA_TRIGGER_QUEUE_URL"],
   ])("throws naming %s when the variable is unset", async (name) => {
@@ -307,10 +313,87 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
       };
     };
     expect(sent.input.QueueUrl).toBe(DELTA_TRIGGER_QUEUE_URL);
-    expect(JSON.parse(sent.input.MessageBody)).toEqual(CONNECTION);
+    expect(JSON.parse(sent.input.MessageBody)).toEqual({
+      ...CONNECTION,
+      profileId: "profile-notes",
+      resumeLink: deltaPageLink(DEFAULT_PAGE_BUDGET + 1),
+    });
+    // A deferred walk leaves the cursor row untouched: the bell carries the
+    // resume link instead.
+    expect(
+      mockDocSend.mock.calls.some(
+        (call) =>
+          call[0] instanceof UpdateCommand && call[0].input.TableName === TABLES.deltaTokens,
+      ),
+    ).toBe(false);
     // Same FIFO group as the connection's other bells, so the continuation
     // cannot race the walk it continues.
     expect(sent.input.MessageGroupId).toBe("user-1:onedrive");
     expect(sent.input.MessageDeduplicationId).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("walks one profile from a bell covering two and enqueues one continuation naming the other", async () => {
+    wireDynamo([
+      makeProfile({ profileId: "profile-notes", sourceFolderPath: "notes" }),
+      makeProfile({ profileId: "profile-other", sourceFolderPath: "other" }),
+    ]);
+    wireGraph([fileItem("file-notes", "notes")]);
+
+    const result = await buildDeltaRunner()(CONNECTION);
+
+    expect(result).toMatchObject({ outcome: "completed", landed: 1, pagesRemaining: null });
+    expect(landedS3Keys()).toEqual(["staging/v1/profile-notes/notes/file-notes.pdf"]);
+    expect(mockSqsSend).toHaveBeenCalledTimes(1);
+    let sentQueueUrl: string | undefined;
+    let sentBody: string | undefined;
+    let sentGroupId: string | undefined;
+    for (const call of mockSqsSend.mock.calls) {
+      const command: unknown = call[0];
+      if (command instanceof SendMessageCommand) {
+        sentQueueUrl = command.input.QueueUrl;
+        sentBody = command.input.MessageBody;
+        sentGroupId = command.input.MessageGroupId;
+      }
+    }
+    expect(sentQueueUrl).toBe(DELTA_TRIGGER_QUEUE_URL);
+    expect(sentBody).toBe(JSON.stringify({ ...CONNECTION, profileId: "profile-other" }));
+    expect(sentGroupId).toBe("user-1:onedrive");
+  });
+
+  it("walks only the profile its continuation names and enqueues nothing", async () => {
+    wireDynamo([
+      makeProfile({ profileId: "profile-notes", sourceFolderPath: "notes" }),
+      makeProfile({ profileId: "profile-other", sourceFolderPath: "other" }),
+    ]);
+    wireGraph([fileItem("file-other", "other")]);
+
+    const result = await buildDeltaRunner()({ ...CONNECTION, profileId: "profile-other" });
+
+    expect(result).toMatchObject({ outcome: "completed", landed: 1, pagesRemaining: 0 });
+    expect(landedS3Keys()).toEqual(["staging/v1/profile-other/other/file-other.pdf"]);
+    expect(mockSqsSend).not.toHaveBeenCalled();
+  });
+
+  it("resumes a continuation from the bell's resumeLink while the row stays at the old terminal cursor", async () => {
+    const oldCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=old-terminal";
+    const resumeLink = deltaPageLink(2);
+    wireDynamo([makeProfile()], {
+      deltaLink: oldCursor,
+      updatedAt: "2026-09-29T00:00:00.000Z",
+    });
+    mockFetch.mockImplementation(() => {
+      return Promise.resolve(
+        new Response(JSON.stringify({ value: [], "@odata.deltaLink": DONE_PAGE }), { status: 200 }),
+      );
+    });
+
+    const result = await buildDeltaRunner()({
+      ...CONNECTION,
+      profileId: "profile-notes",
+      resumeLink,
+    });
+
+    expect(result).toMatchObject({ outcome: "completed", pagesCompleted: 1 });
+    expect(fetchedUrls()).toEqual([resumeLink]);
   });
 });

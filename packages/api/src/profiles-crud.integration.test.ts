@@ -124,7 +124,8 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
   it("reports connected after a connect followed by a profile update", async () => {
     const userId = "user-status";
     // The connect path stamps `oneDriveConnected` on the default profile.
-    await putStoredProfile({ profileId: "default", oneDriveConnected: true }, userId);
+    const defaultProfileId = `default:${userId}`;
+    await putStoredProfile({ profileId: defaultProfileId, oneDriveConnected: true }, userId);
     await dynamo.send(
       new PutCommand({
         TableName: USERS_TABLE,
@@ -134,7 +135,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
 
     const updateResponse = await request(
       "PUT",
-      "/profiles/default",
+      `/profiles/${defaultProfileId}`,
       { pollingIntervalMinutes: 10 },
       userId,
     );

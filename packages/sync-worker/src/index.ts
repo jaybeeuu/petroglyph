@@ -32,8 +32,16 @@ function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
 }
 
-function deltaTokensTableName(): string {
-  return process.env["DELTA_TOKENS_TABLE"] ?? "petroglyph-delta-tokens-default";
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+function deltaCursorTableName(): string {
+  return requiredEnv("DELTA_CURSOR_TABLE");
 }
 
 function syncJobsTableName(): string {
@@ -190,7 +198,7 @@ async function readDeltaToken(profileId: string): Promise<string | undefined> {
   try {
     const result = await docClient().send(
       new GetCommand({
-        TableName: deltaTokensTableName(),
+        TableName: deltaCursorTableName(),
         Key: { profileId },
       }),
     );
@@ -341,14 +349,22 @@ async function sendIngestMessage(file: GraphDriveFileItem, profileId: string): P
   );
 }
 
+/**
+ * Writes the legacy token beside the adapter's cursor rather than over it.
+ *
+ * The adapter keeps its own cursor on the same profileId row as `deltaLink`.
+ * A whole-item put here would replace that row and drop the cursor, so the
+ * legacy write sets only the attributes it owns.
+ */
 async function storeDeltaToken(profileId: string, deltaToken: string): Promise<void> {
   await docClient().send(
-    new PutCommand({
-      TableName: deltaTokensTableName(),
-      Item: {
-        profileId,
-        deltaToken,
-        updatedAt: new Date().toISOString(),
+    new UpdateCommand({
+      TableName: deltaCursorTableName(),
+      Key: { profileId },
+      UpdateExpression: "SET deltaToken = :deltaToken, updatedAt = :updatedAt",
+      ExpressionAttributeValues: {
+        ":deltaToken": deltaToken,
+        ":updatedAt": new Date().toISOString(),
       },
     }),
   );

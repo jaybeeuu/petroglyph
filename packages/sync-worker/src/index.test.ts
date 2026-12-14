@@ -73,7 +73,7 @@ function mockTokenRecord({
 describe("sync-worker handler", () => {
   beforeEach(() => {
     vi.stubEnv("FILE_RECORDS_TABLE", "petroglyph-file-records-test");
-    vi.stubEnv("DELTA_TOKENS_TABLE", "petroglyph-delta-tokens-test");
+    vi.stubEnv("DELTA_CURSOR_TABLE", "petroglyph-delta-tokens-test");
     vi.stubEnv("SYNC_JOBS_TABLE", "petroglyph-sync-jobs-test");
     vi.stubEnv("REFRESH_TOKENS_TABLE", "petroglyph-refresh-tokens-test");
     vi.stubEnv(
@@ -88,6 +88,45 @@ describe("sync-worker handler", () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("fails loudly naming DELTA_CURSOR_TABLE when the cursor table is unset", async () => {
+    vi.stubEnv("DELTA_CURSOR_TABLE", "");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockDocSend.mockImplementation((command: unknown) => {
+      if (command instanceof GetCommand) {
+        return Promise.resolve({ Item: mockTokenRecord() });
+      }
+      return Promise.resolve({});
+    });
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ value: [] }),
+    });
+
+    const result = await handler(
+      makeEvent({
+        jobId: "job-missing-cursor-table",
+        profileId: "profile-1",
+        sourceFolderPath: "OnyxBoox",
+        userId: "user-42",
+      }),
+    );
+    errorSpy.mockRestore();
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "message-123" }]);
+    let errorMessage: unknown;
+    mockDocSend.mock.calls.forEach((call) => {
+      const command: unknown = call[0];
+      if (
+        command instanceof UpdateCommand &&
+        command.input.TableName === "petroglyph-sync-jobs-test" &&
+        command.input.ExpressionAttributeValues?.[":status"] === "failed"
+      ) {
+        errorMessage = command.input.ExpressionAttributeValues[":errorMessage"];
+      }
+    });
+    expect(errorMessage).toContain("DELTA_CURSOR_TABLE");
   });
 
   it("processes a sync job and updates status to completed with file count", async () => {
@@ -180,12 +219,14 @@ describe("sync-worker handler", () => {
     ];
     expect(updateCommand.input.ExpressionAttributeValues[":fileCount"]).toBe(2);
 
-    // Check that delta token was stored
-    const deltaTokenPut = mockDocSend.mock.calls.find(
+    // Check that the delta token was stored as a partial update, so the
+    // adapter's deltaLink on the same profileId row survives the legacy run
+    const deltaTokenUpdate = mockDocSend.mock.calls.find(
       ([command]) =>
-        command instanceof PutCommand && command.input.TableName === "petroglyph-delta-tokens-test",
+        command instanceof UpdateCommand &&
+        command.input.TableName === "petroglyph-delta-tokens-test",
     );
-    expect(deltaTokenPut).toBeDefined();
+    expect(deltaTokenUpdate).toBeDefined();
   });
 
   it("updates job status to failed when Graph API fails", async () => {
