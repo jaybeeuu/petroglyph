@@ -41,7 +41,6 @@ function makeProfileRow(overrides: Partial<SyncProfile> = {}): SyncProfile {
     userId: "user-42",
     name: "My Profile",
     sourceFolderPath: "onyx/NoteAir5C/Notebooks",
-    destinationVaultPath: "handwritten",
     pollingIntervalMinutes: 5,
     enabled: true,
     active: true,

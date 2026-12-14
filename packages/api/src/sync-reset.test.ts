@@ -31,7 +31,6 @@ function makeProfile(profileId: string): object {
     userId: "user-42",
     name: `profile ${profileId}`,
     sourceFolderPath: "docs",
-    destinationVaultPath: "inbox",
     pollingIntervalMinutes: 5,
     enabled: true,
     active: false,

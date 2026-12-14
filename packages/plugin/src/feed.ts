@@ -73,9 +73,10 @@ function vaultSegments(path: string): string[] | undefined {
 }
 
 /**
- * The vault root a profile writes to when its destination is empty. The default
- * lives here, not at each call site, so an install that never set a destination
- * keeps landing files in `handwritten/` and no synced file moves.
+ * The legacy vault root a blank stored destination resolves to. The sync path
+ * requires a stored destination before it resolves the root, so an install
+ * that never set a destination stops syncing and says so instead of landing
+ * files here.
  */
 export const DEFAULT_VAULT_ROOT = "handwritten";
 
@@ -89,7 +90,8 @@ export type VaultRoot = { ok: true; root: string } | { ok: false };
  * Canonical form of a profile's `destinationVaultPath`: leading, trailing and
  * repeated separators are stripped, and inner whitespace is dropped, so
  * `//a//b/` and `a/b` name the same folder. A blank value keeps
- * `DEFAULT_VAULT_ROOT`.
+ * `DEFAULT_VAULT_ROOT`; the sync path rejects a missing destination before it
+ * calls this.
  *
  * A `..` segment is rejected rather than resolved: `..` climbs out of the
  * vault, and a write must never follow it. Every other value is relative to
