@@ -12,8 +12,9 @@ export interface DeltaCursor {
 
 /**
  * Change-token storage per PROFILE. The walk reads one row and writes it back
- * when it reaches a terminal deltaLink; walk serialization per profile makes
- * CAS unnecessary here (petroglyph-n20i.10 makes the commit conditional).
+ * at a terminal deltaLink; the adapter also persists a deferred walk's resume
+ * nextLink. Walk serialization per profile makes CAS unnecessary here
+ * (petroglyph-n20i.10 makes the commit conditional).
  */
 export interface DeltaCursorStore {
   read(profileId: string): Promise<DeltaCursor | null>;

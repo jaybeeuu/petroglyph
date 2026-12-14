@@ -18,30 +18,27 @@ export interface DeltaSyncResult {
   /** Delta pages fetched and classified by this invocation, across profiles. */
   pagesCompleted: number;
   /**
-   * Whole pages left for a later invocation: 0 when every walk reached its
-   * terminal change token, null when pages remain. Graph's delta reports no
-   * total, so "some remain" is the most a deferred walk can honestly say.
+   * Whole pages left for a later invocation: 0 when the walk reached its
+   * terminal change token and no profiles remain, null when pages or profiles
+   * remain. Graph's delta reports no total, so "some remain" is the most a
+   * deferred walk can honestly say.
    */
   pagesRemaining: number | null;
 }
 
-/** One profile whose walk spent its page budget, and the page it stopped on. */
-export interface DeferredProfile {
-  profileId: string;
-  resumeLink: string;
-}
-
 /**
- * A walk that spent its page budget hands this to the caller: the connection
- * whose bells carry the continuation — a bell addresses the connection, and
- * every profile resumes from its own stored cursor — and the profiles that
- * stopped. The resume links are also the natural FIFO deduplication basis: two
- * sends of the same set of resume points are the same continuation, two
- * different sets are different chunks of the same catch-up.
+ * A continuation for one profile. A bell covering one profile defers with its
+ * resume link; a bell covering several walks one and hands every remaining
+ * profile on with no resume link, so each gets its own invocation. The resume
+ * link is the FIFO deduplication basis for a deferred walk: two sends of the
+ * same `profileId:resumeLink` are the same continuation.
  */
 export interface DeltaContinuation {
   connection: { userId: string; provider: string };
-  deferred: DeferredProfile[];
+  /** The one profile the continuation's invocation must walk. */
+  profileId: string;
+  /** Present only when the walk deferred: the `@odata.nextLink` it stopped on. */
+  resumeLink?: string;
 }
 
 export interface RunDeltaSyncOptions {
@@ -55,25 +52,28 @@ export interface RunDeltaSyncOptions {
   /** Pages this invocation may walk; see DeltaWalkOptions.pageBudget. */
   pageBudget?: number;
   /**
-   * Enqueues the next bell after a walk spends its page budget. Required: a
-   * deferred walk with nothing to continue it stops the catch-up dead, and the
-   * stored resume link silently goes stale.
+   * Enqueues a continuation naming one profile: the next bell after a walk
+   * spends its page budget, or the hand-off for a profile a multi-profile bell
+   * did not walk. Required: a deferred walk with nothing to continue it stops
+   * the catch-up dead, and the stored resume link silently goes stale.
    */
   requestContinuation: (continuation: DeltaContinuation) => Promise<void>;
   log?: (message: string) => void;
 }
 
 /**
- * The adapter's lambda driver: one bell/Sync-Now trigger → walk each eligible
+ * The adapter's lambda driver: one bell/Sync-Now trigger → walk one eligible
  * profile's delta → fetch + gate + land every change → emit business events to
  * the registry.
  *
- * One walk per profile, because the cursor is a per-profile read position
- * (petroglyph-n20i.11): a connection-wide walk would move one cursor past
- * another profile's changes, and the two profiles cannot share it. A profile
- * whose walk fails stops the invocation — the message is redelivered and every
- * profile resumes from its own stored cursor, so nothing is skipped and no
- * profile is walked twice.
+ * One walk per invocation, because the cursor is a per-profile read position
+ * (petroglyph-n20i.11) and one profile's walk can spend the whole 180 s budget:
+ * a connection-wide walk would move cursors for profiles it passed and could
+ * run two profiles past the Lambda timeout. A bell covering several profiles
+ * walks the first and hands every remaining profile on as its own continuation
+ * message before the walk starts, so a failed or slow walk cannot strand them.
+ * A profile-addressed continuation walks only that profile and fans out
+ * nothing.
  *
  * The walker owns the change token; a failed walk processes nothing the walk
  * did not reach, and the caller redelivers. Each change's CE id is deterministic
@@ -98,84 +98,101 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   let deleted = 0;
   let skipped = 0;
   let pagesCompleted = 0;
-  const deferred: DeferredProfile[] = [];
 
-  for (const profile of options.profiles) {
-    const walk = await walkDelta({
-      client: options.client,
-      store: options.deltaCursorStore,
-      profile,
-      initialUrl: options.initialUrl,
-      ...(options.pageBudget === undefined ? {} : { pageBudget: options.pageBudget }),
-      // Land each page as the walk hands it over: the walk holds nothing between
-      // pages, so peak memory is one page's changes and one item's content, not
-      // the whole drive (petroglyph-63vq). A throw here (S3, DynamoDB) rejects
-      // the walk, so the cursor stays where it was and the retry re-walks the
-      // page.
-      handlePage: async (events) => {
-        for (const change of events) {
-          const outcome = await processChange(change, {
-            graph: options.client,
-            store: options.store,
-            eventLog: options.eventLog,
-            emissionId: emissionIdFor(change, log),
-            log,
-          });
-          if (outcome === "landed") {
-            landed += 1;
-          } else if (outcome === "deleted") {
-            deleted += 1;
-          } else {
-            // "deduped" lands here: the log already held source+id, so no write
-            // happened and it must not inflate the landed/deleted counters.
-            skipped += 1;
-          }
-        }
-      },
-    });
-    pagesCompleted += walk.pagesCompleted;
+  const [profile, ...remainingProfiles] = options.profiles;
 
-    if (walk.outcome === "failed") {
-      // Page progress AND the cause: a failed walk that reports no page count is
-      // indistinguishable from one that never started, and a bare count leaves
-      // the operator needing a manual Graph probe. The line carries no token,
-      // resume link or presigned URL — item ids only.
-      log(
-        `[adapter] delta walk failed for profile ${profile.profileId}: ` +
-          `after ${walk.pagesCompleted} page(s): ${describeFailure(walk.failure)}`,
-      );
-      return {
-        outcome: "failed",
-        landed,
-        deleted,
-        skipped,
-        pagesCompleted,
-        pagesRemaining: null,
-      };
-    }
-
-    if (walk.resumeLink !== undefined) {
-      // Persist the resume point only now, with every change this invocation
-      // fetched already in the event log. A crash anywhere above leaves the
-      // previous cursor authoritative, so the retry re-walks the same pages and
-      // the event log dedupes the repeats — nothing is skipped.
-      await options.deltaCursorStore.write(profile.profileId, {
-        deltaLink: walk.resumeLink,
-        updatedAt: new Date().toISOString(),
-      });
-      deferred.push({ profileId: profile.profileId, resumeLink: walk.resumeLink });
-      log(
-        `[adapter] delta walk deferred for profile ${profile.profileId}: ` +
-          `${walk.pagesCompleted} page(s) completed, more remain`,
-      );
-    }
+  // Hand the remaining profiles on before walking: if this walk fails or runs
+  // long, the others are already queued and are not stranded behind it. Each
+  // continuation names one profile, so its invocation walks only that profile.
+  for (const remaining of remainingProfiles) {
+    await options.requestContinuation({ connection, profileId: remaining.profileId });
   }
 
-  if (deferred.length > 0) {
-    await options.requestContinuation({ connection, deferred });
+  if (profile === undefined) {
+    return {
+      outcome: "completed",
+      landed,
+      deleted,
+      skipped,
+      pagesCompleted,
+      pagesRemaining: 0,
+    };
+  }
+
+  const walk = await walkDelta({
+    client: options.client,
+    store: options.deltaCursorStore,
+    profile,
+    initialUrl: options.initialUrl,
+    ...(options.pageBudget === undefined ? {} : { pageBudget: options.pageBudget }),
+    // Land each page as the walk hands it over: the walk holds nothing between
+    // pages, so peak memory is one page's changes and one item's content, not
+    // the whole drive (petroglyph-63vq). A throw here (S3, DynamoDB) rejects
+    // the walk, so the cursor stays where it was and the retry re-walks the
+    // page.
+    handlePage: async (events) => {
+      for (const change of events) {
+        const outcome = await processChange(change, {
+          graph: options.client,
+          store: options.store,
+          eventLog: options.eventLog,
+          emissionId: emissionIdFor(change, log),
+          log,
+        });
+        if (outcome === "landed") {
+          landed += 1;
+        } else if (outcome === "deleted") {
+          deleted += 1;
+        } else {
+          // "deduped" lands here: the log already held source+id, so no write
+          // happened and it must not inflate the landed/deleted counters.
+          skipped += 1;
+        }
+      }
+    },
+  });
+  pagesCompleted += walk.pagesCompleted;
+
+  if (walk.outcome === "failed") {
+    // Page progress AND the cause: a failed walk that reports no page count is
+    // indistinguishable from one that never started, and a bare count leaves
+    // the operator needing a manual Graph probe. The line carries no token,
+    // resume link or presigned URL — item ids only. The remaining profiles were
+    // already handed on above, so SQS redelivering this bell retries only the
+    // failed profile.
     log(
-      `[adapter] continuation enqueued for ${connection.userId}/${connection.provider}: ` +
-        `${deferred.length} profile(s) resume from their stored cursor`,
+      `[adapter] delta walk failed for profile ${profile.profileId}: ` +
+        `after ${walk.pagesCompleted} page(s): ${describeFailure(walk.failure)}`,
+    );
+    return {
+      outcome: "failed",
+      landed,
+      deleted,
+      skipped,
+      pagesCompleted,
+      pagesRemaining: null,
+    };
+  }
+
+  if (walk.resumeLink !== undefined) {
+    // Persist the resume point only now, with every change this invocation
+    // fetched already in the event log. This profile's walk runs alone before
+    // the cursor moves, so a crash anywhere above leaves the previous cursor
+    // authoritative and the retry re-walks the same pages while the event log
+    // dedupes the repeats — nothing is skipped. Remaining profiles were already
+    // handed on before this walk began.
+    await options.deltaCursorStore.write(profile.profileId, {
+      deltaLink: walk.resumeLink,
+      updatedAt: new Date().toISOString(),
+    });
+    await options.requestContinuation({
+      connection,
+      profileId: profile.profileId,
+      resumeLink: walk.resumeLink,
+    });
+    log(
+      `[adapter] delta walk deferred for profile ${profile.profileId}: ` +
+        `${walk.pagesCompleted} page(s) completed, more remain`,
     );
     return {
       outcome: "completed",
@@ -193,7 +210,7 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
     deleted,
     skipped,
     pagesCompleted,
-    pagesRemaining: 0,
+    pagesRemaining: remainingProfiles.length > 0 ? null : 0,
   };
 }
 

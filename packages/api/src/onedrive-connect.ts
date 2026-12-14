@@ -3,6 +3,7 @@ import { z } from "zod";
 import { DeleteCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { bridgeOnedriveCallback, connectOnedrive } from "@petroglyph/contracts/operations";
+import { defaultProfileIdForUser } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 import { writeInitialConnectionTokens } from "./token-vault.js";
@@ -143,7 +144,7 @@ async function upsertSyncProfile(userId: string): Promise<void> {
   await docClient().send(
     new UpdateCommand({
       TableName: syncProfilesTable(),
-      Key: { userId, profileId: "default" },
+      Key: { userId, profileId: defaultProfileIdForUser(userId) },
       UpdateExpression:
         "SET createdAt = if_not_exists(createdAt, :now), " +
         "updatedAt = :now, " +

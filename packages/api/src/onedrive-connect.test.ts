@@ -127,17 +127,20 @@ function setupFetchMock(
   });
 }
 
-async function makeToken(): Promise<string> {
+async function makeToken(userId = USER_ID): Promise<string> {
   return new SignJWT({ username: USERNAME })
     .setProtectedHeader({ alg: "RS256" })
-    .setSubject(USER_ID)
+    .setSubject(userId)
     .setIssuedAt()
     .setExpirationTime("1h")
     .sign(privateKey);
 }
 
-async function postConnect(body: { code?: string; state?: string }): Promise<Response> {
-  const token = await makeToken();
+async function postConnect(
+  body: { code?: string; state?: string },
+  userId = USER_ID,
+): Promise<Response> {
+  const token = await makeToken(userId);
   return app.request("/onedrive/connect", {
     method: "POST",
     headers: {
@@ -488,7 +491,7 @@ describe("POST /onedrive/connect", () => {
     ];
     expect(syncProfileCmd.input.TableName).toBe("petroglyph-sync-profiles-test");
     expect(syncProfileCmd.input.Key.userId).toBe(USER_ID);
-    expect(syncProfileCmd.input.Key.profileId).toBe("default");
+    expect(syncProfileCmd.input.Key.profileId).toBe("default:user-abc-123");
     expect(syncProfileCmd.input.ExpressionAttributeValues[":true"]).toBe(true);
     expect(typeof syncProfileCmd.input.ExpressionAttributeValues[":now"]).toBe("string");
 
@@ -520,6 +523,27 @@ describe("POST /onedrive/connect", () => {
     expect(userCmd.input.Key.userId).toBe(USER_ID);
     expect(userCmd.input.UpdateExpression).toContain("oneDriveStatus");
     expect(userCmd.input.ExpressionAttributeValues[":status"]).toBe("connected");
+  });
+
+  it("gives two users different default profile ids, so their cursor rows cannot collide", async () => {
+    setupDynamoMock(makeStateItem());
+    setupFetchMock();
+
+    await postConnect({ code: VALID_CODE, state: VALID_STATE }, "user-one");
+    await postConnect({ code: VALID_CODE, state: VALID_STATE }, "user-two");
+
+    const profileKeys: unknown[] = [];
+    for (const call of mockDbSend.mock.calls) {
+      const command: unknown = call[0];
+      if (
+        command instanceof UpdateCommand &&
+        command.input.TableName === "petroglyph-sync-profiles-test"
+      ) {
+        profileKeys.push(command.input.Key?.["profileId"]);
+      }
+    }
+
+    expect(profileKeys).toEqual(["default:user-one", "default:user-two"]);
   });
 
   // ── Behaviour 9: returns 200 { status: 'connected' } ────────────────────

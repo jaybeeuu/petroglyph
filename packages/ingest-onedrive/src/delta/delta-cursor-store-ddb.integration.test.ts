@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { CreateTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
+import { defaultProfileIdForUser } from "@petroglyph/core";
 import { DynamoDBDeltaCursorStore } from "./delta-cursor-store-ddb.js";
 import type { DeltaCursorStore } from "./delta-cursor-store.js";
 
@@ -79,6 +80,21 @@ describe("delta cursor store against LocalStack DDB", () => {
     expect(cursorB?.deltaLink).toBe("https://graph.microsoft.com/v1.0/me/drive/root/delta?token=b");
   }, 30_000);
 
+  it("keeps two users' default-profile cursors apart, so user A's cursor is not readable as user B's", async () => {
+    const userAProfileId = defaultProfileIdForUser("user-a");
+    const userBProfileId = defaultProfileIdForUser("user-b");
+    expect(userAProfileId).not.toBe(userBProfileId);
+    await store.write(userAProfileId, {
+      deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=user-a",
+      updatedAt: "2026-09-01T00:00:02.000Z",
+    });
+
+    await expect(store.read(userBProfileId)).resolves.toBeNull();
+    await expect(store.read(userAProfileId)).resolves.toMatchObject({
+      deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=user-a",
+    });
+  }, 30_000);
+
   it("clear removes the stored cursor so a reset walk starts from scratch", async () => {
     await store.write("profile-reset", {
       deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=reset",
@@ -88,6 +104,29 @@ describe("delta cursor store against LocalStack DDB", () => {
     await store.clear("profile-reset");
 
     await expect(store.read("profile-reset")).resolves.toBeNull();
+  }, 30_000);
+
+  it("clear removes only deltaLink and keeps the legacy worker's deltaToken on the shared row", async () => {
+    await client.send(
+      new PutCommand({
+        TableName: TABLE_NAME,
+        Item: {
+          profileId: "profile-shared-reset",
+          deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=adapter",
+          deltaToken: "legacy-opaque-token",
+          updatedAt: "2026-09-01T00:00:03.000Z",
+        },
+      }),
+    );
+
+    await store.clear("profile-shared-reset");
+
+    const row = await client.send(
+      new GetCommand({ TableName: TABLE_NAME, Key: { profileId: "profile-shared-reset" } }),
+    );
+    expect(row.Item).toMatchObject({ deltaToken: "legacy-opaque-token" });
+    expect(row.Item).not.toHaveProperty("deltaLink");
+    await expect(store.read("profile-shared-reset")).resolves.toBeNull();
   }, 30_000);
 
   it("a malformed stored cursor is rejected by the schema on read", async () => {

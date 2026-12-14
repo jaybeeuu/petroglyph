@@ -90,6 +90,45 @@ describe("sync-worker handler", () => {
     vi.unstubAllEnvs();
   });
 
+  it("fails loudly naming DELTA_CURSOR_TABLE when the cursor table is unset", async () => {
+    vi.stubEnv("DELTA_CURSOR_TABLE", "");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockDocSend.mockImplementation((command: unknown) => {
+      if (command instanceof GetCommand) {
+        return Promise.resolve({ Item: mockTokenRecord() });
+      }
+      return Promise.resolve({});
+    });
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ value: [] }),
+    });
+
+    const result = await handler(
+      makeEvent({
+        jobId: "job-missing-cursor-table",
+        profileId: "profile-1",
+        sourceFolderPath: "OnyxBoox",
+        userId: "user-42",
+      }),
+    );
+    errorSpy.mockRestore();
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "message-123" }]);
+    let errorMessage: unknown;
+    mockDocSend.mock.calls.forEach((call) => {
+      const command: unknown = call[0];
+      if (
+        command instanceof UpdateCommand &&
+        command.input.TableName === "petroglyph-sync-jobs-test" &&
+        command.input.ExpressionAttributeValues?.[":status"] === "failed"
+      ) {
+        errorMessage = command.input.ExpressionAttributeValues[":errorMessage"];
+      }
+    });
+    expect(errorMessage).toContain("DELTA_CURSOR_TABLE");
+  });
+
   it("processes a sync job and updates status to completed with file count", async () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {

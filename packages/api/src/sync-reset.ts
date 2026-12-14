@@ -1,10 +1,10 @@
 import { BatchWriteCommand, QueryCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { resetSync } from "@petroglyph/contracts/operations";
+import { defaultProfileIdForUser } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 
-const DEFAULT_PROFILE_ID = "default";
 const BATCH_DELETE_LIMIT = 25;
 const MAX_BATCH_DELETE_ATTEMPTS = 5;
 
@@ -21,8 +21,16 @@ function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
 }
 
-function deltaTokensTableName(): string {
-  return process.env["DELTA_CURSOR_TABLE"] ?? "petroglyph-delta-tokens-default";
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+function deltaCursorTableName(): string {
+  return requiredEnv("DELTA_CURSOR_TABLE");
 }
 
 function parseFileRecordKeys(items: unknown[] | undefined): FileRecordKey[] {
@@ -96,7 +104,7 @@ async function deleteDeltaToken(profileId: string): Promise<void> {
   try {
     await docClient().send(
       new DeleteCommand({
-        TableName: deltaTokensTableName(),
+        TableName: deltaCursorTableName(),
         Key: { profileId },
       }),
     );
@@ -164,8 +172,9 @@ async function deleteFileRecords(profileId: string): Promise<void> {
 }
 
 export const resetSyncEndpoint = defineEndpoint(resetSync, async (input, c: AppContext) => {
-  await deleteDeltaToken(DEFAULT_PROFILE_ID);
-  await deleteFileRecords(DEFAULT_PROFILE_ID);
+  const profileId = defaultProfileIdForUser(c.get("userId"));
+  await deleteDeltaToken(profileId);
+  await deleteFileRecords(profileId);
 
   return input.body.scope === "full" ? c.json({ resetToken: true }) : c.json({ resetToken: false });
 });

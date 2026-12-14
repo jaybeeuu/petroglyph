@@ -1,6 +1,7 @@
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { getStatus } from "@petroglyph/contracts/operations";
+import { defaultProfileIdForUser } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 
@@ -67,7 +68,7 @@ async function fetchSyncProfileStatus(userId: string): Promise<SyncProfileStatus
     const result = await docClient().send(
       new GetCommand({
         TableName: syncProfilesTable(),
-        Key: { userId, profileId: "default" },
+        Key: { userId, profileId: defaultProfileIdForUser(userId) },
       }),
     );
     return parseSyncProfileStatus(result.Item);

@@ -120,19 +120,35 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
   });
 
+  it("passes a profile-addressed continuation through to the runner", async () => {
+    const runDelta = vi.fn().mockResolvedValue(completed);
+    const handler = createAdapterHandler({ runDelta });
+    const continuation = { ...trigger, profileId: "p2" };
+
+    const response = await handler(sqsEvent([JSON.stringify(continuation)]));
+
+    expect(runDelta).toHaveBeenCalledWith(continuation);
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
   it("skips a malformed trigger with a loud log and never retries the poison message", async () => {
     const runDelta = vi.fn().mockResolvedValue(completed);
     const logged: string[] = [];
     const handler = createAdapterHandler({ runDelta, log: (message) => logged.push(message) });
 
     const response = await handler(
-      sqsEvent(["not-json", JSON.stringify({ userId: "u1" }), JSON.stringify(trigger)]),
+      sqsEvent([
+        "not-json",
+        JSON.stringify({ userId: "u1" }),
+        JSON.stringify({ ...trigger, profileId: "" }),
+        JSON.stringify(trigger),
+      ]),
     );
 
     expect(runDelta).toHaveBeenCalledTimes(1);
     expect(response.batchItemFailures).toEqual([]);
-    // two poison rows (unparseable JSON + missing provider) both logged loudly
+    // three poison rows (unparseable JSON, missing provider, empty profileId)
     const poison = logged.filter((entry) => entry.includes("invalid delta trigger"));
-    expect(poison).toHaveLength(2);
+    expect(poison).toHaveLength(3);
   });
 });

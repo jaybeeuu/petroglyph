@@ -76,7 +76,7 @@ describe("POST /sync/reset", () => {
           "petroglyph-file-records-test": [
             {
               DeleteRequest: {
-                Key: { profileId: "default", fileId: "file-2" },
+                Key: { profileId: "default:user-42", fileId: "file-2" },
               },
             },
           ],
@@ -89,8 +89,8 @@ describe("POST /sync/reset", () => {
       if (command instanceof QueryCommand) {
         return Promise.resolve({
           Items: [
-            { profileId: "default", fileId: "file-1" },
-            { profileId: "default", fileId: "file-2" },
+            { profileId: "default:user-42", fileId: "file-1" },
+            { profileId: "default:user-42", fileId: "file-2" },
           ],
         });
       }
@@ -120,7 +120,7 @@ describe("POST /sync/reset", () => {
       { input: { TableName: string; Key: { profileId: string } } },
     ];
     expect(deleteCommand.input.TableName).toBe("petroglyph-delta-tokens-test");
-    expect(deleteCommand.input.Key.profileId).toBe("default");
+    expect(deleteCommand.input.Key.profileId).toBe("default:user-42");
 
     const queryCalls = mockDbSend.mock.calls.filter(([command]) => command instanceof QueryCommand);
     expect(queryCalls).toHaveLength(1);
@@ -129,7 +129,7 @@ describe("POST /sync/reset", () => {
       { input: { TableName: string; ExpressionAttributeValues: { ":profileId": string } } },
     ];
     expect(queryCommand.input.TableName).toBe("petroglyph-file-records-test");
-    expect(queryCommand.input.ExpressionAttributeValues[":profileId"]).toBe("default");
+    expect(queryCommand.input.ExpressionAttributeValues[":profileId"]).toBe("default:user-42");
 
     const batchWriteCalls = mockDbSend.mock.calls.filter(
       ([command]) => command instanceof BatchWriteCommand,
@@ -148,8 +148,8 @@ describe("POST /sync/reset", () => {
       },
     ];
     expect(firstBatchWriteCommand.input.RequestItems["petroglyph-file-records-test"]).toEqual([
-      { DeleteRequest: { Key: { profileId: "default", fileId: "file-1" } } },
-      { DeleteRequest: { Key: { profileId: "default", fileId: "file-2" } } },
+      { DeleteRequest: { Key: { profileId: "default:user-42", fileId: "file-1" } } },
+      { DeleteRequest: { Key: { profileId: "default:user-42", fileId: "file-2" } } },
     ]);
 
     const [secondBatchWriteCommand] = batchWriteCalls[1] as [
@@ -164,7 +164,7 @@ describe("POST /sync/reset", () => {
       },
     ];
     expect(secondBatchWriteCommand.input.RequestItems["petroglyph-file-records-test"]).toEqual([
-      { DeleteRequest: { Key: { profileId: "default", fileId: "file-2" } } },
+      { DeleteRequest: { Key: { profileId: "default:user-42", fileId: "file-2" } } },
     ]);
   });
 
@@ -172,7 +172,7 @@ describe("POST /sync/reset", () => {
     mockDbSend.mockImplementation((command: unknown) => {
       if (command instanceof QueryCommand) {
         return Promise.resolve({
-          Items: [{ profileId: "default", fileId: "file-9" }],
+          Items: [{ profileId: "default:user-42", fileId: "file-9" }],
         });
       }
 

@@ -1,4 +1,5 @@
 import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { SendMessageCommand } from "@aws-sdk/client-sqs";
 import type { SyncProfile } from "@petroglyph/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -307,10 +308,55 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
       };
     };
     expect(sent.input.QueueUrl).toBe(DELTA_TRIGGER_QUEUE_URL);
-    expect(JSON.parse(sent.input.MessageBody)).toEqual(CONNECTION);
+    expect(JSON.parse(sent.input.MessageBody)).toEqual({
+      ...CONNECTION,
+      profileId: "profile-notes",
+    });
     // Same FIFO group as the connection's other bells, so the continuation
     // cannot race the walk it continues.
     expect(sent.input.MessageGroupId).toBe("user-1:onedrive");
     expect(sent.input.MessageDeduplicationId).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("walks one profile from a bell covering two and enqueues one continuation naming the other", async () => {
+    wireDynamo([
+      makeProfile({ profileId: "profile-notes", sourceFolderPath: "notes" }),
+      makeProfile({ profileId: "profile-other", sourceFolderPath: "other" }),
+    ]);
+    wireGraph([fileItem("file-notes", "notes")]);
+
+    const result = await buildDeltaRunner()(CONNECTION);
+
+    expect(result).toMatchObject({ outcome: "completed", landed: 1, pagesRemaining: null });
+    expect(landedS3Keys()).toEqual(["staging/v1/profile-notes/notes/file-notes.pdf"]);
+    expect(mockSqsSend).toHaveBeenCalledTimes(1);
+    let sentQueueUrl: string | undefined;
+    let sentBody: string | undefined;
+    let sentGroupId: string | undefined;
+    for (const call of mockSqsSend.mock.calls) {
+      const command: unknown = call[0];
+      if (command instanceof SendMessageCommand) {
+        sentQueueUrl = command.input.QueueUrl;
+        sentBody = command.input.MessageBody;
+        sentGroupId = command.input.MessageGroupId;
+      }
+    }
+    expect(sentQueueUrl).toBe(DELTA_TRIGGER_QUEUE_URL);
+    expect(sentBody).toBe(JSON.stringify({ ...CONNECTION, profileId: "profile-other" }));
+    expect(sentGroupId).toBe("user-1:onedrive");
+  });
+
+  it("walks only the profile its continuation names and enqueues nothing", async () => {
+    wireDynamo([
+      makeProfile({ profileId: "profile-notes", sourceFolderPath: "notes" }),
+      makeProfile({ profileId: "profile-other", sourceFolderPath: "other" }),
+    ]);
+    wireGraph([fileItem("file-other", "other")]);
+
+    const result = await buildDeltaRunner()({ ...CONNECTION, profileId: "profile-other" });
+
+    expect(result).toMatchObject({ outcome: "completed", landed: 1, pagesRemaining: 0 });
+    expect(landedS3Keys()).toEqual(["staging/v1/profile-other/other/file-other.pdf"]);
+    expect(mockSqsSend).not.toHaveBeenCalled();
   });
 });

@@ -1,3 +1,4 @@
+import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -94,7 +95,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: true,
         },
       });
@@ -113,11 +114,29 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("connected");
     });
 
+    it("reads the default profile under the id derived from the caller's user id", async () => {
+      mockStatusReads();
+      const token = await makeValidToken("user-42");
+
+      await app.request("/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      const profileRead = mockSend.mock.calls.find(
+        ([command]) =>
+          command instanceof GetCommand &&
+          command.input.TableName === "petroglyph-sync-profiles-default",
+      );
+      expect(profileRead).toBeDefined();
+      const [command] = profileRead as [GetCommand];
+      expect(command.input.Key).toEqual({ userId: "user-42", profileId: "default:user-42" });
+    });
+
     it("returns 410 with the deleted-profile error when the SyncProfile carries deletedAt", async () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: true,
           deletedAt: "2024-03-03T00:00:00.000Z",
         },
@@ -153,7 +172,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: false,
         },
       });
@@ -176,7 +195,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: true,
         },
         userItem: { userId: "user-42", oneDriveStatus: "reconnect_required" },
@@ -200,7 +219,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: true,
         },
         userItem: { userId: "user-42" },
@@ -224,7 +243,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: false,
         },
         userItem: { userId: "user-42", oneDriveStatus: "disconnected" },
@@ -248,7 +267,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: false,
         },
         userItem: { userId: "user-42", oneDriveStatus: "never_connected" },
@@ -272,7 +291,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: false,
         },
         userItem: { userId: "user-42", oneDriveStatus: "connected" },
@@ -296,7 +315,7 @@ describe("GET /status", () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
-          profileId: "default",
+          profileId: "default:user-42",
           oneDriveConnected: true,
         },
         rejectUser: true,

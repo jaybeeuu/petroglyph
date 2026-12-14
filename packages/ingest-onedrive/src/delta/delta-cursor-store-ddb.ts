@@ -1,4 +1,4 @@
-import { DeleteCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 import type { DeltaCursor, DeltaCursorStore } from "./delta-cursor-store.js";
@@ -54,11 +54,26 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
   }
 
   async clear(profileId: string): Promise<void> {
-    await this.#client.send(
-      new DeleteCommand({
-        TableName: this.#tableName,
-        Key: { profileId },
-      }),
-    );
+    try {
+      await this.#client.send(
+        new UpdateCommand({
+          TableName: this.#tableName,
+          Key: { profileId },
+          // Remove only the adapter's attribute; the legacy sync worker's
+          // deltaToken shares this row and must survive a 410 reset. updatedAt
+          // is the shared timestamp, moved by either writer.
+          UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
+          ConditionExpression: "attribute_exists(profileId)",
+          ExpressionAttributeValues: {
+            ":updatedAt": new Date().toISOString(),
+          },
+        }),
+      );
+    } catch (error) {
+      if (error instanceof Error && error.name === "ConditionalCheckFailedException") {
+        return;
+      }
+      throw error;
+    }
   }
 }

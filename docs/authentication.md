@@ -408,23 +408,23 @@ The adapter's per-profile Graph delta cursor: one row per profile, holding the d
 | `deltaToken` | String?     | The legacy sync worker's token; not a cursor                          |
 | `updatedAt`  | String      | ISO 8601                                                              |
 
-**Two writers share this row, and neither may replace it.** The adapter writes `deltaLink` and `updatedAt`; the legacy sync worker writes `deltaToken` and `updatedAt`, until it retires. Each write sets only its own attributes, because a whole-item put from either side replaces the row and drops the other's cursor — a `/sync/run` that put the item would erase the adapter's `deltaLink`, and the next walk would re-enumerate the whole drive. That constraint is not cosmetic: it is what lets the two sync paths share one row while the legacy worker is still live.
+**Two writers share this row, and neither may replace it.** The adapter writes `deltaLink` and `updatedAt`; the legacy sync worker writes `deltaToken` and `updatedAt`, until it retires. The write domains are disjoint: the adapter owns `deltaLink` and the legacy worker owns `deltaToken`; `updatedAt` is shared and moved by either writer. Each write sets only its own cursor attribute, because a whole-item put from either side replaces the row and drops the other's cursor — a `/sync/run` that put the item would erase the adapter's `deltaLink`, and the next walk would re-enumerate the whole drive. That constraint is not cosmetic: it is what lets the two sync paths share one row while the legacy worker is still live. A conditional commit on this row must compare the exact `deltaLink` it read, never `updatedAt`, because a legacy `/sync/run` write moves `updatedAt` without touching the cursor (`petroglyph-n20i.10` owns the conditional commit).
 
-The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A deferred walk leaves the row untouched: it writes only at a terminal `@odata.deltaLink`, so a stored cursor always names a finished walk, and a resume `@odata.nextLink` travels in the continuation bell.
+The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. The adapter writes the resume `@odata.nextLink` into `deltaLink` after a deferred walk lands the page it stopped on, so the row holds either a terminal `@odata.deltaLink` or, after a deferral, the resume `@odata.nextLink`; the bell carries no resume link — a connection bell carries only the connection, and a continuation bell names one `profileId`.
 
 ### `sync_profiles`
 
-| Attribute                | Type        | Description                                                                                                |
-| ------------------------ | ----------- | ---------------------------------------------------------------------------------------------------------- |
-| `userId`                 | String (PK) | FK to `users`                                                                                              |
-| `profileId`              | String (SK) | Profile identifier. The default profile uses the literal value `"default"`; additional profiles use UUIDs. |
-| `name`                   | String      | Human-readable profile name                                                                                |
-| `sourceFolderPath`       | String      | OneDrive folder path to watch, in canonical form — see [glossary](glossary.md#terms)                       |
-| `pollingIntervalMinutes` | Number      | How often to poll for changes (default: `5`)                                                               |
-| `enabled`                | Boolean     | Whether the profile participates in sync runs (default: `true`)                                            |
-| `active`                 | Boolean     | `true` once OneDrive is connected and the profile is live                                                  |
-| `createdAt`              | String      | ISO 8601                                                                                                   |
-| `updatedAt`              | String      | ISO 8601                                                                                                   |
+| Attribute                | Type        | Description                                                                                                             |
+| ------------------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `userId`                 | String (PK) | FK to `users`                                                                                                           |
+| `profileId`              | String (SK) | Profile identifier. The legacy default profile uses `default:<userId>`, unique per user; additional profiles use UUIDs. |
+| `name`                   | String      | Human-readable profile name                                                                                             |
+| `sourceFolderPath`       | String      | OneDrive folder path to watch, in canonical form — see [glossary](glossary.md#terms)                                    |
+| `pollingIntervalMinutes` | Number      | How often to poll for changes (default: `5`)                                                                            |
+| `enabled`                | Boolean     | Whether the profile participates in sync runs (default: `true`)                                                         |
+| `active`                 | Boolean     | `true` once OneDrive is connected and the profile is live                                                               |
+| `createdAt`              | String      | ISO 8601                                                                                                                |
+| `updatedAt`              | String      | ISO 8601                                                                                                                |
 
 `userId` as partition key means all profiles for a user are co-located, making list-by-user the primary key query rather than a GSI scan. Source is stored as a flat string field rather than a nested map — the current single-provider design doesn't require the extra indirection. The destination is not stored here at all; it is plugin state, see [Destination](#destination).
 
