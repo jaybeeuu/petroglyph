@@ -1,24 +1,23 @@
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 import { docClient } from "./db.js";
+import { graphSubscriptionsTableName } from "./tables.js";
 import { ONEDRIVE_PROVIDER } from "./token-vault.js";
 
 /**
- * The subscription registry's table name. One definition per table, read per
- * call, so importing this module stays free of I/O and of load-order coupling.
+ * The states one profile's subscription can hold in the registry.
+ * `@petroglyph/contracts` carries the same vocabulary only inside
+ * `subscriptionRegistryItemSchema`, with no standalone state schema to import,
+ * so this reader restates the three values it acts on.
  */
-export function graphSubscriptionsTableName(): string {
-  return process.env["GRAPH_SUBSCRIPTIONS_TABLE"] ?? "petroglyph-graph-subscriptions-default";
-}
-
-/** The states one profile's subscription can hold in the registry. */
 export const subscriptionStateSchema = z.enum(["pending", "active", "failed"]);
 export type SubscriptionState = z.infer<typeof subscriptionStateSchema>;
 
 /**
- * Only the attribute a status reader needs. The full registry item contract
- * lands in `petroglyph-n20i.18`; parsing the whole item here would reject a row
- * for a field this reader never uses.
+ * Only the attribute a status reader needs. The full registry item contract is
+ * `subscriptionRegistryItemSchema` in `@petroglyph/contracts`
+ * (`packages/contracts/src/subscription-registry.ts`); parsing the whole item
+ * here would reject a row for a field this reader never uses.
  */
 const registryStateSchema = z.object({ subscriptionState: subscriptionStateSchema });
 
@@ -27,6 +26,9 @@ const registryStateSchema = z.object({ subscriptionState: subscriptionStateSchem
  * row for it. A row that does not parse answers `null` too: an unreadable row
  * proves nothing about the connection, so it must not raise
  * `reconnect_required` on its own.
+ *
+ * One `GetItem` per live profile. A connection holds a handful of profiles, so
+ * a `Scan` of the whole registry would read more for no gain.
  */
 export async function readSubscriptionState(profileId: string): Promise<SubscriptionState | null> {
   const result = await docClient().send(
