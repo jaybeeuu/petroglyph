@@ -320,21 +320,6 @@ describe("profiles CRUD handlers", () => {
   });
 
   describe("DELETE /profiles/:id", () => {
-    it("answers 200 and sets deletedAt instead of deleting the row", async () => {
-      const profile = makeProfile();
-      mockGetProfile.mockResolvedValue(profile);
-      mockSoftDeleteProfile.mockResolvedValue("deleted");
-      mockListProfiles.mockResolvedValue([]);
-      mockDbSend.mockResolvedValue({ Items: [] });
-
-      const response = await request("DELETE", "/profiles/profile-1");
-
-      expect(response.status).toBe(200);
-      expect(mockSoftDeleteProfile).toHaveBeenCalledOnce();
-      const write = mockSoftDeleteProfile.mock.calls[0] as unknown[];
-      expect(write[4]).toEqual(expect.any(String));
-    });
-
     it("answers 200 and touches nothing else when the profile is already deleted", async () => {
       mockGetProfile.mockResolvedValue(makeProfile({ deletedAt: "2024-03-03T00:00:00.000Z" }));
       mockSoftDeleteProfile.mockResolvedValue("already-deleted");

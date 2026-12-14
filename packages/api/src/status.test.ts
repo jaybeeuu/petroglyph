@@ -113,6 +113,30 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("connected");
     });
 
+    it("ignores a soft-deleted SyncProfile even when it says oneDriveConnected", async () => {
+      mockStatusReads({
+        syncProfileItem: {
+          userId: "user-42",
+          profileId: "default",
+          oneDriveConnected: true,
+          deletedAt: "2024-03-03T00:00:00.000Z",
+        },
+      });
+      const token = await makeValidToken();
+
+      const res = await app.request("/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        oneDrive: { connected: boolean };
+        oneDriveStatus: string;
+      };
+      expect(body.oneDrive.connected).toBe(false);
+      expect(body.oneDriveStatus).toBe("never_connected");
+    });
+
     it("returns never_connected when no SyncProfile exists", async () => {
       mockStatusReads();
       const token = await makeValidToken();

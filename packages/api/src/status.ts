@@ -50,6 +50,10 @@ function parseSyncProfileStatus(item: unknown): SyncProfileStatus {
   }
 
   const value = item as { [key: string]: unknown };
+  if (typeof value["deletedAt"] === "string") {
+    return { exists: false, oneDriveConnected: false };
+  }
+
   return {
     exists: true,
     oneDriveConnected: value["oneDriveConnected"] === true,
