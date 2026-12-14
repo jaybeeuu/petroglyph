@@ -31,7 +31,7 @@ export interface RequestSchemas {
  * by the emitter.
  *
  * Only a status that writes a body is declared. A 302 redirect and a delete that
- * answers 204 carry no body, so a schema for them would describe something the
+ * answers 200 carry no body, so a schema for them would describe something the
  * handler never writes.
  */
 export interface ResponseSchemas {
