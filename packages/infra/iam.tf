@@ -65,6 +65,12 @@ resource "aws_iam_role_policy" "petroglyph_api_policy" {
         ]
       },
       {
+        Sid      = "DynamoDBGraphSubscriptionsRead"
+        Effect   = "Allow"
+        Action   = "dynamodb:GetItem"
+        Resource = aws_dynamodb_table.graph_subscriptions.arn
+      },
+      {
         Sid    = "S3Read"
         Effect = "Allow"
         Action = [
