@@ -5,6 +5,10 @@ import {
   type KeySchemaElement,
 } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  subscriptionRegistryItemSchema,
+  type SubscriptionRegistryItem,
+} from "@petroglyph/contracts";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -15,6 +19,8 @@ const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
 const SYNC_PROFILES_TABLE = "petroglyph-sync-profiles-status-int";
 const GRAPH_SUBSCRIPTIONS_TABLE = "petroglyph-graph-subscriptions-status-int";
+
+type SubscriptionState = SubscriptionRegistryItem["subscriptionState"];
 
 /**
  * `/status` derives `reconnect_required` from the subscription registry rows of
@@ -147,18 +153,26 @@ describe("GET /status against LocalStack DynamoDB", () => {
     );
   }
 
-  async function putSubscription(profileId: string, subscriptionState: string): Promise<void> {
+  async function putSubscription(
+    profileId: string,
+    subscriptionState: SubscriptionState,
+  ): Promise<void> {
+    // Parsed here so a row the real schema rejects cannot sit behind a passing
+    // test: the registry writes this shape, so the reader is proven against it.
+    const item = subscriptionRegistryItemSchema.parse({
+      profileId,
+      provider: "onedrive",
+      root: "/drives/drive-1/root",
+      folderItemId: "item-root",
+      subscriptionId: `sub-${profileId}`,
+      clientStateSecret: `secret-${profileId}`,
+      expiry: 1_800_000_000,
+      subscriptionState,
+    });
     await dynamo.send(
       new PutCommand({
         TableName: GRAPH_SUBSCRIPTIONS_TABLE,
-        Item: {
-          profileId,
-          provider: "onedrive",
-          root: "/drives/drive-1/root",
-          subscriptionId: `sub-${profileId}`,
-          expiry: 1_800_000_000,
-          subscriptionState,
-        },
+        Item: item,
       }),
     );
   }
