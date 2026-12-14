@@ -4,8 +4,15 @@ import type { AddressInfo } from "node:net";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { CreateBucketCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { CreateTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, PutCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
 import { PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
+import {
+  CreateQueueCommand,
+  DeleteMessageCommand,
+  ReceiveMessageCommand,
+  SQSClient,
+} from "@aws-sdk/client-sqs";
+import { deltaTriggerSchema } from "@petroglyph/contracts";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import type { SyncProfile } from "@petroglyph/core";
 
@@ -15,7 +22,7 @@ const BUCKET = "petroglyph-staged-pdfs";
 const TOKEN_VAULT_TABLE = "token-vaults-int";
 const PROFILES_TABLE = "sync-profiles-int";
 const EVENT_LOG_TABLE = "event-log-int";
-const DELTA_STATES_TABLE = "delta-states-int";
+const DELTA_CURSOR_TABLE = "delta-tokens-int";
 const CLIENT_ID_PATH = "/petroglyph/onedrive/client-id";
 const CLIENT_SECRET_PATH = "/petroglyph/onedrive/client-secret";
 
@@ -52,7 +59,11 @@ function deltaPage(baseUrl: string): string {
 }
 
 /** A minimal but complete SQS trigger record — the deployed per-connection bell. */
-function deltaTriggerEvent(body: { userId: string; provider: string }): SQSEvent {
+function deltaTriggerEvent(body: {
+  userId: string;
+  provider: string;
+  profileId?: string | undefined;
+}): SQSEvent {
   return {
     Records: [
       {
@@ -80,13 +91,15 @@ describe("adapter handler against LocalStack S3 + event log", () => {
   let graph: { server: Server; baseUrl: string };
   let dynamo: DynamoDBDocumentClient;
   let s3: S3Client;
+  let sqs: SQSClient;
+  let deltaTriggerQueueUrl: string;
   let handler: (event: SQSEvent) => Promise<SQSBatchResponse>;
 
   beforeAll(async () => {
     container = await new GenericContainer("localstack/localstack:3.8.1")
       .withExposedPorts(4566)
       .withEnvironment({
-        SERVICES: "dynamodb,s3,ssm",
+        SERVICES: "dynamodb,s3,ssm,sqs",
         AWS_ACCESS_KEY_ID: "test",
         AWS_SECRET_ACCESS_KEY: "test",
         AWS_DEFAULT_REGION: REGION,
@@ -102,28 +115,33 @@ describe("adapter handler against LocalStack S3 + event log", () => {
     vi.stubEnv("AWS_ENDPOINT_URL_DYNAMODB", endpoint);
     vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Endpoint);
     vi.stubEnv("AWS_ENDPOINT_URL_SSM", endpoint);
+    vi.stubEnv("AWS_ENDPOINT_URL_SQS", endpoint);
     vi.stubEnv("AWS_ACCESS_KEY_ID", CREDENTIALS.accessKeyId);
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", CREDENTIALS.secretAccessKey);
     vi.stubEnv("AWS_REGION", REGION);
     vi.stubEnv("TOKEN_VAULTS_TABLE", TOKEN_VAULT_TABLE);
     vi.stubEnv("SYNC_PROFILES_TABLE", PROFILES_TABLE);
     vi.stubEnv("EVENT_LOG_TABLE", EVENT_LOG_TABLE);
-    vi.stubEnv("DELTA_TOKENS_TABLE", DELTA_STATES_TABLE);
+    vi.stubEnv("DELTA_CURSOR_TABLE", DELTA_CURSOR_TABLE);
     vi.stubEnv("STAGED_PDFS_BUCKET", BUCKET);
     vi.stubEnv("ONEDRIVE_CLIENT_ID_SSM_PATH", CLIENT_ID_PATH);
     vi.stubEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH", CLIENT_SECRET_PATH);
-    // Nothing is sent: the stub drive answers in one page, so the walk reaches
-    // its terminal token and never asks for a continuation.
-    vi.stubEnv(
-      "DELTA_TRIGGER_QUEUE_URL",
-      "http://localhost:4566/000000000000/petroglyph-delta-bell-int.fifo",
+    sqs = new SQSClient({ region: REGION, endpoint, credentials: CREDENTIALS });
+    const queueName = "petroglyph-delta-bell-int.fifo";
+    await sqs.send(
+      new CreateQueueCommand({
+        QueueName: queueName,
+        Attributes: { FifoQueue: "true", ContentBasedDeduplication: "false" },
+      }),
     );
+    deltaTriggerQueueUrl = `${endpoint}/000000000000/${queueName}`;
+    vi.stubEnv("DELTA_TRIGGER_QUEUE_URL", deltaTriggerQueueUrl);
 
     const rawDynamo = new DynamoDBClient({ region: REGION, endpoint, credentials: CREDENTIALS });
     await createTable(rawDynamo, TOKEN_VAULT_TABLE, "userId", "provider");
     await createTable(rawDynamo, PROFILES_TABLE, "userId", "profileId");
     await createTable(rawDynamo, EVENT_LOG_TABLE, "source", "id");
-    await createTable(rawDynamo, DELTA_STATES_TABLE, "userId", "provider");
+    await createTable(rawDynamo, DELTA_CURSOR_TABLE, "profileId");
     dynamo = DynamoDBDocumentClient.from(rawDynamo);
 
     s3 = new S3Client({ region: REGION, endpoint, forcePathStyle: true, credentials: CREDENTIALS });
@@ -187,7 +205,7 @@ describe("adapter handler against LocalStack S3 + event log", () => {
     vi.unstubAllEnvs();
   }, 30_000);
 
-  it("lands the delta-found PDF in S3 and emits the staged CloudEvent to the event log", async () => {
+  it("lands the delta-found PDF in S3, emits the staged CloudEvent to the event log and stores the delta cursor under the profile", async () => {
     const response = await handler(deltaTriggerEvent(CONNECTION));
 
     expect(response.batchItemFailures).toEqual([]);
@@ -198,8 +216,15 @@ describe("adapter handler against LocalStack S3 + event log", () => {
     expect(new Uint8Array(await body.transformToByteArray())).toEqual(PDF_BYTES);
 
     const rows = await dynamo.send(new ScanCommand({ TableName: EVENT_LOG_TABLE }));
-    expect(rows.Items).toHaveLength(1);
-    const row = rows.Items?.[0];
+    const profileOneRows = (rows.Items ?? []).filter((item) => {
+      const parsed: unknown = JSON.parse(String(item["doc"]));
+      if (typeof parsed !== "object" || parsed === null || !("source" in parsed)) {
+        return false;
+      }
+      return parsed.source === "onedrive://profiles/p1";
+    });
+    expect(profileOneRows).toHaveLength(1);
+    const row = profileOneRows[0];
     expect(JSON.parse(String(row?.["doc"]))).toMatchObject({
       source: "onedrive://profiles/p1",
       type: "petroglyph.file.staged",
@@ -212,27 +237,119 @@ describe("adapter handler against LocalStack S3 + event log", () => {
         mimeType: "application/pdf",
       },
     });
+
+    // The cursor the walk advanced is one row, keyed by the profile that walked.
+    const cursor = await dynamo.send(
+      new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: PROFILE.profileId } }),
+    );
+    expect(cursor.Item).toMatchObject({
+      deltaLink: `${graph.baseUrl}/me/drive/root/delta?token=next`,
+    });
   }, 60_000);
+
+  it("walks one profile from a two-profile bell, hands the other on, and the continuation walks it alone", async () => {
+    const userId = "user-2";
+    await dynamo.send(
+      new PutCommand({
+        TableName: TOKEN_VAULT_TABLE,
+        Item: {
+          userId,
+          provider: "onedrive",
+          accessToken: "access-token",
+          refreshToken: "refresh-token",
+          expirySeconds: Math.floor(Date.now() / 1000) + 3600,
+          updatedAt: "2026-09-01T00:00:00.000Z",
+          reconnectRequired: false,
+        },
+      }),
+    );
+    for (const profileId of ["p2-a", "p2-b"]) {
+      await dynamo.send(
+        new PutCommand({
+          TableName: PROFILES_TABLE,
+          Item: {
+            ...PROFILE,
+            userId,
+            profileId,
+            name: profileId,
+            sourceFolderPath: "notes",
+          },
+        }),
+      );
+    }
+
+    const response = await handler(deltaTriggerEvent({ userId, provider: "onedrive" }));
+
+    expect(response.batchItemFailures).toEqual([]);
+    const cursorA = await dynamo.send(
+      new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: "p2-a" } }),
+    );
+    expect(cursorA.Item).toMatchObject({
+      deltaLink: `${graph.baseUrl}/me/drive/root/delta?token=next`,
+    });
+    const cursorB = await dynamo.send(
+      new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: "p2-b" } }),
+    );
+    expect(cursorB.Item).toBeUndefined();
+
+    const received = await sqs.send(
+      new ReceiveMessageCommand({ QueueUrl: deltaTriggerQueueUrl, MaxNumberOfMessages: 10 }),
+    );
+    expect(received.Messages).toHaveLength(1);
+    const message = received.Messages?.[0];
+    const continuation = deltaTriggerSchema.parse(JSON.parse(message?.Body ?? ""));
+    expect(continuation).toEqual({ userId, provider: "onedrive", profileId: "p2-b" });
+    if (message?.ReceiptHandle !== undefined) {
+      await sqs.send(
+        new DeleteMessageCommand({
+          QueueUrl: deltaTriggerQueueUrl,
+          ReceiptHandle: message.ReceiptHandle,
+        }),
+      );
+    }
+
+    const continuationResponse = await handler(deltaTriggerEvent(continuation));
+
+    expect(continuationResponse.batchItemFailures).toEqual([]);
+    const cursorBAfter = await dynamo.send(
+      new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: "p2-b" } }),
+    );
+    expect(cursorBAfter.Item).toMatchObject({
+      deltaLink: `${graph.baseUrl}/me/drive/root/delta?token=next`,
+    });
+    const extraMessages = await sqs.send(
+      new ReceiveMessageCommand({ QueueUrl: deltaTriggerQueueUrl, MaxNumberOfMessages: 10 }),
+    );
+    expect(extraMessages.Messages ?? []).toEqual([]);
+  }, 120_000);
 });
 
 function createTable(
   client: DynamoDBClient,
   tableName: string,
   hashKey: string,
-  rangeKey: string,
+  rangeKey?: string,
 ): Promise<void> {
+  const keySchema =
+    rangeKey === undefined
+      ? [{ AttributeName: hashKey, KeyType: "HASH" as const }]
+      : [
+          { AttributeName: hashKey, KeyType: "HASH" as const },
+          { AttributeName: rangeKey, KeyType: "RANGE" as const },
+        ];
+  const attributeDefinitions =
+    rangeKey === undefined
+      ? [{ AttributeName: hashKey, AttributeType: "S" as const }]
+      : [
+          { AttributeName: hashKey, AttributeType: "S" as const },
+          { AttributeName: rangeKey, AttributeType: "S" as const },
+        ];
   return client
     .send(
       new CreateTableCommand({
         TableName: tableName,
-        KeySchema: [
-          { AttributeName: hashKey, KeyType: "HASH" },
-          { AttributeName: rangeKey, KeyType: "RANGE" },
-        ],
-        AttributeDefinitions: [
-          { AttributeName: hashKey, AttributeType: "S" },
-          { AttributeName: rangeKey, AttributeType: "S" },
-        ],
+        KeySchema: keySchema,
+        AttributeDefinitions: attributeDefinitions,
         BillingMode: "PAY_PER_REQUEST",
       }),
     )

@@ -7,6 +7,7 @@ export {
   normalizeSourceFolderPath,
   SOURCE_FOLDER_REQUIRED_MESSAGE,
 } from "./source-folder-path.js";
+export { defaultProfileIdForUser } from "./default-profile.js";
 export {
   getProfile,
   listProfiles,

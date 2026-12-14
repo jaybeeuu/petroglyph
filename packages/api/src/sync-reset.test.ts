@@ -52,7 +52,7 @@ describe("POST /sync/reset", () => {
 
   beforeEach(() => {
     vi.stubEnv("FILE_RECORDS_TABLE", FILE_RECORDS_TABLE);
-    vi.stubEnv("DELTA_TOKENS_TABLE", DELTA_TOKENS_TABLE);
+    vi.stubEnv("DELTA_CURSOR_TABLE", DELTA_TOKENS_TABLE);
     vi.stubEnv("SYNC_PROFILES_TABLE", SYNC_PROFILES_TABLE);
     vi.stubEnv("JWT_PUBLIC_KEY", publicKeyPem);
     mockDbSend.mockReset();

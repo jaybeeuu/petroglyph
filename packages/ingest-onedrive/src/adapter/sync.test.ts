@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Logger } from "@petroglyph/core";
 import type { CloudEvent, EventLogWriter } from "@petroglyph/events";
 import type { StagedObjectStore, StagedObjectStorePutResult } from "@petroglyph/staging-contracts";
-import type { DeltaStateStore } from "../delta/delta-state-store.js";
+import type { DeltaCursor, DeltaCursorStore } from "../delta/delta-cursor-store.js";
 import type { GraphClient } from "../tokens/graph-client.js";
 import { runDeltaSync, type DeltaContinuation } from "./sync.js";
 
@@ -57,33 +57,61 @@ function scriptedClient(items: unknown[]): {
   return { client, paths };
 }
 
+function typedStagedObjectStore(overrides: Partial<StagedObjectStore> = {}): StagedObjectStore {
+  return {
+    put: () => Promise.resolve({ versionId: "v1" }),
+    get: () => Promise.resolve(null),
+    delete: () => Promise.resolve(),
+    presignGet: () => Promise.resolve("https://presigned.example.com/url"),
+    ...overrides,
+  };
+}
+
+function typedEventLog(overrides: Partial<EventLogWriter> = {}): EventLogWriter {
+  return {
+    putIfAbsent: () => Promise.resolve(true),
+    ...overrides,
+  };
+}
+
+type ReadCursor = (profileId: string) => Promise<DeltaCursor | null>;
+type WriteCursor = (profileId: string, cursor: DeltaCursor) => Promise<void>;
+type ClearCursor = (profileId: string) => Promise<void>;
+
+interface DeltaCursorFake extends DeltaCursorStore {
+  read: ReturnType<typeof vi.fn<ReadCursor>>;
+  write: ReturnType<typeof vi.fn<WriteCursor>>;
+  clear: ReturnType<typeof vi.fn<ClearCursor>>;
+}
+
 function makeHarness(deltaItems: unknown[]): {
   client: GraphClient;
   store: StagedObjectStore;
-  puts: unknown[];
+  puts: string[];
   eventLog: EventLogWriter;
-  putIfAbsent: ReturnType<typeof vi.fn>;
+  putIfAbsent: ReturnType<typeof vi.fn<(document: CloudEvent<unknown>) => Promise<boolean>>>;
   documents: CloudEvent<unknown>[];
-  deltaState: ReturnType<typeof makeDeltaState>;
-  deltaStateStore: DeltaStateStore;
+  deltaCursor: DeltaCursorFake;
+  deltaCursorStore: DeltaCursorStore;
   continuations: DeltaContinuation[];
   log: ReturnType<typeof createLoggerStub>;
   run(): Promise<Awaited<ReturnType<typeof runDeltaSync>>>;
 } {
   const { client } = scriptedClient(deltaItems);
-  const puts: unknown[] = [];
+  const puts: string[] = [];
   const put = vi
-    .fn<(key: string) => Promise<StagedObjectStorePutResult>>()
+    .fn<
+      (
+        key: string,
+        body: Uint8Array,
+        options: { contentType?: string },
+      ) => Promise<StagedObjectStorePutResult>
+    >()
     .mockImplementation((key) => {
       puts.push(key);
       return Promise.resolve({ versionId: "v1" });
     });
-  const store = {
-    put,
-    get: vi.fn().mockResolvedValue(null),
-    delete: vi.fn().mockResolvedValue(undefined),
-    presignGet: vi.fn().mockResolvedValue("https://presigned.example.com/url"),
-  } as unknown as StagedObjectStore;
+  const store = typedStagedObjectStore({ put });
 
   const documents: CloudEvent<unknown>[] = [];
   const putIfAbsent = vi
@@ -92,10 +120,9 @@ function makeHarness(deltaItems: unknown[]): {
       documents.push(document);
       return Promise.resolve(true);
     });
-  const eventLog = { putIfAbsent } as unknown as EventLogWriter;
+  const eventLog = typedEventLog({ putIfAbsent });
 
-  const deltaState = makeDeltaState();
-  const deltaStateStore = deltaState as unknown as DeltaStateStore;
+  const deltaCursor = makeDeltaCursorStore();
   const continuations: DeltaContinuation[] = [];
   const log = createLoggerStub();
 
@@ -106,8 +133,8 @@ function makeHarness(deltaItems: unknown[]): {
     eventLog,
     putIfAbsent,
     documents,
-    deltaState,
-    deltaStateStore,
+    deltaCursor,
+    deltaCursorStore: deltaCursor,
     continuations,
     log,
     run() {
@@ -115,7 +142,7 @@ function makeHarness(deltaItems: unknown[]): {
         client,
         store,
         eventLog,
-        deltaStateStore,
+        deltaCursorStore: deltaCursor,
         connection: { userId: "u1", provider: "onedrive" },
         profiles: [profile],
         initialUrl: INITIAL_URL,
@@ -129,15 +156,11 @@ function makeHarness(deltaItems: unknown[]): {
   };
 }
 
-function makeDeltaState(): {
-  read: ReturnType<typeof vi.fn>;
-  write: ReturnType<typeof vi.fn>;
-  clear: ReturnType<typeof vi.fn>;
-} {
+function makeDeltaCursorStore(): DeltaCursorFake {
   return {
-    read: vi.fn().mockResolvedValue(null),
-    write: vi.fn().mockResolvedValue(undefined),
-    clear: vi.fn().mockResolvedValue(undefined),
+    read: vi.fn<ReadCursor>().mockResolvedValue(null),
+    write: vi.fn<WriteCursor>().mockResolvedValue(undefined),
+    clear: vi.fn<ClearCursor>().mockResolvedValue(undefined),
   };
 }
 const SECOND_PAGE = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=page-2";
@@ -218,16 +241,104 @@ describe("runDeltaSync — adapter driver", () => {
       "p1:item-2:file:etag-2",
       "p1:item-3:deleted",
     ]);
-    // delta token persisted after a successful walk
-    expect(harness.deltaState.write).toHaveBeenCalled();
-    const written = harness.deltaState.write.mock.calls[0] as
-      | [string, string, { deltaLink: string }]
-      | undefined;
-    expect(written?.[0]).toBe("u1");
-    expect(written?.[1]).toBe("onedrive");
-    expect(written?.[2]).toMatchObject({ deltaLink: DELTA_LINK });
+    // delta cursor persisted under the profile that walked, after success
+    expect(harness.deltaCursor.write).toHaveBeenCalled();
+    const written = harness.deltaCursor.write.mock.calls[0];
+    expect(written?.[0]).toBe("p1");
+    expect(written?.[1]).toMatchObject({ deltaLink: DELTA_LINK });
     expect(harness.log.error).not.toHaveBeenCalled();
     expect(harness.log.warn).not.toHaveBeenCalled();
+  });
+
+  it("walks one profile from a bell covering two and enqueues one continuation naming the other", async () => {
+    const notesCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=notes";
+    const otherCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=other";
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.deltaLink": DELTA_LINK }));
+      },
+    };
+    const storedCursors = new Map([
+      ["notes-profile", notesCursor],
+      ["other-profile", otherCursor],
+    ]);
+    const writtenCursors: [string, DeltaCursor][] = [];
+    const deltaCursorStore: DeltaCursorStore = {
+      read: (profileId) => {
+        const deltaLink = storedCursors.get(profileId);
+        return Promise.resolve(
+          deltaLink === undefined ? null : { deltaLink, updatedAt: "2026-09-01T00:00:00.000Z" },
+        );
+      },
+      write: (profileId, cursor) => {
+        writtenCursors.push([profileId, cursor]);
+        return Promise.resolve();
+      },
+      clear: () => Promise.resolve(),
+    };
+    const continuations: DeltaContinuation[] = [];
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [
+        { profileId: "notes-profile", rootPath: "notes" },
+        { profileId: "other-profile", rootPath: "other" },
+      ],
+      initialUrl: INITIAL_URL,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+    });
+
+    expect(requested).toEqual([notesCursor]);
+    expect(writtenCursors.map(([profileId]) => profileId)).toEqual(["notes-profile"]);
+    expect(continuations).toEqual([
+      { connection: { userId: "u1", provider: "onedrive" }, profileId: "other-profile" },
+    ]);
+    expect(result.pagesRemaining).toBeNull();
+  });
+
+  it("walks only its named profile and enqueues nothing when a continuation hands one profile over", async () => {
+    const otherCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=other";
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.deltaLink": DELTA_LINK }));
+      },
+    };
+    const deltaCursorStore: DeltaCursorStore = {
+      read: () =>
+        Promise.resolve({ deltaLink: otherCursor, updatedAt: "2026-09-01T00:00:00.000Z" }),
+      write: () => Promise.resolve(),
+      clear: () => Promise.resolve(),
+    };
+    const continuations: DeltaContinuation[] = [];
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [{ profileId: "other-profile", rootPath: "other" }],
+      initialUrl: INITIAL_URL,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+    });
+
+    expect(requested).toEqual([otherCursor]);
+    expect(continuations).toEqual([]);
+    expect(result.pagesRemaining).toBe(0);
   });
 
   it("gives two updates to one item distinct emission ids, so both reach the event log", async () => {
@@ -254,9 +365,9 @@ describe("runDeltaSync — adapter driver", () => {
     };
 
     let stored: { deltaLink: string; updatedAt: string } | null = null;
-    const deltaStateStore: DeltaStateStore = {
+    const deltaCursorStore: DeltaCursorStore = {
       read: () => Promise.resolve(stored),
-      write: (_userId, _provider, state) => {
+      write: (_profileId, state) => {
         stored = state;
         return Promise.resolve();
       },
@@ -265,9 +376,7 @@ describe("runDeltaSync — adapter driver", () => {
         return Promise.resolve();
       },
     };
-    const store = {
-      put: vi.fn().mockResolvedValue({ versionId: "v1" }),
-    } as unknown as StagedObjectStore;
+    const store = typedStagedObjectStore();
 
     // The real log dedupes source+id at write; mirror it so a colliding id
     // would silently drop the second, distinct update.
@@ -289,7 +398,7 @@ describe("runDeltaSync — adapter driver", () => {
       client,
       store,
       eventLog,
-      deltaStateStore,
+      deltaCursorStore,
       connection: { userId: "u1", provider: "onedrive" },
       profiles: [profile],
       initialUrl: INITIAL_URL,
@@ -336,7 +445,7 @@ describe("runDeltaSync — adapter driver", () => {
       client: harness.client,
       store: harness.store,
       eventLog: harness.eventLog,
-      deltaStateStore: harness.deltaStateStore,
+      deltaCursorStore: harness.deltaCursorStore,
       connection: { userId: "u1", provider: "onedrive" },
       profiles: [profile],
       initialUrl: INITIAL_URL,
@@ -382,7 +491,7 @@ describe("runDeltaSync — adapter driver", () => {
       client: harness.client,
       store: harness.store,
       eventLog: harness.eventLog,
-      deltaStateStore: harness.deltaStateStore,
+      deltaCursorStore: harness.deltaCursorStore,
       connection: { userId: "u1", provider: "onedrive" },
       profiles: [],
       initialUrl: INITIAL_URL,
@@ -397,7 +506,7 @@ describe("runDeltaSync — adapter driver", () => {
       pagesCompleted: 0,
       pagesRemaining: 0,
     });
-    expect(harness.deltaState.read).not.toHaveBeenCalled();
+    expect(harness.deltaCursor.read).not.toHaveBeenCalled();
   });
 
   it("reports failed when the walk fails and processes nothing", async () => {
@@ -416,7 +525,35 @@ describe("runDeltaSync — adapter driver", () => {
     });
     expect(harness.documents).toEqual([]);
     expect(harness.puts).toEqual([]);
-    expect(harness.deltaState.write).not.toHaveBeenCalled();
+    expect(harness.deltaCursor.write).not.toHaveBeenCalled();
+  });
+
+  it("hands the remaining profiles on even when the selected walk fails", async () => {
+    const harness = makeHarness([]);
+    harness.client.request = () => Promise.resolve(new Response(null, { status: 500 }));
+    const continuations: DeltaContinuation[] = [];
+
+    const result = await runDeltaSync({
+      client: harness.client,
+      store: harness.store,
+      eventLog: harness.eventLog,
+      deltaCursorStore: harness.deltaCursorStore,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [
+        { profileId: "p1", rootPath: "notes" },
+        { profileId: "p2", rootPath: "other" },
+      ],
+      initialUrl: INITIAL_URL,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+    });
+
+    expect(result.outcome).toBe("failed");
+    expect(continuations).toEqual([
+      { connection: { userId: "u1", provider: "onedrive" }, profileId: "p2" },
+    ]);
   });
 
   it("logs a failed walk at ERROR with the page count and the cause, and never at INFO or WARN", async () => {
@@ -428,7 +565,7 @@ describe("runDeltaSync — adapter driver", () => {
       client: harness.client,
       store: harness.store,
       eventLog: harness.eventLog,
-      deltaStateStore: harness.deltaStateStore,
+      deltaCursorStore: harness.deltaCursorStore,
       connection: { userId: "u1", provider: "onedrive" },
       profiles: [profile],
       initialUrl: INITIAL_URL,
@@ -437,7 +574,7 @@ describe("runDeltaSync — adapter driver", () => {
     });
 
     expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining("delta walk failed for u1/onedrive"),
+      expect.stringContaining("delta walk failed for profile p1"),
     );
     expect(log.error).toHaveBeenCalledWith(expect.stringContaining("after 0 page(s)"));
     expect(log.error).toHaveBeenCalledWith(expect.stringContaining("status=500"));
@@ -456,7 +593,7 @@ describe("runDeltaSync — adapter driver", () => {
         put: vi.fn().mockResolvedValue({ versionId: "v1" }),
       } as unknown as StagedObjectStore,
       eventLog: { putIfAbsent: vi.fn().mockResolvedValue(true) } as unknown as EventLogWriter,
-      deltaStateStore: makeDeltaState() as unknown as DeltaStateStore,
+      deltaCursorStore: makeDeltaCursorStore(),
       connection: { userId: "u1", provider: "onedrive" },
       profiles: [profile],
       initialUrl: INITIAL_URL,
@@ -469,6 +606,7 @@ describe("runDeltaSync — adapter driver", () => {
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("continuation enqueued"));
     expect(requestContinuation).toHaveBeenCalledWith({
       connection: { userId: "u1", provider: "onedrive" },
+      profileId: "p1",
       resumeLink: SECOND_PAGE,
     });
     // A healthy deferred walk is not a failure, so it emits no ERROR or INFO line.
@@ -504,19 +642,15 @@ describe("runDeltaSync — adapter driver", () => {
       pagesRemaining: 0,
     });
   });
-  it("a walk that spends its page budget lands what it fetched, moves the cursor to the resume point and re-enqueues a continuation", async () => {
+  it("a walk that spends its page budget lands what it fetched, leaves the cursor untouched and re-enqueues a continuation carrying the resume link", async () => {
     const { client, requested } = twoPageClient();
-    const deltaState = makeDeltaState();
+    const deltaCursor = makeDeltaCursorStore();
     const continuations: DeltaContinuation[] = [];
     const result = await runDeltaSync({
       client,
-      store: {
-        put: vi.fn().mockResolvedValue({ versionId: "v1" }),
-      } as unknown as StagedObjectStore,
-      eventLog: {
-        putIfAbsent: vi.fn().mockResolvedValue(true),
-      } as unknown as EventLogWriter,
-      deltaStateStore: deltaState as unknown as DeltaStateStore,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: deltaCursor,
       connection: { userId: "u1", provider: "onedrive" },
       profiles: [profile],
       initialUrl: INITIAL_URL,
@@ -537,32 +671,77 @@ describe("runDeltaSync — adapter driver", () => {
       pagesRemaining: null,
     });
     expect(requested).not.toContain(SECOND_PAGE);
-    // The token stands at the resume point, so the continuation continues the
-    // walk instead of restarting the whole drive.
-    const written = deltaState.write.mock.calls[0] as
-      | [string, string, { deltaLink: string }]
-      | undefined;
-    expect(written?.[0]).toBe("u1");
-    expect(written?.[1]).toBe("onedrive");
-    expect(written?.[2]).toMatchObject({ deltaLink: SECOND_PAGE });
+    // A first walk has no terminal cursor yet, and a deferred walk leaves the
+    // row untouched: the bell carries the resume link instead.
+    expect(deltaCursor.write).not.toHaveBeenCalled();
+    expect(await deltaCursor.read("p1")).toBeNull();
     expect(continuations).toEqual([
-      { connection: { userId: "u1", provider: "onedrive" }, resumeLink: SECOND_PAGE },
+      {
+        connection: { userId: "u1", provider: "onedrive" },
+        profileId: "p1",
+        resumeLink: SECOND_PAGE,
+      },
     ]);
+  });
+
+  it("resumes a continuation from the bell's resumeLink, keeps the old terminal cursor, and re-enqueues its own link when it defers again", async () => {
+    const oldCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=old-terminal";
+    const nextAfterResume = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=page-3";
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.nextLink": nextAfterResume }));
+      },
+    };
+    const deltaCursor = makeDeltaCursorStore();
+    deltaCursor.read.mockResolvedValue({
+      deltaLink: oldCursor,
+      updatedAt: "2026-09-01T00:00:00.000Z",
+    });
+    const continuations: DeltaContinuation[] = [];
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: deltaCursor,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [profile],
+      initialUrl: INITIAL_URL,
+      resumeLink: SECOND_PAGE,
+      pageBudget: 1,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+    });
+
+    expect(requested).toEqual([SECOND_PAGE]);
+    expect(deltaCursor.write).not.toHaveBeenCalled();
+    expect((await deltaCursor.read("p1"))?.deltaLink).toBe(oldCursor);
+    expect(continuations).toEqual([
+      {
+        connection: { userId: "u1", provider: "onedrive" },
+        profileId: "p1",
+        resumeLink: nextAfterResume,
+      },
+    ]);
+    expect(result.pagesCompleted).toBe(1);
+    expect(result.pagesRemaining).toBeNull();
   });
   it("leaves the token and the continuation alone when landing fails, so the retry re-walks the same pages", async () => {
     const { client } = twoPageClient();
-    const deltaState = makeDeltaState();
+    const deltaCursor = makeDeltaCursorStore();
     const continuations: DeltaContinuation[] = [];
     await expect(
       runDeltaSync({
         client,
-        store: {
-          put: vi.fn().mockRejectedValue(new Error("s3 unavailable")),
-        } as unknown as StagedObjectStore,
-        eventLog: {
-          putIfAbsent: vi.fn().mockResolvedValue(true),
-        } as unknown as EventLogWriter,
-        deltaStateStore: deltaState as unknown as DeltaStateStore,
+        store: typedStagedObjectStore({
+          put: () => Promise.reject(new Error("s3 unavailable")),
+        }),
+        eventLog: typedEventLog(),
+        deltaCursorStore: deltaCursor,
         connection: { userId: "u1", provider: "onedrive" },
         profiles: [profile],
         initialUrl: INITIAL_URL,
@@ -574,7 +753,7 @@ describe("runDeltaSync — adapter driver", () => {
       }),
     ).rejects.toThrow("s3 unavailable");
     // Advancing the token past unlanded changes would lose them for good.
-    expect(deltaState.write).not.toHaveBeenCalled();
+    expect(deltaCursor.write).not.toHaveBeenCalled();
     expect(continuations).toEqual([]);
   });
 });

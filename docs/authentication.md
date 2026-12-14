@@ -263,7 +263,7 @@ A single writer is a correctness constraint: Microsoft invalidates a refresh tok
 - A dead grant (`invalid_grant`) persists `reconnectRequired: true` only when the row still holds the presented refresh token and the conditional write applied — subsequent resolves fast-fail until `POST /onedrive/connect` rewrites the record.
 - **No record for the connection ⇒ reconnect required** (treated the same as a dead grant).
 
-The legacy `refresh_tokens` table is no longer a copy of the OneDrive grant. It survives for the GitHub credential (`tokenHash=sha256(refreshToken)`) and for the one-time OAuth state records, and a OneDrive rotation never writes to it. The adapter's Graph delta link is a connection-keyed row in `delta_states`, superseding the per-profile `delta_tokens` table used by the legacy sync path.
+The legacy `refresh_tokens` table is no longer a copy of the OneDrive grant. It survives for the GitHub credential (`tokenHash=sha256(refreshToken)`) and for the one-time OAuth state records, and a OneDrive rotation never writes to it. The legacy components' `refresh_tokens` storage is **DEPRECATED** (kept for rollback, not deleted) and dies with the api at 6.6.5. The adapter's Graph delta link is not connection-keyed: a cursor is the read position of the walk that advanced it, so it is one row per `profileId` in `delta_tokens` (schema in §4). One `(userId, provider)` row cannot hold a read position per profile, because every profile on a connection walks the same drive and one shared cursor would move past another profile's changes.
 
 ### Reconnection
 
@@ -403,16 +403,20 @@ The connection-keyed token vault, and the only store any reader or writer uses f
 | `updatedAt`         | String      | ISO 8601; part of the CAS write condition                           |
 | `reconnectRequired` | Boolean     | `true` once the grant is invalid, until `/connect` rewrites the row |
 
-### `delta_states`
+### `delta_tokens`
 
-The adapter's per-connection Graph delta state (Delivery 1), superseding the per-profile `delta_tokens` table used by the legacy sync path (deprecated, kept for rollback).
+The adapter's per-profile Graph delta cursor: one row per profile, holding the terminal delta link of that profile's last finished walk. The connection-keyed `delta_states` table is retired — its `(userId, provider)` key could not keep two profiles on one connection apart.
 
-| Attribute   | Type        | Description                                   |
-| ----------- | ----------- | --------------------------------------------- |
-| `userId`    | String (PK) | Connection owner                              |
-| `provider`  | String (SK) | `onedrive`                                    |
-| `deltaLink` | String      | The Graph delta link the adapter resumes from |
-| `updatedAt` | String      | ISO 8601                                      |
+| Attribute    | Type        | Description                                                                                       |
+| ------------ | ----------- | ------------------------------------------------------------------------------------------------- |
+| `profileId`  | String (PK) | The profile the walk reads for                                                                    |
+| `deltaLink`  | String?     | The terminal `@odata.deltaLink` the profile's last finished walk ended on; absent on a legacy row |
+| `deltaToken` | String?     | The legacy sync worker's token; not a cursor                                                      |
+| `updatedAt`  | String      | ISO 8601                                                                                          |
+
+**Two writers share this row, and neither may replace it.** The adapter writes `deltaLink` and `updatedAt`; the legacy sync worker writes `deltaToken` and `updatedAt`, until it retires. The write domains are disjoint: the adapter owns `deltaLink` and the legacy worker owns `deltaToken`; `updatedAt` is shared and moved by either writer. Each write sets only its own cursor attribute, because a whole-item put from either side replaces the row and drops the other's cursor — a `/sync/run` that put the item would erase the adapter's `deltaLink`, and the next walk would re-enumerate the whole drive. That constraint is not cosmetic: it is what lets the two sync paths share one row while the legacy worker is still live. A conditional commit on this row must compare the exact `deltaLink` it read, never `updatedAt`, because a legacy `/sync/run` write moves `updatedAt` without touching the cursor (`petroglyph-n20i.10` owns the conditional commit).
+
+The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A stored cursor always names a finished walk: the adapter writes only the terminal `@odata.deltaLink`, after every page has been handed to the event log, and a deferred walk leaves the cursor row untouched. The continuation bell carries the walk's resume `@odata.nextLink` for the one profile it names, so the row never holds a transient pagination position. If a continuation message is lost, the next nudge restarts from the last terminal cursor and re-walks pages already landed; the event log dedupes the repeats, so nothing is lost.
 
 ### `sync_profiles`
 

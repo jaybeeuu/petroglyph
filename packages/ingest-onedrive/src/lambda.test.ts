@@ -152,22 +152,42 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     );
   });
 
+  it("passes a profile-addressed continuation and its resume link through to the runner", async () => {
+    const runDelta = vi.fn().mockResolvedValue(completed);
+    const handler = createAdapterHandler({ runDelta });
+    const continuation = {
+      ...trigger,
+      profileId: "p2",
+      resumeLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=resume",
+    };
+
+    const response = await handler(sqsEvent([JSON.stringify(continuation)]));
+
+    expect(runDelta).toHaveBeenCalledWith(continuation);
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
   it("skips a malformed trigger with a loud log and never retries the poison message", async () => {
     const runDelta = vi.fn().mockResolvedValue(completed);
     const log = createLoggerStub();
     const handler = createAdapterHandler({ runDelta, log });
 
     const response = await handler(
-      sqsEvent(["not-json", JSON.stringify({ userId: "u1" }), JSON.stringify(trigger)]),
+      sqsEvent([
+        "not-json",
+        JSON.stringify({ userId: "u1" }),
+        JSON.stringify({ ...trigger, profileId: "" }),
+        JSON.stringify(trigger),
+      ]),
     );
 
     expect(runDelta).toHaveBeenCalledTimes(1);
     expect(response.batchItemFailures).toEqual([]);
-    // Two poison rows (unparseable JSON + missing provider) both logged loudly,
-    // and never at a level an operator filters out.
+    // Three poison rows (unparseable JSON, missing provider, empty profileId)
+    // logged loudly at ERROR, a level an operator does not filter out.
     const poison = log.error.mock.calls.filter(([entry]) =>
       entry.includes("invalid delta trigger"),
     );
-    expect(poison).toHaveLength(2);
+    expect(poison).toHaveLength(3);
   });
 });

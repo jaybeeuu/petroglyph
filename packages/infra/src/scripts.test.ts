@@ -179,6 +179,24 @@ describe("infra script workflow split", () => {
       ).toEqual([]);
     });
 
+    // The deploy role applies the resource removal, so the apply that destroys a
+    // retired table still calls DeleteTable. The workload wildcard already covers
+    // that table, so the grant needs no explicit ARN.
+    it("the workload wildcard still covers the retired delta-states table during its destroy", () => {
+      const declaredTableNames = readDeclaredTableNames();
+      const granted = readPolicyResources("DynamoDbProjectTables");
+
+      expect(declaredTableNames).not.toContain("petroglyph-delta-states-${DEPLOY_ENVIRONMENT}");
+      expect(
+        granted.some((entry) =>
+          wildcardCovers(
+            entry,
+            "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-delta-states-${DEPLOY_ENVIRONMENT}",
+          ),
+        ),
+      ).toBe(true);
+    });
+
     it("scopes the plan role's SSM read to the namespaced production parameter", () => {
       const script = readScript("bootstrap.sh");
       expect(script).toMatch(/parameter\/petroglyph\/production\/onedrive\/client-id/);
