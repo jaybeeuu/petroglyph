@@ -278,6 +278,50 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("reconnect_required");
     });
 
+    it("reports reconnect_required when a failed row sits beside a legacy default profile with no row", async () => {
+      mockStatusReads({
+        syncProfileItem: { userId: "user-42", profileId: "default", oneDriveConnected: true },
+        profiles: [
+          createProfileRow({ profileId: "default" }),
+          createProfileRow({ profileId: "profile-failed" }),
+        ],
+        subscriptionStates: { "profile-failed": "failed" },
+      });
+      const token = await makeValidToken();
+
+      const res = await app.request("/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        oneDrive: { connected: boolean };
+        oneDriveStatus: string;
+      };
+      expect(body.oneDrive.connected).toBe(false);
+      expect(body.oneDriveStatus).toBe("reconnect_required");
+    });
+
+    it("falls back to the SyncProfile when the registry holds no rows", async () => {
+      mockStatusReads({
+        syncProfileItem: { userId: "user-42", profileId: "default", oneDriveConnected: true },
+        profiles: [createProfileRow({ profileId: "profile-a" })],
+      });
+      const token = await makeValidToken();
+
+      const res = await app.request("/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        oneDrive: { connected: boolean };
+        oneDriveStatus: string;
+      };
+      expect(body.oneDrive.connected).toBe(true);
+      expect(body.oneDriveStatus).toBe("connected");
+    });
+
     it("reports connected when one live profile's subscription is active", async () => {
       mockStatusReads({
         syncProfileItem: { userId: "user-42", profileId: "default", oneDriveConnected: false },

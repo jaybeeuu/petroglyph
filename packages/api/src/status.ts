@@ -29,11 +29,15 @@ type SyncProfileStatus =
   | { kind: "deleted" }
   | { kind: "missing" };
 
-/** What the subscription registry says about a connection's live profiles. */
+/**
+ * What the registry said, counted over the profiles that returned a row. The
+ * denominator is `rowsRead`, not the number of live profiles: a subscription
+ * in flight, or a profile that never had a row, has no opinion to count.
+ */
 interface SubscriptionSummary {
-  liveProfiles: number;
-  failedProfiles: number;
-  activeProfiles: number;
+  rowsRead: number;
+  failedRows: number;
+  activeRows: number;
 }
 
 function parseSyncProfileStatus(item: unknown): SyncProfileStatus {
@@ -67,6 +71,12 @@ async function fetchSyncProfileStatus(userId: string): Promise<SyncProfileStatus
 /**
  * The profiles a connection still serves. A profile carrying `deletedAt` is
  * gone, so its subscription says nothing about the connection.
+ *
+ * This list is the input set, not the denominator. `POST /onedrive/connect`
+ * still writes a legacy `default` profile row that never gets a registry row,
+ * so counting every listed profile would leave the denominator permanently
+ * larger than the numerator and make `reconnect_required` unreachable for
+ * anyone who ever connected.
  */
 async function fetchLiveProfileIds(userId: string): Promise<string[]> {
   try {
@@ -84,21 +94,22 @@ async function summariseSubscriptions(profileIds: string[]): Promise<Subscriptio
   try {
     const states = await Promise.all(profileIds.map(readSubscriptionState));
     return {
-      liveProfiles: profileIds.length,
-      failedProfiles: states.filter((state) => state === "failed").length,
-      activeProfiles: states.filter((state) => state === "active").length,
+      rowsRead: states.filter((state) => state !== null).length,
+      failedRows: states.filter((state) => state === "failed").length,
+      activeRows: states.filter((state) => state === "active").length,
     };
   } catch (err) {
     console.error("[status] Failed to read subscription states from DynamoDB", err);
-    return { liveProfiles: 0, failedProfiles: 0, activeProfiles: 0 };
+    return { rowsRead: 0, failedRows: 0, activeRows: 0 };
   }
 }
 
 /**
  * `reconnect_required` is derived, never stored: a connection needs reconnect
- * only when every one of its live profiles' subscriptions has failed, and one
- * active subscription clears it. When the registry has nothing to say, the
- * stored connection marker answers as it always has.
+ * only when at least one registry row was read and every row read is `failed`,
+ * and one active row clears it. A profile with no row — a queue behind, or the
+ * legacy `default` row — cannot defeat the rule. When the registry says
+ * nothing, the stored connection marker answers as it always has.
  */
 function deriveOneDriveStatus(options: {
   summary: SubscriptionSummary;
@@ -106,10 +117,10 @@ function deriveOneDriveStatus(options: {
 }): OneDriveStatus {
   const { summary, syncProfileStatus } = options;
 
-  if (summary.liveProfiles > 0 && summary.failedProfiles === summary.liveProfiles) {
+  if (summary.rowsRead > 0 && summary.failedRows === summary.rowsRead) {
     return "reconnect_required";
   }
-  if (summary.activeProfiles > 0) {
+  if (summary.activeRows > 0) {
     return "connected";
   }
   if (syncProfileStatus.kind === "live") {
