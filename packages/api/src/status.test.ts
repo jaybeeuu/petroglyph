@@ -113,6 +113,25 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("connected");
     });
 
+    it("returns 410 with the deleted-profile error when the SyncProfile carries deletedAt", async () => {
+      mockStatusReads({
+        syncProfileItem: {
+          userId: "user-42",
+          profileId: "default",
+          oneDriveConnected: true,
+          deletedAt: "2024-03-03T00:00:00.000Z",
+        },
+      });
+      const token = await makeValidToken();
+
+      const res = await app.request("/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      expect(res.status).toBe(410);
+      expect(await res.json()).toEqual({ error: "This profile has been deleted." });
+    });
+
     it("returns never_connected when no SyncProfile exists", async () => {
       mockStatusReads();
       const token = await makeValidToken();

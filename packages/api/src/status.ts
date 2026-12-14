@@ -28,10 +28,15 @@ interface UserStatusRecord {
   oneDriveStatus?: string;
 }
 
-interface SyncProfileStatus {
-  exists: boolean;
-  oneDriveConnected: boolean;
-}
+/**
+ * What a SyncProfile read says about the profile: a live row, a row carrying
+ * `deletedAt`, or no row at all. The three are separate answers, so the caller
+ * matches on `kind` instead of reading a pair of booleans that conflates them.
+ */
+type SyncProfileStatus =
+  | { kind: "live"; oneDriveConnected: boolean }
+  | { kind: "deleted" }
+  | { kind: "missing" };
 
 function parseUserStatus(item: unknown): UserStatusRecord {
   if (typeof item !== "object" || item === null || Array.isArray(item)) {
@@ -46,14 +51,15 @@ function parseUserStatus(item: unknown): UserStatusRecord {
 
 function parseSyncProfileStatus(item: unknown): SyncProfileStatus {
   if (typeof item !== "object" || item === null || Array.isArray(item)) {
-    return { exists: false, oneDriveConnected: false };
+    return { kind: "missing" };
   }
 
   const value = item as { [key: string]: unknown };
-  return {
-    exists: true,
-    oneDriveConnected: value["oneDriveConnected"] === true,
-  };
+  if (typeof value["deletedAt"] === "string") {
+    return { kind: "deleted" };
+  }
+
+  return { kind: "live", oneDriveConnected: value["oneDriveConnected"] === true };
 }
 
 async function fetchSyncProfileStatus(userId: string): Promise<SyncProfileStatus> {
@@ -67,7 +73,7 @@ async function fetchSyncProfileStatus(userId: string): Promise<SyncProfileStatus
     return parseSyncProfileStatus(result.Item);
   } catch (err) {
     console.error("[status] Failed to fetch SyncProfile from DynamoDB", err);
-    return { exists: false, oneDriveConnected: false };
+    return { kind: "missing" };
   }
 }
 
@@ -99,19 +105,28 @@ export const getStatusEndpoint = defineEndpoint(getStatus, async (_input, c: App
     fetchSyncProfileStatus(userId),
     fetchStoredReconnectRequired(userId),
   ]);
+
+  // Every profile-scoped route answers 410 once `deletedAt` is set, status
+  // included, so the client stops asking. The body carries no status: a plugin
+  // that read a soft-deleted profile as "every file vanished" would empty the
+  // vault, which is the one thing deletion must never do.
+  if (syncProfileStatus.kind === "deleted") {
+    return c.json({ error: "This profile has been deleted." }, 410);
+  }
+
+  const oneDriveConnected =
+    syncProfileStatus.kind === "live" && syncProfileStatus.oneDriveConnected;
   const oneDriveStatus = storedReconnectRequired
     ? "reconnect_required"
-    : syncProfileStatus.oneDriveConnected
+    : oneDriveConnected
       ? "connected"
-      : syncProfileStatus.exists
+      : syncProfileStatus.kind === "live"
         ? "reconnect_required"
         : "never_connected";
 
   const body: StatusResponse = {
     github: { connected: true, username },
-    oneDrive: {
-      connected: oneDriveStatus === "connected" && syncProfileStatus.oneDriveConnected,
-    },
+    oneDrive: { connected: oneDriveStatus === "connected" && oneDriveConnected },
     oneDriveStatus,
   };
 
