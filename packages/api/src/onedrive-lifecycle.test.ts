@@ -453,6 +453,9 @@ describe("POST /onedrive/lifecycle", () => {
     });
 
     expect(response.status).toBe(202);
+    await vi.waitFor(() => {
+      expect(usersStatusUpdate()?.input.ExpressionAttributeValues[":status"]).toBe("connected");
+    });
     expect(updateCalls()).toHaveLength(2);
   });
 
