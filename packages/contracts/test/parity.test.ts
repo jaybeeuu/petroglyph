@@ -46,6 +46,7 @@ function createFilesRouterSurface(): ReturnType<typeof createFilesRouter> {
 
 function createStagingDeliverySurface(): ReturnType<typeof createStagingDeliveryApp> {
   process.env["STAGED_PDFS_BUCKET"] ??= "parity-test";
+  process.env["STAGED_CHANGES_TABLE"] ??= "parity-test";
   return createStagingDeliveryApp();
 }
 
