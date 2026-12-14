@@ -1,5 +1,6 @@
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SubscriptionRegistryItem } from "@petroglyph/contracts";
 
 const mockSend = vi.hoisted(() => vi.fn().mockResolvedValue({}));
 
@@ -12,9 +13,17 @@ import { resetKeyCache } from "./jwt.js";
 
 const app = createApp();
 
+/** A registry row's state, as the contract names it; a typo cannot read as "no row". */
+type SubscriptionState = SubscriptionRegistryItem["subscriptionState"];
+
+const SYNC_PROFILES_TABLE = "petroglyph-sync-profiles-status-test";
+const GRAPH_SUBSCRIPTIONS_TABLE = "petroglyph-graph-subscriptions-status-test";
+const USERS_TABLE = "petroglyph-users-status-test";
+
 describe("GET /status", () => {
   let privateKey: CryptoKey;
   let publicKeyPem: string;
+  let unexpectedTables: string[] = [];
 
   /** A stored profile row, with every attribute the profile schema names. */
   interface ProfileRow {
@@ -54,6 +63,10 @@ describe("GET /status", () => {
   beforeEach(() => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubEnv("JWT_PUBLIC_KEY", publicKeyPem);
+    vi.stubEnv("SYNC_PROFILES_TABLE", SYNC_PROFILES_TABLE);
+    vi.stubEnv("GRAPH_SUBSCRIPTIONS_TABLE", GRAPH_SUBSCRIPTIONS_TABLE);
+    vi.stubEnv("USERS_TABLE", USERS_TABLE);
+    unexpectedTables = [];
     resetKeyCache();
   });
 
@@ -61,20 +74,21 @@ describe("GET /status", () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     resetKeyCache();
+    expect(unexpectedTables).toEqual([]);
   });
 
   function mockStatusReads(options?: {
     syncProfileItem?: { [key: string]: unknown };
     userItem?: { [key: string]: unknown };
     profiles?: ProfileRow[];
-    subscriptionStates?: { [profileId: string]: string };
+    subscriptionStates?: { [profileId: string]: SubscriptionState };
     rejectSyncProfile?: boolean;
     rejectProfiles?: boolean;
   }): void {
     mockSend.mockImplementation((command: StatusCommand) => {
       const tableName = command.input.TableName;
 
-      if (tableName === "petroglyph-sync-profiles-default") {
+      if (tableName === SYNC_PROFILES_TABLE) {
         if (command.input.KeyConditionExpression !== undefined) {
           if (options?.rejectProfiles) {
             return Promise.reject(new Error("SyncProfiles unavailable"));
@@ -87,7 +101,7 @@ describe("GET /status", () => {
         return Promise.resolve({ Item: options?.syncProfileItem });
       }
 
-      if (tableName === "petroglyph-graph-subscriptions-default") {
+      if (tableName === GRAPH_SUBSCRIPTIONS_TABLE) {
         const profileId = (command.input.Key as { profileId: string }).profileId;
         const subscriptionState = options?.subscriptionStates?.[profileId];
         return Promise.resolve(
@@ -97,11 +111,12 @@ describe("GET /status", () => {
         );
       }
 
-      if (tableName === "petroglyph-users-default") {
+      if (tableName === USERS_TABLE) {
         return Promise.resolve({ Item: options?.userItem });
       }
 
-      return Promise.resolve({});
+      unexpectedTables.push(tableName);
+      return Promise.reject(new Error(`Unexpected table read in status test: ${tableName}`));
     });
   }
 
