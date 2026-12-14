@@ -1137,6 +1137,18 @@ paths:
                 required:
                   - error
                 additionalProperties: false
+        "410":
+          description: Response 410
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                required:
+                  - error
+                additionalProperties: false
   /sync/jobs/{jobId}:
     get:
       operationId: getSyncJob
