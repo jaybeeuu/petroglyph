@@ -113,7 +113,7 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("connected");
     });
 
-    it("ignores a soft-deleted SyncProfile even when it says oneDriveConnected", async () => {
+    it("returns 410 with the deleted-profile error when the SyncProfile carries deletedAt", async () => {
       mockStatusReads({
         syncProfileItem: {
           userId: "user-42",
@@ -128,13 +128,8 @@ describe("GET /status", () => {
         headers: { Authorization: `Bearer ${token}` },
       });
 
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as {
-        oneDrive: { connected: boolean };
-        oneDriveStatus: string;
-      };
-      expect(body.oneDrive.connected).toBe(false);
-      expect(body.oneDriveStatus).toBe("never_connected");
+      expect(res.status).toBe(410);
+      expect(await res.json()).toEqual({ error: "This profile has been deleted." });
     });
 
     it("returns never_connected when no SyncProfile exists", async () => {
