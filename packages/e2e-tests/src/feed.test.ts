@@ -20,6 +20,15 @@ describe("parseFeed", () => {
     expect(parseFeed(page)).toMatchObject([{ itemId: "smoke-item", name: "smoke.pdf" }]);
   });
 
+  it("keeps the entry's eTag", () => {
+    expect(
+      parseFeed({
+        files: [{ ...page.files[0], eTag: '"{GUID},22"' }],
+        nextToken: null,
+      }),
+    ).toMatchObject([{ itemId: "smoke-item", eTag: '"{GUID},22"' }]);
+  });
+
   it("rejects a page whose entry is missing its presigned URL", () => {
     expect(() =>
       parseFeed({ files: [{ ...page.files[0], s3PresignedUrl: undefined }], nextToken: null }),

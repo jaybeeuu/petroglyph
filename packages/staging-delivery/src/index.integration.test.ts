@@ -8,6 +8,7 @@ import type { LambdaEvent, handle } from "hono/aws-lambda";
 import { putProfile, type SyncProfile } from "@petroglyph/core";
 import { DynamoDBStagedChangeLog, DynamoDBStagedIndexStore } from "@petroglyph/staging-contracts";
 import { SignJWT, exportSPKI, generateKeyPair } from "jose";
+import { z } from "zod";
 
 const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
@@ -21,6 +22,7 @@ const USER_ID = "user-1";
 const ITEM_ID = "item-1";
 const S3_KEY = "staging/v1/p1/notes/a.pdf";
 const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n%%EOF");
+const USER_ID_2 = "user-2";
 const PROFILE: SyncProfile = {
   profileId: "p1",
   userId: USER_ID,
@@ -34,9 +36,27 @@ const PROFILE: SyncProfile = {
   createdAt: "2026-09-01T00:00:00.000Z",
   updatedAt: "2026-09-01T00:00:00.000Z",
 };
+const PROFILE_2: SyncProfile = {
+  ...PROFILE,
+  profileId: "p2",
+  userId: USER_ID_2,
+  name: "Second",
+};
 
 /** The API Gateway v2 shape Hono's aws-lambda adapter consumes. */
 type ApiGatewayV2Event = Extract<LambdaEvent, { rawPath: string }>;
+
+const feedBodySchema = z.object({
+  files: z.array(
+    z.object({
+      itemId: z.string(),
+      eTag: z.string().optional(),
+      s3PresignedUrl: z.string(),
+    }),
+  ),
+  nextToken: z.string().nullable(),
+});
+type FeedBody = z.infer<typeof feedBodySchema>;
 
 function apiGatewayEvent(
   method: string,
@@ -82,8 +102,10 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
   let container: StartedTestContainer;
   let handler: ReturnType<typeof handle>;
   let authorization: string;
+  let authorization2: string;
   let s3: S3Client;
   let index: DynamoDBStagedIndexStore;
+  let changeLog: DynamoDBStagedChangeLog;
 
   beforeAll(async () => {
     container = await new GenericContainer("localstack/localstack:3.8.1")
@@ -147,8 +169,15 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
       .setIssuedAt()
       .setExpirationTime("5m")
       .sign(privateKey)}`;
+    authorization2 = `Bearer ${await new SignJWT({ username: "bob" })
+      .setProtectedHeader({ alg: "RS256" })
+      .setSubject(USER_ID_2)
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(privateKey)}`;
 
     await putProfile(dynamo, PROFILES_TABLE, PROFILE);
+    await putProfile(dynamo, PROFILES_TABLE, PROFILE_2);
     index = new DynamoDBStagedIndexStore({ client: dynamo, tableName: FILE_RECORDS_TABLE });
     await index.upsert({
       profileId: "p1",
@@ -161,8 +190,9 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
       mimeType: "application/pdf",
       status: "staged",
       createdAt: "2026-09-01T00:00:00.000Z",
+      eTag: "etag-1",
     });
-    const changeLog = new DynamoDBStagedChangeLog({
+    changeLog = new DynamoDBStagedChangeLog({
       client: dynamo,
       tableName: STAGED_CHANGES_TABLE,
     });
@@ -188,16 +218,16 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     vi.unstubAllEnvs();
   }, 30_000);
 
-  it("GET /files returns the staged feed entry and its presigned URL downloads the real object", async () => {
+  it("GET /files projects the staged entry's eTag and its presigned URL downloads the real object", async () => {
     const response = await handler(apiGatewayEvent("GET", "/files", authorization));
 
     expect(response.statusCode).toBe(200);
     const body = JSON.parse(response.body) as {
-      files: { itemId: string; name: string; s3PresignedUrl: string }[];
+      files: { itemId: string; name: string; eTag?: string; s3PresignedUrl: string }[];
     };
     expect(body.files).toHaveLength(1);
     const entry = body.files[0];
-    expect(entry).toMatchObject({ itemId: ITEM_ID, name: "a.pdf" });
+    expect(entry).toMatchObject({ itemId: ITEM_ID, name: "a.pdf", eTag: "etag-1" });
 
     const downloaded = await fetch(entry?.s3PresignedUrl ?? "");
     expect(downloaded.status).toBe(200);
@@ -216,11 +246,12 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(PDF_BYTES);
   }, 60_000);
 
-  it("serves a re-uploaded record that sorts below the cursor when the reader starts again from the head", async () => {
-    const belowKey = "staging/v1/p1/notes/below.pdf";
-    const aboveKey = "staging/v1/p1/notes/above.pdf";
+  it("serves a re-uploaded item again from the change log's seq cursor", async () => {
+    const belowKey = "staging/v1/p2/notes/below.pdf";
+    const aboveKey = "staging/v1/p2/notes/above.pdf";
     const below = {
-      profileId: "p1",
+      profileId: "p2",
+      subscriptionId: "p2",
       itemId: "item-0-a",
       s3Key: belowKey,
       relativePath: "notes",
@@ -255,15 +286,38 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     );
     await index.upsert(below);
     await index.upsert(above);
+    await changeLog.append({
+      profileId: "p2",
+      subscriptionId: "p2",
+      changeId: "p2:item-0-a:file:etag-21",
+      itemId: below.itemId,
+      kind: "stage",
+      relativePath: below.relativePath,
+      name: below.name,
+      mimeType: below.mimeType,
+      s3Key: below.s3Key,
+      eTag: below.eTag,
+      recordedAt: "2026-09-01T00:00:00.000Z",
+    });
+    await changeLog.append({
+      profileId: "p2",
+      subscriptionId: "p2",
+      changeId: "p2:item-0-b:file:etag-21",
+      itemId: above.itemId,
+      kind: "stage",
+      relativePath: above.relativePath,
+      name: above.name,
+      mimeType: above.mimeType,
+      s3Key: above.s3Key,
+      eTag: above.eTag,
+      recordedAt: "2026-09-01T00:00:00.000Z",
+    });
 
-    type FeedBody = {
-      files: { itemId: string; eTag?: string; s3PresignedUrl: string }[];
-      nextToken: string | null;
-    };
     const readPage = async (rawQuery: string): Promise<FeedBody> => {
-      const response = await handler(apiGatewayEvent("GET", "/files", authorization, rawQuery));
+      const response = await handler(apiGatewayEvent("GET", "/files", authorization2, rawQuery));
       expect(response.statusCode).toBe(200);
-      return JSON.parse(response.body) as FeedBody;
+      const body: unknown = JSON.parse(response.body);
+      return feedBodySchema.parse(body);
     };
 
     const firstPage = await readPage("limit=2");
@@ -271,7 +325,8 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     expect(firstPage.files[0]?.eTag).toBe('"{GUID},21"');
     const cursor = firstPage.nextToken ?? "";
 
-    // Re-upload: the itemId is unchanged, the version and the bytes are not.
+    // Re-upload: the itemId is unchanged, the version and the bytes are not, and
+    // the change log appends a new seq so a reader past the first page sees it.
     const reuploadedBytes = new TextEncoder().encode("%PDF-1.7\nre-uploaded\n%%EOF");
     await s3.send(
       new PutObjectCommand({
@@ -282,16 +337,24 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
       }),
     );
     await index.upsert({ ...below, eTag: '"{GUID},22"' });
+    await changeLog.append({
+      profileId: "p2",
+      subscriptionId: "p2",
+      changeId: "p2:item-0-a:file:etag-22",
+      itemId: below.itemId,
+      kind: "stage",
+      relativePath: below.relativePath,
+      name: below.name,
+      mimeType: below.mimeType,
+      s3Key: below.s3Key,
+      eTag: '"{GUID},22"',
+      recordedAt: "2026-09-02T00:00:00.000Z",
+    });
 
     const afterCursor = await readPage(`limit=2&nextToken=${encodeURIComponent(cursor)}`);
-    expect(afterCursor.files.map((file) => file.itemId)).toEqual([ITEM_ID]);
-
-    // A reader that starts again from the head (the plugin's cursor is cleared
-    // once a drain finishes) is served the changed record with its new version.
-    const fromHead = await readPage("limit=2");
-    expect(fromHead.files.map((file) => file.itemId)).toEqual(["item-0-a", "item-0-b"]);
-    expect(fromHead.files[0]?.eTag).toBe('"{GUID},22"');
-    const downloaded = await fetch(fromHead.files[0]?.s3PresignedUrl ?? "");
+    expect(afterCursor.files.map((file) => file.itemId)).toEqual(["item-0-a"]);
+    expect(afterCursor.files[0]?.eTag).toBe('"{GUID},22"');
+    const downloaded = await fetch(afterCursor.files[0]?.s3PresignedUrl ?? "");
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(reuploadedBytes);
   }, 60_000);
 });

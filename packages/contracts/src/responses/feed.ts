@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+/** The source item's version, bounded like the staging contracts' copy. */
+export const eTagSchema = z.string().min(1).max(256);
+
 /**
  * One delivered file, as `GET /files` lists it and `GET /files/{itemId}` returns
  * it. Served by `packages/staging-delivery`, described here so the registry stays
@@ -17,5 +20,5 @@ export const feedEntryResponseSchema = z.object({
    * unchanged one without downloading. Absent when the staged record carries
    * none, which is every record staged before the field existed.
    */
-  eTag: z.string().min(1).optional(),
+  eTag: eTagSchema.optional(),
 });

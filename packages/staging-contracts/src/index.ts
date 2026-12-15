@@ -5,6 +5,7 @@ export {
   fileDeletedDataSchema,
 } from "./events.js";
 export type { FileStagedData, FileDeletedData } from "./events.js";
+export { eTagSchema } from "./e-tag.js";
 export { deriveStagingKey, stagingPrefix, STAGING_LAYOUT_VERSION } from "./keys.js";
 export { detectType } from "./type.js";
 export type { MimeType } from "./type.js";

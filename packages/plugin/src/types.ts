@@ -16,16 +16,25 @@ export interface PluginData {
   syncIntervalMinutes?: number;
   feedCursors?: { [key: string]: string };
   /**
-   * The version the vault last received for an item, per profile: `{profileId:
-   * {itemId: eTag}}`. This is what makes the drain reconcile instead of trust an
-   * itemId watermark — an entry whose `eTag` differs is rewritten even when its
-   * itemId sorts behind the cursor. Cleared with the cursor by Reset Plugin
-   * State (local).
+   * The version and vault path the vault last received for an item, per profile:
+   * `{profileId: {itemId: {eTag, path}}}`. The drain skips a download only when
+   * both match the entry served today, so an unchanged version is skipped and a
+   * changed version, changed path, or missing file is downloaded and reconciled.
+   * Cleared with the cursor by Reset Plugin State (local).
    */
-  feedEtags?: { [profileId: string]: { [itemId: string]: string } };
+  feedEtags?: FeedVersions;
   activeProfileId?: string;
   profiles?: SyncProfile[];
 }
+
+export interface RecordedFeedVersion {
+  eTag: string;
+  path: string;
+}
+
+export type FeedVersionMap = { [itemId: string]: RecordedFeedVersion };
+
+export type FeedVersions = { [profileId: string]: FeedVersionMap };
 
 export interface AuthCallbackParams {
   code: string;

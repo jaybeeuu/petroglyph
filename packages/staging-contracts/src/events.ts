@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { cloudEventSchema } from "@petroglyph/events";
+import { eTagSchema } from "./e-tag.js";
 
 export const stagedChangeTypeSchema = z.enum(["created", "updated"]);
 export const deletedChangeTypeSchema = z.literal("deleted");
@@ -32,7 +33,7 @@ export const fileStagedDataSchema = z
      * adapter sends it when present, but a page may omit it, and a reader must
      * treat absence as "unknown version".
      */
-    eTag: z.string().min(1).optional(),
+    eTag: eTagSchema.optional(),
   })
   .strict();
 

@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+/** The source item's version, bounded like the staging contracts' copy. */
+const eTagSchema = z.string().min(1).max(256);
+
 const feedEntrySchema = z.object({
   itemId: z.string().min(1),
   name: z.string().min(1),
@@ -7,6 +10,7 @@ const feedEntrySchema = z.object({
   mimeType: z.string().min(1),
   s3PresignedUrl: z.url(),
   createdAt: z.string().min(1),
+  eTag: eTagSchema.optional(),
 });
 
 const feedResponseSchema = z.object({

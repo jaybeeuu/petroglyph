@@ -257,23 +257,31 @@ describe("applyStaged", () => {
   });
 
   it("carries the driveItem version onto the record", async () => {
-    const store = memStore();
+    const index = createIndexStore();
 
-    await applyStaged(
-      store,
-      { ...staged, eTag: '"{GUID},22"' },
-      { createdAt: "2026-09-01T00:00:00.000Z" },
-    );
+    await applyStaged({
+      index,
+      changeLog: createChangeLog(),
+      changeId: "p1:item-1:file:etag-1",
+      data: { ...staged, eTag: '"{GUID},22"' },
+      createdAt: "2026-09-01T00:00:00.000Z",
+    });
 
-    expect(store.records[0]?.eTag).toBe('"{GUID},22"');
+    expect(index.records[0]?.eTag).toBe('"{GUID},22"');
   });
 
   it("stores no version when the event carries none", async () => {
-    const store = memStore();
+    const index = createIndexStore();
 
-    await applyStaged(store, staged, { createdAt: "2026-09-01T00:00:00.000Z" });
+    await applyStaged({
+      index,
+      changeLog: createChangeLog(),
+      changeId: "p1:item-1:file:etag-1",
+      data: staged,
+      createdAt: "2026-09-01T00:00:00.000Z",
+    });
 
-    expect(store.records[0]).not.toHaveProperty("eTag");
+    expect(index.records[0]).not.toHaveProperty("eTag");
   });
 
   it("writes the expiry aligned to the S3 lifecycle when ttlSeconds is configured", async () => {

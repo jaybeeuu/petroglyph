@@ -104,9 +104,8 @@ describe("PetroglyphPlugin manual sync/reset commands", () => {
       feedCursors: { p2: "tok" },
       feedEtags: { p2: { "item-1": '"{00000000-0000-0000-0000-000000000001},21"' } },
     });
-    global.fetch = vi.fn(() =>
-      Promise.resolve({ ok: true, json: () => Promise.resolve({ resetToken: true }) }),
-    ) as unknown as typeof fetch;
+    global.fetch = () =>
+      Promise.resolve(new Response(JSON.stringify({ resetToken: true }), { status: 200 }));
 
     await plugin.fullReset();
 

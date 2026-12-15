@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { subscriptionIdOf } from "./change-log.js";
+import { eTagSchema } from "./e-tag.js";
 
 /**
  * The row as the table stores it. `subscriptionId` is optional here because the
@@ -23,7 +24,7 @@ const storedStagedRecordSchema = z.object({
    * version means "unknown", never "unchanged": a reader must download and
    * byte-compare rather than skip.
    */
-  eTag: z.string().min(1).optional(),
+  eTag: eTagSchema.optional(),
   status: z.literal("staged"),
   createdAt: z.string().min(1),
   /** Epoch seconds; DDB TTL aligns the row with the S3 expire-staged-pdfs lifecycle. */

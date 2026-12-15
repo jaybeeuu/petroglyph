@@ -56,6 +56,12 @@ describe("fileStagedDataSchema", () => {
     expect(fileStagedDataSchema.parse(stagedData)).not.toHaveProperty("eTag");
   });
 
+  it("rejects an eTag longer than 256 characters", () => {
+    expect(fileStagedDataSchema.safeParse({ ...stagedData, eTag: "x".repeat(257) }).success).toBe(
+      false,
+    );
+  });
+
   it("rejects the deleted changeType (cross-reject)", () => {
     expect(() => fileStagedDataSchema.parse({ ...stagedData, changeType: "deleted" })).toThrow();
   });

@@ -1,10 +1,4 @@
-import {
-  DeleteCommand,
-  GetCommand,
-  PutCommand,
-  ScanCommand,
-  type DynamoDBDocumentClient,
-} from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, GetCommand, PutCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
 import { stagedRecordSchema, type StagedRecord } from "./record.js";
 import type { StagedIndexStore } from "./index-store.js";
 
@@ -18,11 +12,19 @@ import type { StagedIndexStore } from "./index-store.js";
  * stays the consumer-facing capability, so consumers keep injecting it and
  * tests keep substituting fakes.
  */
+/** The narrow slice of DynamoDBDocumentClient the index store uses. */
+export interface StagedIndexDocumentClient {
+  send(command: GetCommand | PutCommand | DeleteCommand | ScanCommand): Promise<{
+    Item?: { [key: string]: unknown };
+    Items?: { [key: string]: unknown }[];
+  }>;
+}
+
 export class DynamoDBStagedIndexStore implements StagedIndexStore {
-  readonly #client: DynamoDBDocumentClient;
+  readonly #client: StagedIndexDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+  constructor(options: { client: StagedIndexDocumentClient; tableName: string }) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }

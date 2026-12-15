@@ -1,6 +1,6 @@
 import { Notice, Plugin } from "obsidian";
 import { z } from "zod";
-import { parseFilesFeed, resolveVaultRoot, vaultPathsFor } from "./feed.js";
+import { eTagSchema, parseFilesFeed, resolveVaultRoot, vaultPathsFor } from "./feed.js";
 import type { FeedEntry } from "./feed.js";
 import {
   LOG_PATH,
@@ -12,7 +12,7 @@ import {
   revealInOs,
 } from "./log.js";
 import { PetroglyphSettingTab } from "./settings.js";
-import type { PluginData, SyncProfile } from "./types.js";
+import type { FeedVersionMap, FeedVersions, PluginData, SyncProfile } from "./types.js";
 import { hasStringProp, isRecord } from "./validate.js";
 
 const DEFAULT_DATA: PluginData = {
@@ -195,34 +195,46 @@ function companionNote(entry: FeedEntry): string {
 }
 
 /**
- * Records a version the vault now holds. An entry that carried no version records
- * nothing, so that item is compared by its bytes on the next drain — an absent
- * version must never be read back as "unchanged".
+ * Records the version and vault path the vault now holds. An entry that carried
+ * no version records nothing, so that item is compared by its bytes on the next
+ * drain — an absent version must never be read back as "unchanged".
  */
 function recordVersion(
-  seen: { [itemId: string]: string },
+  seen: FeedVersionMap,
   itemId: string,
   eTag: string | undefined,
+  path: string,
 ): void {
-  if (eTag !== undefined) seen[itemId] = eTag;
+  if (eTag !== undefined) seen[itemId] = { eTag, path };
 }
 
+const recordedFeedVersionSchema = z.object({
+  eTag: eTagSchema,
+  path: z.string().min(1),
+});
+
+const unknownRecordSchema = z.record(z.string(), z.unknown());
+
 /**
- * The saved `{profileId: {itemId: eTag}}` map, keeping only string pairs. The
- * state is local and hand-editable, so it is parsed rather than trusted.
+ * The saved `{profileId: {itemId: {eTag, path}}}` map. The state is local and
+ * hand-editable, so each entry is validated with zod and a malformed entry is
+ * dropped instead of breaking the whole map.
  */
-function parseFeedEtags(raw: unknown): { [profileId: string]: { [itemId: string]: string } } {
-  const etags: { [profileId: string]: { [itemId: string]: string } } = {};
-  if (!isRecord(raw)) return etags;
-  for (const [profileId, byItem] of Object.entries(raw)) {
-    if (!isRecord(byItem)) continue;
-    const items: { [itemId: string]: string } = {};
-    for (const [itemId, eTag] of Object.entries(byItem)) {
-      if (typeof eTag === "string" && eTag !== "") items[itemId] = eTag;
+function parseFeedEtags(raw: unknown): FeedVersions {
+  const profiles = unknownRecordSchema.safeParse(raw);
+  if (!profiles.success) return {};
+  const versions: FeedVersions = {};
+  for (const [profileId, rawItems] of Object.entries(profiles.data)) {
+    const items = unknownRecordSchema.safeParse(rawItems);
+    if (!items.success) continue;
+    const byItem: FeedVersionMap = {};
+    for (const [itemId, rawVersion] of Object.entries(items.data)) {
+      const version = recordedFeedVersionSchema.safeParse(rawVersion);
+      if (version.success) byItem[itemId] = version.data;
     }
-    if (Object.keys(items).length > 0) etags[profileId] = items;
+    if (Object.keys(byItem).length > 0) versions[profileId] = byItem;
   }
-  return etags;
+  return versions;
 }
 
 function decodeJwtExpiry(jwt: string): number {
@@ -463,14 +475,18 @@ export class PetroglyphPlugin extends Plugin {
     // only adds what it sees and keeps the rest.
     let startedAtHead = cursor === undefined;
     const recordedEtags = this.feedEtagsFor(profileId);
-    const seenEtags: { [itemId: string]: string } = {};
+    const seenEtags: FeedVersionMap = {};
     let retriedRejectedCursor = false;
     let synced = 0;
     let failed = 0;
 
-    /** Saves this drain's progress: the versions it confirmed and, when it has one, its cursor. */
-    const saveProgress = async (nextCursor: string | undefined): Promise<void> => {
-      const etags = startedAtHead ? seenEtags : { ...recordedEtags, ...seenEtags };
+    /**
+     * Saves this drain's progress: the versions it confirmed and, when it has
+     * one, its cursor. Only a completed head drain may prune the map to what it
+     * saw; a page that failed or an unfinished head walk keeps the previous map.
+     */
+    const saveProgress = async (nextCursor: string | undefined, prune: boolean): Promise<void> => {
+      const etags = prune ? seenEtags : { ...recordedEtags, ...seenEtags };
       await this.saveFeedState(profileId, {
         ...(nextCursor === undefined ? {} : { cursor: nextCursor }),
         etags,
@@ -528,20 +544,23 @@ export class PetroglyphPlugin extends Plugin {
       }
 
       // A page whose files failed must not advance the cursor, but the versions it
-      // did confirm are kept, so those files are not downloaded again.
+      // did confirm are kept, so those files are not downloaded again. The
+      // previous map is preserved: a head drain that failed part-way has not
+      // reached every item, so it must not drop the ones it never saw.
       if (failed > 0) {
-        await saveProgress(cursor);
+        await saveProgress(cursor, false);
         return { ok: false, reason: "files", synced, failed };
       }
 
-      await saveProgress(feed.nextToken ?? cursor);
-      if (feed.nextToken === null) return { ok: true, synced, failed };
-      cursor = feed.nextToken;
+      const nextToken = feed.nextToken;
+      await saveProgress(nextToken ?? cursor, startedAtHead && nextToken === null);
+      if (nextToken === null) return { ok: true, synced, failed };
+      cursor = nextToken;
     }
   }
 
   /** The versions the vault holds for one profile, or an empty map. */
-  private feedEtagsFor(profileId: string): { [itemId: string]: string } {
+  private feedEtagsFor(profileId: string): FeedVersionMap {
     return this._data.feedEtags?.[profileId] ?? {};
   }
 
@@ -554,7 +573,7 @@ export class PetroglyphPlugin extends Plugin {
    */
   private async saveFeedState(
     profileId: string,
-    state: { cursor?: string; etags: { [itemId: string]: string } },
+    state: { cursor?: string; etags: FeedVersionMap },
   ): Promise<void> {
     const cursors: { [key: string]: string } = {};
     for (const [key, value] of Object.entries(this._data.feedCursors ?? {})) {
@@ -562,7 +581,7 @@ export class PetroglyphPlugin extends Plugin {
     }
     if (state.cursor !== undefined) cursors[profileId] = state.cursor;
 
-    const etags: { [profileId: string]: { [itemId: string]: string } } = {};
+    const etags: FeedVersions = {};
     for (const [key, value] of Object.entries(this._data.feedEtags ?? {})) {
       if (key !== profileId) etags[key] = value;
     }
@@ -573,22 +592,23 @@ export class PetroglyphPlugin extends Plugin {
   }
 
   /**
-   * Writes one staged file into the vault, plus its companion note. An entry
-   * whose version the vault already holds is skipped without a download, and an
-   * entry whose bytes already match the vault file is skipped without a write,
-   * so neither a repeated poll nor a metadata-only change churns the file. An
-   * entry whose path would leave the vault is rejected before anything is
-   * downloaded or written, and a failed entry is reported, never thrown: one bad
-   * file must not abort the rest of the page.
+   * Writes one staged file into the vault, plus its companion note. An entry is
+   * skipped without a download only when the recorded eTag and vault path both
+   * match the entry served today and that file still exists; an entry whose
+   * bytes already match the vault file is skipped without a write, so neither a
+   * repeated poll nor a metadata-only change churns the file. An entry whose
+   * path would leave the vault is rejected before anything is downloaded or
+   * written, and a failed entry is reported, never thrown: one bad file must not
+   * abort the rest of the page.
    */
   private async writeFeedEntry(
     entry: FeedEntry,
     root: string,
     versions: {
-      /** The version the vault received the last time this item was served. */
-      recorded: { [itemId: string]: string };
+      /** The version and path the vault received the last time this item was served. */
+      recorded: FeedVersionMap;
       /** The versions this drain has confirmed, saved as the new local state. */
-      seen: { [itemId: string]: string };
+      seen: FeedVersionMap;
     },
   ): Promise<"synced" | "failed"> {
     const mapping = vaultPathsFor(root, entry);
@@ -598,17 +618,21 @@ export class PetroglyphPlugin extends Plugin {
     }
     const paths = mapping.paths;
     const eTag = entry.eTag;
+    const recorded = versions.recorded[entry.itemId];
     try {
-      // The version says "changed"; the bytes still say "rewrite". A version the
-      // vault already holds skips the download, unless the vault file has gone
-      // missing — then the file must be fetched again whatever the version says.
+      // The version and path say "unchanged"; the bytes still say "rewrite". A
+      // matching recorded version and path skips the download only while the
+      // vault file still exists — a missing file must be fetched again whatever
+      // the version says, and a different vault path must be written too.
       if (
         eTag !== undefined &&
-        versions.recorded[entry.itemId] === eTag &&
+        recorded !== undefined &&
+        recorded.eTag === eTag &&
+        recorded.path === paths.pdf &&
         (await this.app.vault.adapter.exists(paths.pdf))
       ) {
         this.logVault("skipped unchanged version", paths.pdf);
-        versions.seen[entry.itemId] = eTag;
+        recordVersion(versions.seen, entry.itemId, eTag, paths.pdf);
         return "synced";
       }
 
@@ -626,7 +650,7 @@ export class PetroglyphPlugin extends Plugin {
 
       if (await this.isCurrentFile(paths.pdf, bytes)) {
         this.logVault("skipped identical", paths.pdf);
-        recordVersion(versions.seen, entry.itemId, eTag);
+        recordVersion(versions.seen, entry.itemId, eTag, paths.pdf);
         return "synced";
       }
 
@@ -635,7 +659,7 @@ export class PetroglyphPlugin extends Plugin {
       if (paths.markdown !== paths.pdf) {
         await this.app.vault.adapter.write(paths.markdown, companionNote(entry));
       }
-      recordVersion(versions.seen, entry.itemId, eTag);
+      recordVersion(versions.seen, entry.itemId, eTag, paths.pdf);
       return "synced";
     } catch (error) {
       this.logDownloadError(entry, error);
@@ -1150,7 +1174,7 @@ export class PetroglyphPlugin extends Plugin {
 
       if (this._data.feedEtags !== undefined) {
         const profileIds = new Set(profiles.map((p) => p.profileId));
-        const cleanedEtags: { [profileId: string]: { [itemId: string]: string } } = {};
+        const cleanedEtags: FeedVersions = {};
         for (const [key, val] of Object.entries(this._data.feedEtags)) {
           if (profileIds.has(key)) {
             cleanedEtags[key] = val;

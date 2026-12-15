@@ -178,6 +178,7 @@ paths:
                         eTag:
                           type: string
                           minLength: 1
+                          maxLength: 256
                       required:
                         - itemId
                         - name
@@ -341,6 +342,7 @@ paths:
                   eTag:
                     type: string
                     minLength: 1
+                    maxLength: 256
                 required:
                   - itemId
                   - name
