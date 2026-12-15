@@ -1,5 +1,4 @@
 import { GetCommand, PutCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 import { tokenRecordSchema } from "./token-store.js";
 import type { TokenRecord, TokenStore } from "./token-store.js";
@@ -23,8 +22,17 @@ const connectionIdentitySchema = z.object({
 
 type StoredTokenRecord = TokenRecord & { userId: string; provider: string };
 
+/** The narrow slice of DynamoDBDocumentClient the vault store uses. */
+export interface TokenStoreDocumentClient {
+  send(command: GetCommand | PutCommand | ScanCommand | UpdateCommand): Promise<{
+    Item?: { [key: string]: unknown };
+    Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
+  }>;
+}
+
 export interface DynamoDBTokenStoreOptions {
-  client: DynamoDBDocumentClient;
+  client: TokenStoreDocumentClient;
   tableName: string;
   /** Where a vault row skipped by the sweep is reported; defaults to console.error. */
   log?: (message: string) => void;
@@ -47,7 +55,7 @@ function isConditionalCheckFailure(error: unknown): boolean {
  * the winner under concurrent refresh (MS rotates refresh tokens every time).
  */
 export class DynamoDBTokenStore implements TokenStore {
-  readonly #client: DynamoDBDocumentClient;
+  readonly #client: TokenStoreDocumentClient;
   readonly #tableName: string;
   readonly #log: (message: string) => void;
 
@@ -133,7 +141,7 @@ export class DynamoDBTokenStore implements TokenStore {
           UpdateExpression:
             "SET accessToken = :accessToken, refreshToken = :refreshToken, expirySeconds = :expirySeconds, updatedAt = :updatedAt, reconnectRequired = :reconnectRequired",
           ConditionExpression:
-            "updatedAt = :expectedUpdatedAt AND expirySeconds = :expectedExpirySeconds",
+            "updatedAt = :expectedUpdatedAt AND expirySeconds = :expectedExpirySeconds AND refreshToken = :expectedRefreshToken",
           ExpressionAttributeValues: {
             ":accessToken": record.accessToken,
             ":refreshToken": record.refreshToken,
@@ -142,6 +150,7 @@ export class DynamoDBTokenStore implements TokenStore {
             ":reconnectRequired": record.reconnectRequired,
             ":expectedUpdatedAt": expected.updatedAt,
             ":expectedExpirySeconds": expected.expirySeconds,
+            ":expectedRefreshToken": expected.refreshToken,
           },
         }),
       );

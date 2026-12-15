@@ -1,5 +1,6 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import type { SQSBatchResponse, SQSEvent, SQSRecord } from "aws-lambda";
 import { DynamoDBTokenStore, OAuthTokenResolver } from "@petroglyph/core";
@@ -27,6 +28,24 @@ let cachedDocClient: DynamoDBDocumentClient | undefined;
 function docClient(): DynamoDBDocumentClient {
   cachedDocClient ??= DynamoDBDocumentClient.from(new DynamoDBClient({}));
   return cachedDocClient;
+}
+
+let cachedSsmClient: SSMClient | undefined;
+
+/**
+ * The SSM client, built on first use (petroglyph-1o2d).
+ */
+function ssmClient(): SSMClient {
+  cachedSsmClient ??= new SSMClient({});
+  return cachedSsmClient;
+}
+
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
 }
 
 const parentReferenceSchema = z.object({
@@ -60,6 +79,14 @@ export const ingestQueueMessageSchema = z.object({
   }),
 });
 
+/**
+ * Messages already in the queue before the sync-worker started sending userId
+ * have the old shape. Let them skip visibly instead of retrying to the DLQ.
+ */
+const legacyIngestQueueMessageSchema = ingestQueueMessageSchema.extend({
+  userId: z.string().min(1).optional(),
+});
+
 const driveItemSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -86,16 +113,11 @@ type GraphDriveItem = z.infer<typeof driveItemSchema>;
 type IngestQueueMessage = z.infer<typeof ingestQueueMessageSchema>;
 
 function tokenVaultsTableName(): string {
-  return process.env["TOKEN_VAULTS_TABLE"] ?? "petroglyph-token-vaults-default";
+  return requiredEnv("TOKEN_VAULTS_TABLE");
 }
 
 function stagedBucketName(): string {
-  const bucketName = process.env["STAGED_PDFS_BUCKET"];
-  if (!bucketName) {
-    throw new Error("STAGED_PDFS_BUCKET env var not set");
-  }
-
-  return bucketName;
+  return requiredEnv("STAGED_PDFS_BUCKET");
 }
 
 function fileRecordsTableName(): string {
@@ -124,20 +146,39 @@ function buildS3Key(filename: string, parentPath: string): string {
   return [stagedPdfPrefix(), ...extractOneDriveParentPath(parentPath), filename].join("/");
 }
 
+let cachedClientSecret: Promise<string> | undefined;
+
+/**
+ * The Microsoft client secret is read from SSM on first use and the promise is
+ * cached for the process. A rejected attempt clears the cache so the next
+ * invocation retries instead of serving the rejection for the sandbox's life.
+ */
+function microsoftClientSecret(): Promise<string> {
+  const path = requiredEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH");
+  cachedClientSecret ??= (async () => {
+    const result = await ssmClient().send(
+      new GetParameterCommand({ Name: path, WithDecryption: true }),
+    );
+    const value = result.Parameter?.Value;
+    if (!value) {
+      throw new Error(`SSM parameter not found: ${path}`);
+    }
+    return value;
+  })().catch((error: unknown) => {
+    cachedClientSecret = undefined;
+    throw error;
+  });
+  return cachedClientSecret;
+}
+
 /**
  * The only place this Lambda speaks OAuth to Microsoft. Core's resolver owns the
  * rotation: a successful answer is a CAS write on the vault row the adapter
  * reads, and a dead grant persists `reconnectRequired` instead of a new token.
  */
 async function requestMicrosoftTokens(refreshToken: string): Promise<TokenRequestOutcome> {
-  const clientId = process.env["MICROSOFT_CLIENT_ID"];
-  if (!clientId) {
-    throw new Error("MICROSOFT_CLIENT_ID env var not set");
-  }
-  const clientSecret = process.env["MICROSOFT_CLIENT_SECRET"];
-  if (!clientSecret) {
-    throw new Error("MICROSOFT_CLIENT_SECRET env var not set");
-  }
+  const clientId = requiredEnv("MICROSOFT_CLIENT_ID");
+  const clientSecret = await microsoftClientSecret();
 
   const response = await fetch("https://login.microsoftonline.com/common/oauth2/v2.0/token", {
     method: "POST",
@@ -261,7 +302,15 @@ async function writeFileRecord(
 }
 
 async function processRecord(record: SQSRecord): Promise<void> {
-  const message = ingestQueueMessageSchema.parse(JSON.parse(record.body) as unknown);
+  const parsed = legacyIngestQueueMessageSchema.parse(JSON.parse(record.body) as unknown);
+  if (parsed.userId === undefined) {
+    console.warn("[processor] skipping legacy ingest message missing required field: userId", {
+      fileId: parsed.fileId,
+      profileId: parsed.profileId,
+    });
+    return;
+  }
+  const message: IngestQueueMessage = { ...parsed, userId: parsed.userId };
   const accessToken = await resolveOneDriveAccessToken(message.userId);
   const driveItem = await resolveDriveItem(message, accessToken);
 

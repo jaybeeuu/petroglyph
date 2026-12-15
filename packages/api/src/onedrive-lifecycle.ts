@@ -2,6 +2,7 @@ import { UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { postOnedriveLifecycle } from "@petroglyph/contracts/operations";
 import { OAuthTokenResolver, type TokenRequestOutcome } from "@petroglyph/core";
+import { z } from "zod";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 import { ONEDRIVE_PROVIDER, connectionTokenStore } from "./token-vault.js";
@@ -77,6 +78,14 @@ interface MicrosoftTokenResponse {
   expires_in: number;
 }
 
+const microsoftTokenResponseSchema = z.object({
+  access_token: z.string().min(1),
+  refresh_token: z.string().min(1),
+  expires_in: z.number().positive(),
+});
+
+const microsoftTokenErrorSchema = z.object({ error: z.string().min(1) });
+
 async function reauthorizeGraphSubscription(
   subscriptionId: string,
   accessToken: string,
@@ -99,23 +108,7 @@ async function reauthorizeGraphSubscription(
 }
 
 function parseMicrosoftTokenResponse(value: unknown): MicrosoftTokenResponse {
-  if (!isRecord(value)) {
-    throw new Error("Microsoft token response is not an object");
-  }
-  if (typeof value["access_token"] !== "string") {
-    throw new Error("Microsoft token response missing string access_token");
-  }
-  if (typeof value["refresh_token"] !== "string") {
-    throw new Error("Microsoft token response missing string refresh_token");
-  }
-  if (typeof value["expires_in"] !== "number") {
-    throw new Error("Microsoft token response missing number expires_in");
-  }
-  return {
-    access_token: value["access_token"],
-    refresh_token: value["refresh_token"],
-    expires_in: value["expires_in"],
-  };
+  return microsoftTokenResponseSchema.parse(value);
 }
 
 /**
@@ -146,8 +139,9 @@ async function requestMicrosoftTokens(refreshToken: string): Promise<TokenReques
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => undefined);
-    if (isRecord(error) && error["error"] === "invalid_grant") {
+    const error: unknown = await response.json().catch(() => undefined);
+    const failure = microsoftTokenErrorSchema.safeParse(error);
+    if (failure.success && failure.data.error === "invalid_grant") {
       return { kind: "grant-invalid" };
     }
     throw new Error(`Microsoft token refresh failed with status ${response.status}`);
@@ -165,14 +159,18 @@ async function requestMicrosoftTokens(refreshToken: string): Promise<TokenReques
 /**
  * The API's door to the connection vault. Refreshing through it — rather than
  * through a second copy of the grant — is what keeps a rotation visible to the
- * adapter, which resolves its grant from the same row.
+ * adapter, which resolves its grant from the same row. One resolver per
+ * process coalesces concurrent notifications on the same connection.
  */
-function createConnectionTokenResolver(): OAuthTokenResolver {
-  return new OAuthTokenResolver({
+let cachedTokenResolver: OAuthTokenResolver | undefined;
+
+function connectionTokenResolver(): OAuthTokenResolver {
+  cachedTokenResolver ??= new OAuthTokenResolver({
     store: connectionTokenStore(docClient()),
     now: () => Math.floor(Date.now() / 1000),
     requestTokens: requestMicrosoftTokens,
   });
+  return cachedTokenResolver;
 }
 
 async function deleteGraphSubscription(subscriptionId: string, accessToken: string): Promise<void> {
@@ -291,7 +289,7 @@ async function handleReauthorizationRequired(notification: LifecycleNotification
 
   // Forced: Graph asked for the subscription to be reauthorized, so the stored
   // access token is obsolete even when its clock has not run out yet.
-  const grant = await createConnectionTokenResolver().resolveAccessToken(
+  const grant = await connectionTokenResolver().resolveAccessToken(
     notification.clientState,
     ONEDRIVE_PROVIDER,
     { force: true },

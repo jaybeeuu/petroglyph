@@ -252,10 +252,27 @@ describe("POST /onedrive/connect", () => {
 
     await postConnect({ code: VALID_CODE, state: VALID_STATE });
 
-    const deleteCalls = mockDbSend.mock.calls.filter(([cmd]) => cmd instanceof DeleteCommand);
-    expect(deleteCalls).toHaveLength(1);
-    const [deleteCmd] = deleteCalls[0] as [{ input: { Key: { tokenHash: string } } }];
-    expect(deleteCmd.input.Key.tokenHash).toBe(VALID_STATE);
+    const deleteCalls = mockDbSend.mock.calls
+      .map((call: unknown[]) => call[0])
+      .filter((cmd): cmd is DeleteCommand => cmd instanceof DeleteCommand);
+    const stateDelete = deleteCalls.find((cmd) => cmd.input.Key?.["tokenHash"] === VALID_STATE);
+    expect(stateDelete).toBeDefined();
+  });
+
+  it("deletes the legacy OneDrive row with a guard that protects GitHub-shaped rows", async () => {
+    setupDynamoMock(makeStateItem());
+    setupFetchMock();
+
+    await postConnect({ code: VALID_CODE, state: VALID_STATE });
+
+    const deleteCalls = mockDbSend.mock.calls
+      .map((call: unknown[]) => call[0])
+      .filter((cmd): cmd is DeleteCommand => cmd instanceof DeleteCommand);
+    const legacyDelete = deleteCalls.find((cmd) => cmd.input.Key?.["tokenHash"] === USER_ID);
+    expect(legacyDelete).toBeDefined();
+    expect(legacyDelete?.input.TableName).toBe("petroglyph-refresh_tokens-test");
+    expect(legacyDelete?.input.ConditionExpression).toBe("attribute_not_exists(#type)");
+    expect(legacyDelete?.input.ExpressionAttributeNames).toEqual({ "#type": "type" });
   });
 
   // ── Behaviour 4: Microsoft token exchange success ────────────────────────

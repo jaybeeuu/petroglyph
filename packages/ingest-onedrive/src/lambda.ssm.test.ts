@@ -30,7 +30,7 @@ describe("buildDeltaRunner parameter reads", () => {
     ssmSend.mockResolvedValue({ Parameter: { Value: "value" } });
     process.env["ONEDRIVE_CLIENT_ID_SSM_PATH"] = "/petroglyph/qa/onedrive/client-id";
     process.env["ONEDRIVE_CLIENT_SECRET_SSM_PATH"] = "/petroglyph/qa/onedrive/client-secret";
-    process.env["REFRESH_TOKENS_TABLE"] = "petroglyph-token-vaults-qa";
+    process.env["TOKEN_VAULTS_TABLE"] = "petroglyph-token-vaults-qa";
     process.env["SYNC_PROFILES_TABLE"] = "petroglyph-sync-profiles-qa";
     process.env["STAGED_PDFS_BUCKET"] = "petroglyph-staged-pdfs-qa";
     process.env["EVENT_LOG_TABLE"] = "petroglyph-event-log-qa";

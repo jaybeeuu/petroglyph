@@ -106,7 +106,7 @@ describe("adapter handler against LocalStack S3 + event log", () => {
     vi.stubEnv("AWS_ACCESS_KEY_ID", CREDENTIALS.accessKeyId);
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", CREDENTIALS.secretAccessKey);
     vi.stubEnv("AWS_REGION", REGION);
-    vi.stubEnv("REFRESH_TOKENS_TABLE", TOKEN_VAULT_TABLE);
+    vi.stubEnv("TOKEN_VAULTS_TABLE", TOKEN_VAULT_TABLE);
     vi.stubEnv("SYNC_PROFILES_TABLE", PROFILES_TABLE);
     vi.stubEnv("EVENT_LOG_TABLE", EVENT_LOG_TABLE);
     vi.stubEnv("DELTA_TOKENS_TABLE", DELTA_STATES_TABLE);

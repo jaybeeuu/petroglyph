@@ -5,7 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockS3Send = vi.hoisted(() => vi.fn());
 const mockDocSend = vi.hoisted(() => vi.fn());
+const mockSsmSend = vi.hoisted(() => vi.fn());
 const mockFetch = vi.hoisted(() => vi.fn());
+
+vi.mock("@aws-sdk/client-ssm", async (importOriginal) => {
+  const actual = await importOriginal();
+  return Object.assign({}, actual as object, {
+    SSMClient: class {
+      send = mockSsmSend;
+    },
+  });
+});
 
 vi.mock("@aws-sdk/client-s3", async (importOriginal) => {
   const actual = await importOriginal();
@@ -90,6 +100,8 @@ describe("processor handler", () => {
   beforeEach(() => {
     mockS3Send.mockReset();
     mockDocSend.mockReset();
+    mockSsmSend.mockReset();
+    mockSsmSend.mockResolvedValue({ Parameter: { Value: "test-microsoft-client-secret" } });
     mockFetch.mockReset();
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -99,7 +111,7 @@ describe("processor handler", () => {
     vi.stubEnv("FILE_RECORDS_TABLE", "petroglyph-file-records-staging");
     vi.stubEnv("TOKEN_VAULTS_TABLE", "petroglyph-token-vaults-staging");
     vi.stubEnv("MICROSOFT_CLIENT_ID", "test-microsoft-client-id");
-    vi.stubEnv("MICROSOFT_CLIENT_SECRET", "test-microsoft-client-secret");
+    vi.stubEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH", "/petroglyph/staging/onedrive/client-secret");
   });
 
   afterEach(() => {
@@ -322,6 +334,38 @@ describe("processor handler", () => {
     expect(updateCommand.input.ExpressionAttributeValues?.[":expirySeconds"]).toEqual(
       expect.any(Number),
     );
+    expect(mockSsmSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: {
+          Name: "/petroglyph/staging/onedrive/client-secret",
+          WithDecryption: true,
+        },
+      }),
+    );
+  });
+
+  it("skips a legacy ingest message without userId instead of retrying it to the DLQ", async () => {
+    const result = await handler(
+      makeEvent({
+        fileId: "file-legacy",
+        profileId: "default",
+        itemMetadata: {
+          id: "file-legacy",
+          odataType: "#Microsoft.Graph.DriveItem",
+          name: "legacy.pdf",
+          resource: "me/drive/items/file-legacy",
+        },
+      }),
+    );
+
+    expect(result).toEqual({ batchItemFailures: [] });
+    expect(console.warn).toHaveBeenCalledWith(
+      "[processor] skipping legacy ingest message missing required field: userId",
+      { fileId: "file-legacy", profileId: "default" },
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockS3Send).not.toHaveBeenCalled();
+    expect(mockDocSend).not.toHaveBeenCalled();
   });
 
   it("skips non-PDF drive items without uploading or writing a file record", async () => {
@@ -444,5 +488,66 @@ describe("processor handler", () => {
     expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "message-123" }] });
     expect(mockFetch).not.toHaveBeenCalled();
     expect(mockS3Send).not.toHaveBeenCalled();
+  });
+
+  it("fails loudly when TOKEN_VAULTS_TABLE is unset", async () => {
+    vi.resetModules();
+    vi.stubEnv("TOKEN_VAULTS_TABLE", "");
+    mockVaultRecord("user-1", makeTokenRecord());
+    const { handler: freshHandler } = await import("./index.js");
+
+    const result = await freshHandler(
+      makeEvent({
+        fileId: "file-123",
+        profileId: "default",
+        userId: "user-1",
+        itemMetadata: {
+          id: "file-123",
+          odataType: "#Microsoft.Graph.DriveItem",
+          name: "notes.pdf",
+          resource: "me/drive/items/file-123",
+        },
+      }),
+    );
+
+    expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "message-123" }] });
+    expect(console.error).toHaveBeenCalledWith(
+      "[processor] failed to process record:",
+      expect.objectContaining({
+        message: "Missing required environment variable: TOKEN_VAULTS_TABLE",
+      }),
+    );
+  });
+
+  it("fails loudly when ONEDRIVE_CLIENT_SECRET_SSM_PATH is unset", async () => {
+    vi.resetModules();
+    vi.stubEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH", "");
+    mockVaultRecord(
+      "user-1",
+      makeTokenRecord({ expirySeconds: Math.floor(Date.now() / 1000) - 60 }),
+    );
+    const { handler: freshHandler } = await import("./index.js");
+
+    const result = await freshHandler(
+      makeEvent({
+        fileId: "file-123",
+        profileId: "default",
+        userId: "user-1",
+        itemMetadata: {
+          id: "file-123",
+          odataType: "#Microsoft.Graph.DriveItem",
+          name: "notes.pdf",
+          resource: "me/drive/items/file-123",
+        },
+      }),
+    );
+
+    expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "message-123" }] });
+    expect(console.error).toHaveBeenCalledWith(
+      "[processor] failed to process record:",
+      expect.objectContaining({
+        message: "Missing required environment variable: ONEDRIVE_CLIENT_SECRET_SSM_PATH",
+      }),
+    );
   });
 });

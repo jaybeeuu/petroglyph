@@ -109,7 +109,7 @@ describe("catch-up sweep against LocalStack DynamoDB + FIFO SQS", () => {
       }),
     );
 
-    vi.stubEnv("REFRESH_TOKENS_TABLE", tableName);
+    vi.stubEnv("TOKEN_VAULTS_TABLE", tableName);
     vi.stubEnv("DELTA_TRIGGER_QUEUE_URL", queueUrl);
 
     return {

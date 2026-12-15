@@ -93,7 +93,7 @@ export function createScheduledSweep(now: () => number): () => Promise<void> {
   const queueUrl = requiredEnv("DELTA_TRIGGER_QUEUE_URL");
   const tokenStore = new DynamoDBTokenStore({
     client: docClient,
-    tableName: requiredEnv("REFRESH_TOKENS_TABLE"),
+    tableName: requiredEnv("TOKEN_VAULTS_TABLE"),
   });
 
   return createCatchUpHandler({

@@ -112,6 +112,19 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
         },
       }),
     );
+    // The legacy per-user OneDrive copy a pre-vault release left behind.
+    await vault.send(
+      new PutCommand({
+        TableName: REFRESH_TOKENS_TABLE,
+        Item: {
+          tokenHash: "user-42",
+          accessToken: "legacy-access-token",
+          refreshToken: "legacy-refresh-token",
+          expirySeconds: 1_000,
+          updatedAt: "2026-09-01T00:00:00.000Z",
+        },
+      }),
+    );
 
     const startedAt = Math.floor(Date.now() / 1000);
     const response = await createApp().request("/onedrive/connect", {
@@ -150,6 +163,53 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
       }),
     );
     expect(legacyRow.Item).toBeUndefined();
+  }, 60_000);
+
+  it("leaves a GitHub-shaped refresh-token row untouched even when its key collides", async () => {
+    const tokenEndpoint = await startTokenEndpoint({
+      access_token: "ms-access-token",
+      refresh_token: "ms-refresh-token",
+      expires_in: 3600,
+    });
+    redirectMicrosoftFetch(tokenEndpoint.origin);
+
+    await vault.send(
+      new PutCommand({
+        TableName: REFRESH_TOKENS_TABLE,
+        Item: {
+          tokenHash: "state-github",
+          type: "onedrive_state",
+          verifier: "code-verifier",
+          ttl: Math.floor(Date.now() / 1000) + 600,
+        },
+      }),
+    );
+    const githubRow = {
+      tokenHash: "user-42",
+      type: "refresh_token",
+      userId: "user-42",
+      ttl: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
+      superseded: false,
+    };
+    await vault.send(new PutCommand({ TableName: REFRESH_TOKENS_TABLE, Item: githubRow }));
+
+    const response = await createApp().request("/onedrive/connect", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${await makeToken("user-42")}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ code: "ms-authorization-code", state: "state-github" }),
+    });
+
+    expect(response.status).toBe(200);
+    const stored = await vault.send(
+      new GetCommand({
+        TableName: REFRESH_TOKENS_TABLE,
+        Key: { tokenHash: "user-42" },
+      }),
+    );
+    expect(stored.Item).toEqual(githubRow);
   }, 60_000);
 
   async function makeToken(userId: string): Promise<string> {

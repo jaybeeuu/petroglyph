@@ -88,6 +88,7 @@ describe("OneDrive refresh through the API path and then the adapter", () => {
 
   afterAll(async () => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     await closeServer(endpoint.server);
     await container.stop();
   }, 30_000);
@@ -110,9 +111,9 @@ describe("OneDrive refresh through the API path and then the adapter", () => {
     });
 
     expect(lifecycleResponse.status).toBe(202);
-    await vi.waitFor(async () => {
-      expect(await storedRefreshToken()).toBe("api-rotated-refresh-token");
-    });
+    // The handler awaits the lifecycle work before answering 202, so the row is
+    // already rotated when the response arrives — no polling.
+    expect(await storedRefreshToken()).toBe("api-rotated-refresh-token");
 
     const adapterOutcome = await createAdapterResolver().resolveAccessToken(USER_ID, "onedrive", {
       force: true,
@@ -152,7 +153,15 @@ describe("OneDrive refresh through the API path and then the adapter", () => {
     return row.Item === undefined ? undefined : tokenRecordSchema.parse(row.Item).refreshToken;
   }
 
-  /** The adapter's own composition: core's resolver over the connection vault. */
+  /**
+   * The adapter's read of the same vault row. This file lives in
+   * `@petroglyph/api` and the adapter is a separate deployable package with no
+   * import edge to this one; importing its `buildDeltaRunner` here would couple
+   * two Lambdas just for a test. The adapter's own composition is exercised in
+   * `packages/ingest-onedrive/src/lambda.integration.test.ts`; here the cross-
+   * reader property is that the row rotated by the API is the row the adapter's
+   * token client would refresh.
+   */
   function createAdapterResolver(): OAuthTokenResolver {
     return new OAuthTokenResolver({
       store: new DynamoDBTokenStore({

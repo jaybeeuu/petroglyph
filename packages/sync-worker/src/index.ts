@@ -1,4 +1,5 @@
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import type { SQSBatchResponse, SQSEvent, SQSRecord } from "aws-lambda";
 import { DynamoDBTokenStore, OAuthTokenResolver } from "@petroglyph/core";
@@ -30,6 +31,24 @@ function sqsClient(): SQSClient {
   return cachedSqsClient;
 }
 
+let cachedSsmClient: SSMClient | undefined;
+
+/**
+ * The SSM client, built on first use (petroglyph-1o2d).
+ */
+function ssmClient(): SSMClient {
+  cachedSsmClient ??= new SSMClient({});
+  return cachedSsmClient;
+}
+
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
 function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
 }
@@ -43,7 +62,7 @@ function syncJobsTableName(): string {
 }
 
 function tokenVaultsTableName(): string {
-  return process.env["TOKEN_VAULTS_TABLE"] ?? "petroglyph-token-vaults-default";
+  return requiredEnv("TOKEN_VAULTS_TABLE");
 }
 
 function ingestQueueUrl(): string {
@@ -103,15 +122,34 @@ function isRecord(value: unknown): value is UnknownRecord {
  * rotation: a successful answer is a CAS write on the vault row the adapter
  * reads, and a dead grant persists `reconnectRequired` instead of a new token.
  */
+let cachedClientSecret: Promise<string> | undefined;
+
+/**
+ * The Microsoft client secret is read from SSM on first use and the promise is
+ * cached for the process. A rejected attempt clears the cache so the next
+ * invocation retries instead of serving the rejection for the sandbox's life.
+ */
+function microsoftClientSecret(): Promise<string> {
+  const path = requiredEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH");
+  cachedClientSecret ??= (async () => {
+    const result = await ssmClient().send(
+      new GetParameterCommand({ Name: path, WithDecryption: true }),
+    );
+    const value = result.Parameter?.Value;
+    if (!value) {
+      throw new Error(`SSM parameter not found: ${path}`);
+    }
+    return value;
+  })().catch((error: unknown) => {
+    cachedClientSecret = undefined;
+    throw error;
+  });
+  return cachedClientSecret;
+}
+
 async function requestMicrosoftTokens(refreshToken: string): Promise<TokenRequestOutcome> {
-  const clientId = process.env["MICROSOFT_CLIENT_ID"];
-  if (!clientId) {
-    throw new Error("MICROSOFT_CLIENT_ID env var not set");
-  }
-  const clientSecret = process.env["MICROSOFT_CLIENT_SECRET"];
-  if (!clientSecret) {
-    throw new Error("MICROSOFT_CLIENT_SECRET env var not set");
-  }
+  const clientId = requiredEnv("MICROSOFT_CLIENT_ID");
+  const clientSecret = await microsoftClientSecret();
 
   const response = await fetch("https://login.microsoftonline.com/common/oauth2/v2.0/token", {
     method: "POST",

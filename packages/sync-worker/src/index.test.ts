@@ -4,7 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDocSend = vi.hoisted(() => vi.fn());
 const mockSqsSend = vi.hoisted(() => vi.fn());
+const mockSsmSend = vi.hoisted(() => vi.fn());
 const mockFetch = vi.hoisted(() => vi.fn());
+
+vi.mock("@aws-sdk/client-ssm", async (importOriginal) => {
+  const actual = await importOriginal();
+  return Object.assign({}, actual as object, {
+    SSMClient: class {
+      send = mockSsmSend;
+    },
+  });
+});
 
 vi.mock("@aws-sdk/lib-dynamodb", async (importOriginal) => {
   const actual = await importOriginal();
@@ -76,6 +86,7 @@ function mockTokenRecord({
 
 describe("sync-worker handler", () => {
   beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.stubEnv("FILE_RECORDS_TABLE", "petroglyph-file-records-test");
     vi.stubEnv("DELTA_TOKENS_TABLE", "petroglyph-delta-tokens-test");
     vi.stubEnv("SYNC_JOBS_TABLE", "petroglyph-sync-jobs-test");
@@ -85,13 +96,16 @@ describe("sync-worker handler", () => {
       "https://sqs.eu-west-2.amazonaws.com/123456789/petroglyph-ingest-test",
     );
     vi.stubEnv("MICROSOFT_CLIENT_ID", "test-client-id");
-    vi.stubEnv("MICROSOFT_CLIENT_SECRET", "test-client-secret");
+    vi.stubEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH", "/petroglyph/test/onedrive/client-secret");
     mockDocSend.mockReset();
     mockSqsSend.mockReset();
+    mockSsmSend.mockReset();
+    mockSsmSend.mockResolvedValue({ Parameter: { Value: "test-client-secret" } });
     mockFetch.mockReset();
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
@@ -348,6 +362,17 @@ describe("sync-worker handler", () => {
       ([url]) => url === "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     );
     expect(refreshCall).toBeDefined();
+    const [, refreshOptions] = refreshCall as [string, RequestInit];
+    const sentParams = new URLSearchParams(refreshOptions.body as string);
+    expect(sentParams.get("client_secret")).toBe("test-client-secret");
+    expect(mockSsmSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: {
+          Name: "/petroglyph/test/onedrive/client-secret",
+          WithDecryption: true,
+        },
+      }),
+    );
 
     // Check that Graph API was called with fresh token
     const graphCall = mockFetch.mock.calls.find(
@@ -894,5 +919,29 @@ describe("sync-worker handler", () => {
     const failedTtlSeconds = failureCommand.input.ExpressionAttributeValues[":expiresAt"];
     expect(failedTtlSeconds).toBeGreaterThanOrEqual(before + 90 * 24 * 60 * 60 - 1);
     expect(failedTtlSeconds).toBeLessThanOrEqual(after + 90 * 24 * 60 * 60 + 1);
+  });
+
+  it("fails loudly when TOKEN_VAULTS_TABLE is unset", async () => {
+    vi.resetModules();
+    vi.stubEnv("TOKEN_VAULTS_TABLE", "");
+    mockDocSend.mockResolvedValue({});
+    const { handler: freshHandler } = await import("./index.js");
+
+    const result = await freshHandler(
+      makeEvent({
+        jobId: "job-no-vaults-table",
+        profileId: "profile-456",
+        sourceFolderPath: "OnyxBoox",
+        userId: "user-42",
+      }),
+    );
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "message-123" }]);
+    expect(console.error).toHaveBeenCalledWith(
+      "[sync-worker] failed to process record:",
+      expect.objectContaining({
+        message: "Missing required environment variable: TOKEN_VAULTS_TABLE",
+      }),
+    );
   });
 });

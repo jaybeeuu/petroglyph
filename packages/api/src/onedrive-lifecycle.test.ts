@@ -261,10 +261,12 @@ describe("POST /onedrive/lifecycle", () => {
     ];
     expect(vaultUpdate.Key).toEqual({ userId: "user-123", provider: "onedrive" });
     expect(vaultUpdate.ConditionExpression).toContain("updatedAt = :expectedUpdatedAt");
+    expect(vaultUpdate.ConditionExpression).toContain("refreshToken = :expectedRefreshToken");
     expect(vaultUpdate.ExpressionAttributeValues).toMatchObject({
       ":accessToken": "new-access-token",
       ":refreshToken": "new-refresh-token",
       ":expectedUpdatedAt": "2026-09-01T00:00:00.000Z",
+      ":expectedRefreshToken": "old-refresh-token",
       ":reconnectRequired": false,
     });
 
@@ -321,6 +323,77 @@ describe("POST /onedrive/lifecycle", () => {
         command.input.TableName === "petroglyph-refresh_tokens-test",
     );
     expect(legacyTableWrites).toHaveLength(0);
+  });
+
+  it("marks connected when invalid_grant loses to a concurrent rotation", async () => {
+    const stale = vaultItem();
+    const rotated = {
+      ...stale,
+      accessToken: "winner-access-token",
+      refreshToken: "winner-refresh-token",
+      expirySeconds: 1_000_000 + 3600,
+      updatedAt: "2026-09-01T00:00:01.000Z",
+    };
+    let vaultReads = 0;
+    mockDbSend.mockImplementation((command: unknown) => {
+      if (command instanceof GetCommand) {
+        vaultReads += 1;
+        return Promise.resolve({ Item: vaultReads === 1 ? stale : rotated });
+      }
+      if (
+        command instanceof UpdateCommand &&
+        command.input.TableName === "petroglyph-token-vaults-test"
+      ) {
+        return Promise.reject(
+          Object.assign(new Error("The conditional request failed"), {
+            name: "ConditionalCheckFailedException",
+          }),
+        );
+      }
+      return Promise.resolve({});
+    });
+    mockFetch.mockImplementation((url: string) => {
+      if (url === "https://login.microsoftonline.com/common/oauth2/v2.0/token") {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          statusText: "Bad Request",
+          json: () => Promise.resolve({ error: "invalid_grant" }),
+        } as Response);
+      }
+      if (url === "https://graph.microsoft.com/v1.0/subscriptions/sub-race/reauthorize") {
+        return Promise.resolve({ ok: true } as Response);
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    const response = await app.request("/onedrive/lifecycle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        value: [
+          {
+            lifecycleEvent: "reauthorizationRequired",
+            clientState: "user-123",
+            subscriptionId: "sub-race",
+          },
+        ],
+      }),
+    });
+
+    expect(response.status).toBe(202);
+    const renewCall = mockFetch.mock.calls.find(
+      ([url]) => url === "https://graph.microsoft.com/v1.0/subscriptions/sub-race/reauthorize",
+    );
+    expect(renewCall).toBeDefined();
+    expect(renewCall?.[1]).toMatchObject({
+      method: "POST",
+      headers: { Authorization: "Bearer winner-access-token" },
+    });
+
+    const statusUpdate = usersStatusUpdate();
+    expect(statusUpdate).toBeDefined();
+    expect(statusUpdate?.input.ExpressionAttributeValues[":status"]).toBe("connected");
   });
 
   it("marks the user as reconnect_required when token refresh fails", async () => {

@@ -148,7 +148,7 @@ export function buildDeltaRunner(): (connection: {
     const resolver = new OAuthTokenResolver({
       store: new DynamoDBTokenStore({
         client: docClient(),
-        tableName: requiredEnv("REFRESH_TOKENS_TABLE"),
+        tableName: requiredEnv("TOKEN_VAULTS_TABLE"),
       }),
       now: () => Math.floor(Date.now() / 1000),
       requestTokens: (refreshToken) => tokenClient.requestTokens(refreshToken),

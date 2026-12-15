@@ -122,6 +122,63 @@ describe("token store CAS + resolver concurrency against LocalStack DDB", () => 
     expect(stored?.refreshToken).toBe("rotated-refresh");
   }, 30_000);
 
+  it("a concurrent grant-invalid loser adopts the winner's access token without reconnect-required", async () => {
+    await store.write("github|grant-race", "onedrive", stale, undefined);
+    let requestsStarted = 0;
+    let releaseRequests!: () => void;
+    const bothRequestsStarted = new Promise<void>((resolve) => {
+      releaseRequests = resolve;
+    });
+    const markStarted = (): void => {
+      requestsStarted += 1;
+      if (requestsStarted === 2) {
+        releaseRequests();
+      }
+    };
+
+    const requestWinner = async (): Promise<TokenRequestOutcome> => {
+      markStarted();
+      await bothRequestsStarted;
+      return {
+        kind: "success",
+        accessToken: "winner-token",
+        refreshToken: "winner-refresh",
+        expiresIn: 3600,
+      };
+    };
+    const requestLoser = async (): Promise<TokenRequestOutcome> => {
+      markStarted();
+      await bothRequestsStarted;
+      // The loser's Microsoft call fails with grant-invalid after the winner
+      // has already rotated the shared row.
+      await winnerResolve;
+      return { kind: "grant-invalid" };
+    };
+
+    const winnerResolver = new OAuthTokenResolver({
+      store,
+      now: () => 200,
+      requestTokens: requestWinner,
+    });
+    const winnerResolve = winnerResolver.resolveAccessToken("github|grant-race", "onedrive");
+    const loserResolver = new OAuthTokenResolver({
+      store,
+      now: () => 200,
+      requestTokens: requestLoser,
+    });
+
+    const loserResolve = loserResolver.resolveAccessToken("github|grant-race", "onedrive");
+
+    const [winnerOutcome, loserOutcome] = await Promise.all([winnerResolve, loserResolve]);
+
+    expect(winnerOutcome).toEqual({ kind: "success", accessToken: "winner-token" });
+    expect(loserOutcome).toEqual({ kind: "success", accessToken: "winner-token" });
+    const stored = await store.read("github|grant-race", "onedrive");
+    expect(stored?.accessToken).toBe("winner-token");
+    expect(stored?.refreshToken).toBe("winner-refresh");
+    expect(stored?.reconnectRequired).toBe(false);
+  }, 30_000);
+
   it("CAS conflict under a racing writer: loser refetches and returns the winner's token", async () => {
     await store.write("github|cfs", "onedrive", stale, undefined);
     let release!: (outcome: TokenRequestOutcome) => void;

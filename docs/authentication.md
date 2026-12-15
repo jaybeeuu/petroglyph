@@ -228,35 +228,35 @@ sequenceDiagram
 7. Plugin sends `{ code, state }` to `POST /onedrive/connect` on the cloud API (JWT-protected, so the user must be authenticated).
 8. Cloud API validates the state token against DynamoDB (`type='onedrive_state'`, TTL check) → 401 if invalid or expired. The state record is deleted immediately after lookup (one-time-use), and the PKCE `verifier` is read from it.
 9. Cloud API completes the PKCE token exchange with Microsoft using the code, retrieved verifier, and client secret (loaded from SSM), receiving an **access token** (TTL ~1 hour) and a **refresh token** (TTL up to 90 days with `offline_access`). Returns 502 if the exchange fails.
-10. `access_token`, `refresh_token`, and `expirySeconds` are written to **one** store: the connection-keyed `token_vaults` record (`userId` + `provider=onedrive`). Every reader resolves the grant from that record — the adapter, the sync-worker, the processor and the API's lifecycle path — so a rotation is visible to all of them. No OneDrive token is written to the legacy `refresh_tokens` table, which survives only for the GitHub credential and the one-time OAuth state records.
+10. `access_token`, `refresh_token`, and `expirySeconds` are written to **one** store: the connection-keyed `token_vaults` record (`userId` + `provider=onedrive`). Every reader resolves the grant from that record — the adapter, the sync-worker, the processor and the API's lifecycle path — so a rotation is visible to all of them. No OneDrive token is written to the legacy `refresh_tokens` table, which survives only for the GitHub credential and the one-time OAuth state records; `/onedrive/connect` deletes any legacy OneDrive row left there by an earlier release.
 11. Cloud API attempts to register a **Microsoft Graph change notification subscription** for the user's OneDrive. The requested `expirationDateTime` is capped to Graph's maximum allowed window so registration does not fail due to an out-of-range expiry. Failure is still non-blocking — a warning is logged and the request continues.
 12. Cloud API upserts a **SyncProfile** in DynamoDB (`PK=userId`, `SK='default'`, `oneDriveConnected=true`).
 13. Returns `{ status: 'connected' }` to the plugin.
 
 ### Token Lifecycle
 
-Access tokens expire approximately every hour. Readers refresh **lazily** through the shared resolver in `@petroglyph/core` (`token-resolver`) over the connection vault: the adapter, the sync-worker, the processor and the API's lifecycle path each resolve the grant for `(userId, provider=onedrive)` when they need it. A token within **10 minutes** of expiry is exchanged with Microsoft and the rotated pair is written back to the vault row before the caller uses it. A `/onedrive/*` request itself no longer reads or refreshes a token.
+Access tokens expire approximately every hour. Readers refresh **lazily** through the shared resolver in `@petroglyph/core` (`token-resolver`) over the connection vault: the adapter, the sync-worker, the processor and the API's lifecycle path each resolve the grant for `(userId, provider=onedrive)` when they need it. A token that has reached its expiry (`now >= expirySeconds`) is exchanged with Microsoft and the rotated pair is written back to the vault row before the caller uses it; there is no early-refresh threshold. A `/onedrive/*` request itself no longer reads or refreshes a token.
 
 ```mermaid
 flowchart TD
     A[Reader needs a OneDrive grant] --> B[Read the token_vaults row for userId + provider=onedrive]
     B -- no row --> Z[Reconnect required\nfast-fail]
-    B --> C{Expiry within 10 min, or forced?}
+    B --> C{Expired, or forced?}
     C -- No --> G[Return the stored access token]
     C -- Yes / already expired --> D[POST to Microsoft token endpoint]
     D --> E{Refresh succeeded?}
     E -- Yes --> F[Compare-and-set the rotated tokens\ninto the vault row, then return]
-    E -- No: invalid_grant --> W[Persist reconnectRequired: true\nfast-fail later resolves]
+    E -- No: invalid_grant --> W[Persist reconnectRequired: true if the\nrow still holds the presented grant\nfast-fail later resolves]
 ```
 
 ### Token Vault (connection-keyed)
 
-The **connection-keyed vault** is the only store that holds a OneDrive grant: the credentialed unit is the user×provider grant, shared by every sync profile on a connection, so records are keyed `(userId, provider)` in the `token_vaults` table (schema in §4). `DynamoDBTokenStore` in `@petroglyph/core` is the only class that writes that row, and the adapter, the sync-worker, the processor and the API's lifecycle path all resolve through it. `POST /onedrive/connect` is the single blind writer, because it bootstraps the row after consent; every later write is a compare-and-set rotation.
+The **connection-keyed vault** is the only store any reader or writer uses for a OneDrive grant from this release: the credentialed unit is the user×provider grant, shared by every sync profile on a connection, so records are keyed `(userId, provider)` in the `token_vaults` table (schema in §4). Legacy OneDrive rows in `refresh_tokens` written before this release may still exist until cleanup (`petroglyph-l1fq`), but no code reads or writes them. `DynamoDBTokenStore` in `@petroglyph/core` is the only class that writes the vault row, and the adapter, the sync-worker, the processor and the API's lifecycle path all resolve through it. `POST /onedrive/connect` is the single blind writer, because it bootstraps the row after consent; every later write is a compare-and-set rotation.
 
 A single writer is a correctness constraint: Microsoft invalidates a refresh token whenever it rotates the pair, so a second copy of the grant is dead as soon as the other copy rotates. Its next use returns `invalid_grant`, which the resolver persists as a sticky `reconnectRequired` and forces a manual reconnect. Key lifecycle rules (see `@petroglyph/core` `token-resolver`):
 
-- Concurrent resolves on one connection coalesce into **one in-flight MS refresh**; writes use **compare-and-set** on `updatedAt` + `expirySeconds`, so a rotated-in copy never overwrites the winner while Microsoft rotates refresh tokens.
-- A dead grant (`invalid_grant`) persists `reconnectRequired: true` — subsequent resolves fast-fail until `POST /onedrive/connect` rewrites the record.
+- Within one process, concurrent resolves on one connection coalesce into **one in-flight MS refresh**; across processes there is no lock, so a loser that gets `invalid_grant` re-reads the row and adopts the winner's access token when the row has rotated. Writes use **compare-and-set** on `updatedAt` + `expirySeconds` + `refreshToken`, so a rotated-in copy never overwrites the winner while Microsoft rotates refresh tokens.
+- A dead grant (`invalid_grant`) persists `reconnectRequired: true` only when the row still holds the presented refresh token and the conditional write applied — subsequent resolves fast-fail until `POST /onedrive/connect` rewrites the record.
 - **No record for the connection ⇒ reconnect required** (treated the same as a dead grant).
 
 The legacy `refresh_tokens` table is no longer a copy of the OneDrive grant. It survives for the GitHub credential (`tokenHash=sha256(refreshToken)`) and for the one-time OAuth state records, and a OneDrive rotation never writes to it. The adapter's Graph delta link is a connection-keyed row in `delta_states`, superseding the per-profile `delta_tokens` table used by the legacy sync path.
@@ -368,7 +368,7 @@ On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is c
 
 ### `refresh_tokens`
 
-This table holds the GitHub credential (issued after login) and short-lived OAuth state tokens (issued by `GET /onedrive/auth-url`). It holds no OneDrive grant — those live in `token_vaults`. The `type` attribute discriminates between the two record kinds.
+This table holds the GitHub credential (issued after login) and short-lived OAuth state tokens (issued by `GET /onedrive/auth-url`). From this release no code reads or writes a OneDrive grant here — those live in `token_vaults` — though legacy OneDrive rows (no `type` attribute, keyed `tokenHash=userId`) may remain until `petroglyph-l1fq`. The `type` attribute discriminates between the record kinds.
 
 | Attribute    | Type        | Description                                                                                    |
 | ------------ | ----------- | ---------------------------------------------------------------------------------------------- |
@@ -382,7 +382,7 @@ This table holds the GitHub credential (issued after login) and short-lived OAut
 
 ### `token_vaults`
 
-The connection-keyed token vault, and the only store for a OneDrive grant. One record per (user, provider); `DynamoDBTokenStore` is the only writer, and every rotation writes with compare-and-set so concurrent refreshes never lose the winner.
+The connection-keyed token vault, and the only store any reader or writer uses for a OneDrive grant from this release. One record per (user, provider); `DynamoDBTokenStore` is the only writer, and every rotation writes with compare-and-set so concurrent refreshes never lose the winner.
 
 | Attribute           | Type        | Description                                                         |
 | ------------------- | ----------- | ------------------------------------------------------------------- |

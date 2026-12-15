@@ -1,6 +1,7 @@
 import { markConnected, registerGraphSubscription } from "./onedrive-lifecycle.js";
 import { z } from "zod";
 import { DeleteCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { bridgeOnedriveCallback, connectOnedrive } from "@petroglyph/contracts/operations";
 import type { AppContext } from "./auth-middleware.js";
@@ -64,6 +65,29 @@ async function deleteStateItem(state: string): Promise<void> {
       Key: { tokenHash: state },
     }),
   );
+}
+
+/**
+ * Removes the legacy per-user OneDrive copy seeded before the vault existed.
+ * GitHub refresh tokens and OAuth state rows carry a `type` attribute; the old
+ * OneDrive row did not, so the condition cannot touch either of them.
+ */
+async function deleteLegacyOnedriveToken(userId: string): Promise<void> {
+  try {
+    await docClient().send(
+      new DeleteCommand({
+        TableName: refreshTokensTable(),
+        Key: { tokenHash: userId },
+        ConditionExpression: "attribute_not_exists(#type)",
+        ExpressionAttributeNames: { "#type": "type" },
+      }),
+    );
+  } catch (error) {
+    if (error instanceof ConditionalCheckFailedException) {
+      return;
+    }
+    throw error;
+  }
 }
 
 function decodeState(state: string): { stateHash: string; callbackUri: string | undefined } {
@@ -235,6 +259,7 @@ export const connectOnedriveEndpoint = defineEndpoint(
       expiresInSeconds: tokens.expires_in,
     });
     console.info("[onedrive-connect] Seeded the connection token vault", { userId });
+    await deleteLegacyOnedriveToken(userId);
     await registerGraphSubscription(tokens.access_token, userId);
     await upsertSyncProfile(userId);
     console.info("[onedrive-connect] OneDrive profile updated", { userId });
