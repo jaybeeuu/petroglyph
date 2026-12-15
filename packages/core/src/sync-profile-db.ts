@@ -213,3 +213,49 @@ export async function softDeleteProfile(
 
   return "deleted";
 }
+
+/** What writing the purge completion marker did. */
+export type ProfilePurgeCompletion = "purged" | "already-purged" | "not-deleted" | "missing";
+
+/**
+ * Marks a soft-deleted profile as purged by setting `purgedAt`, conditional on
+ * the row being deleted and not already purged. A repeat call is a no-op: it
+ * reports `already-purged` and leaves the first timestamp in place, so a
+ * redelivered purge converges without error.
+ *
+ * The condition rejects a row that is missing or not deleted, so the marker can
+ * only appear after `deletedAt`; the caller decides what absence means at its
+ * own edge.
+ */
+export async function markProfilePurged(
+  client: DynamoDBDocumentClient,
+  tableName: string,
+  userId: string,
+  profileId: string,
+  purgedAt: string,
+): Promise<ProfilePurgeCompletion> {
+  try {
+    await client.send(
+      new UpdateCommand({
+        TableName: tableName,
+        Key: { userId, profileId },
+        UpdateExpression: "SET #attribute0 = :value0",
+        ConditionExpression: "attribute_exists(deletedAt) AND attribute_not_exists(purgedAt)",
+        ExpressionAttributeNames: { "#attribute0": "purgedAt" },
+        ExpressionAttributeValues: { ":value0": purgedAt },
+      }),
+    );
+  } catch (error) {
+    if (!isConditionalCheckFailure(error)) {
+      throw error;
+    }
+    // The condition covers all three rejected states, so the row decides which.
+    const existing = await getProfile(client, tableName, userId, profileId);
+    if (existing === null) {
+      return "missing";
+    }
+    return existing.deletedAt === undefined ? "not-deleted" : "already-purged";
+  }
+
+  return "purged";
+}

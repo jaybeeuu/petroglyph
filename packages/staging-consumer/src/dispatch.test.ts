@@ -59,6 +59,22 @@ function createMemIndexStore(options: { failOnItemId?: string } = {}): MemIndexS
         ),
       );
     },
+    listByProfile(profileId: string, listOptions: { limit?: number; cursor?: string } = {}) {
+      const ordered = records
+        .filter((record) => record.profileId === profileId)
+        .sort((left, right) => left.itemId.localeCompare(right.itemId));
+      const after =
+        listOptions.cursor === undefined
+          ? ordered
+          : ordered.filter((record) => record.itemId > (listOptions.cursor ?? ""));
+      const limit = listOptions.limit ?? 1000;
+      const page = after.slice(0, limit);
+      const nextCursor = after.length > page.length ? page[page.length - 1]?.itemId : undefined;
+      return Promise.resolve({
+        records: page,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+      });
+    },
     removeUnderPath(profileId, path) {
       const doomed = records.filter(
         (r) =>
@@ -188,6 +204,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
+      isProfileLive: () => Promise.resolve(true),
       log: () => undefined,
     });
 
@@ -235,6 +252,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
+      isProfileLive: () => Promise.resolve(true),
       log: () => undefined,
     });
 
@@ -252,7 +270,13 @@ describe("createDispatchHandler", () => {
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
     const changeLog = createChangeLog();
-    const handler = createDispatchHandler({ index: store, objectStore, changeLog, log });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      changeLog,
+      isProfileLive: () => Promise.resolve(true),
+      log,
+    });
 
     const response = await handler(
       createSqsEvent([
@@ -282,7 +306,13 @@ describe("createDispatchHandler", () => {
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
     const changeLog = createChangeLog();
-    const handler = createDispatchHandler({ index: store, objectStore, changeLog, log });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      changeLog,
+      isProfileLive: () => Promise.resolve(true),
+      log,
+    });
 
     const response = await handler(
       createSqsEvent([
@@ -305,6 +335,26 @@ describe("createDispatchHandler", () => {
     );
   });
 
+  it("does not write a staged row when the profile is deleted", async () => {
+    const store = createMemIndexStore();
+    const { objectStore } = createObjectStoreSpy();
+    const changeLog = createChangeLog();
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      changeLog,
+      isProfileLive: () => Promise.resolve(false),
+      log: () => undefined,
+    });
+
+    const response = await handler(
+      createSqsEvent([createSqsRecord(JSON.stringify(createStagedDocument()), "message-1")]),
+    );
+
+    expect(response.batchItemFailures).toEqual([]);
+    expect(store.records).toEqual([]);
+  });
+
   it("logs the identity of every applied event", async () => {
     const store = createMemIndexStore();
     store.records.push({
@@ -322,7 +372,13 @@ describe("createDispatchHandler", () => {
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
     const changeLog = createChangeLog();
-    const handler = createDispatchHandler({ index: store, objectStore, changeLog, log });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      changeLog,
+      isProfileLive: () => Promise.resolve(true),
+      log,
+    });
 
     await handler(
       createSqsEvent([

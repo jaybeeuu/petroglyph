@@ -136,6 +136,7 @@ resource "aws_lambda_function" "petroglyph_staging_dispatch" {
       FILE_RECORDS_TABLE       = aws_dynamodb_table.staged_records.name
       STAGED_CHANGES_TABLE     = aws_dynamodb_table.staged_changes.name
       STAGED_PDFS_BUCKET       = aws_s3_bucket.staged_pdfs.id
+      SYNC_PROFILES_TABLE      = aws_dynamodb_table.sync_profiles.name
       STAGED_RETENTION_SECONDS = tostring(var.retention_days * 86400)
     }
   }
@@ -159,6 +160,94 @@ resource "aws_cloudwatch_log_group" "lambda_staging_dispatch" {
   count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
 
   name              = "/aws/lambda/${aws_lambda_function.petroglyph_staging_dispatch[0].function_name}"
+  retention_in_days = 14
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Profile purge Lambda: sync_profiles stream → staged rows + staged objects
+# A deleted profile is a soft delete (deletedAt on the row); this janitor owns
+# the cleanup of what the staging domain stores for it. Reuses the
+# staging-consumer artifact (same zip as the forwarder and dispatch).
+# ---------------------------------------------------------------------------
+
+resource "aws_sqs_queue" "profile_purge_dlq" {
+  name = "petroglyph-profile-purge-dlq-${terraform.workspace}"
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_lambda_function" "petroglyph_profile_purge" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  function_name = "petroglyph-profile-purge-${terraform.workspace}"
+
+  s3_bucket = var.forwarder_zip_s3_bucket
+  s3_key    = var.forwarder_zip_s3_key
+
+  runtime = "nodejs24.x"
+  handler = "dist/profile-purge-lambda.handler"
+
+  role    = aws_iam_role.petroglyph_profile_purge_role.arn
+  timeout = 60
+
+  environment {
+    variables = {
+      FILE_RECORDS_TABLE  = aws_dynamodb_table.staged_records.name
+      STAGED_PDFS_BUCKET  = aws_s3_bucket.staged_pdfs.id
+      SYNC_PROFILES_TABLE = aws_dynamodb_table.sync_profiles.name
+    }
+  }
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+# The filter is the deletion transition — NewImage carries deletedAt and
+# OldImage does not — so a rename, an edit or a later change to an
+# already-deleted profile never invokes the function. The handler repeats the
+# check, so it stays correct if the filter is ever removed. TRIM_HORIZON reads
+# the stream from the beginning, three attempts then the DLQ catches a record
+# that never converges, and a purge that hits its object budget reports a batch
+# item failure so the stream redelivers it.
+resource "aws_lambda_event_source_mapping" "profile_purge_profiles_stream" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  event_source_arn        = aws_dynamodb_table.sync_profiles.stream_arn
+  function_name           = aws_lambda_function.petroglyph_profile_purge[0].arn
+  batch_size              = 10
+  starting_position       = "TRIM_HORIZON"
+  maximum_retry_attempts  = 3
+  function_response_types = ["ReportBatchItemFailures"]
+
+  destination_config {
+    on_failure {
+      destination_arn = aws_sqs_queue.profile_purge_dlq.arn
+    }
+  }
+
+  filter_criteria {
+    filter {
+      pattern = jsonencode({
+        eventName = ["MODIFY"]
+        dynamodb = {
+          NewImage = { deletedAt = { S = [{ exists = true }] } }
+          OldImage = { deletedAt = { S = [{ exists = false }] } }
+        }
+      })
+    }
+  }
+}
+
+resource "aws_cloudwatch_log_group" "lambda_profile_purge" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  name              = "/aws/lambda/${aws_lambda_function.petroglyph_profile_purge[0].function_name}"
   retention_in_days = 14
 
   tags = {

@@ -82,6 +82,25 @@ class MemoryIndex implements StagedIndexStore {
       this.records.delete(this.key(profileId, record.itemId));
     }
   }
+
+  listByProfile(
+    profileId: string,
+    options: { limit?: number; cursor?: string } = {},
+  ): Promise<{ records: StagedRecord[]; nextCursor?: string }> {
+    const ordered = [...this.records.values()]
+      .filter((record) => record.profileId === profileId)
+      .sort((left, right) => left.itemId.localeCompare(right.itemId));
+    const cursor = options.cursor;
+    const after =
+      cursor === undefined ? ordered : ordered.filter((record) => record.itemId > cursor);
+    const limit = options.limit ?? 1000;
+    const page = after.slice(0, limit);
+    const nextCursor = after.length > page.length ? page[page.length - 1]?.itemId : undefined;
+    return Promise.resolve({
+      records: page,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+    });
+  }
 }
 
 /** In-memory change log — the feed's only read path in these tests. */

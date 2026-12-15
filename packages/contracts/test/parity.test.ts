@@ -28,6 +28,7 @@ function createFilesRouterSurface(): ReturnType<typeof createFilesRouter> {
       remove: unreachable,
       listUnderPath: unreachable,
       removeUnderPath: unreachable,
+      listByProfile: unreachable,
     },
     changeLog: {
       append: unreachable,

@@ -1,5 +1,5 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import {
   DynamoDBStagedChangeLog,
@@ -32,11 +32,47 @@ function stagedRetentionSeconds(): number | undefined {
   return Number.isNaN(seconds) ? undefined : seconds;
 }
 
+/**
+ * A live-profile lookup for one invocation. The profile table is keyed
+ * `(userId, profileId)` and a staged event carries only `profileId`, so this
+ * scans with a projection until the table gains a profileId index. Results are
+ * cached per profileId for the invocation, so one batch touching the same
+ * profile checks once.
+ */
+function createIsProfileLive(
+  client: DynamoDBDocumentClient,
+  tableName: string,
+): (profileId: string) => Promise<boolean> {
+  const cache = new Map<string, Promise<boolean>>();
+  const lookup = async (profileId: string): Promise<boolean> => {
+    const result = await client.send(
+      new ScanCommand({
+        TableName: tableName,
+        FilterExpression: "profileId = :profileId",
+        ProjectionExpression: "profileId, deletedAt",
+        ExpressionAttributeValues: { ":profileId": profileId },
+      }),
+    );
+    const items = result.Items ?? [];
+    return items.length > 0 && items.every((item) => item["deletedAt"] === undefined);
+  };
+  return (profileId) => {
+    const cached = cache.get(profileId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const pending = lookup(profileId);
+    cache.set(profileId, pending);
+    return pending;
+  };
+}
+
 function createDependencies(): DispatchDependencies {
   const ttlSeconds = stagedRetentionSeconds();
+  const client = docClient();
   return {
     index: new DynamoDBStagedIndexStore({
-      client: docClient(),
+      client,
       tableName: requiredEnv("FILE_RECORDS_TABLE"),
     }),
     changeLog: new DynamoDBStagedChangeLog({
@@ -47,6 +83,7 @@ function createDependencies(): DispatchDependencies {
       bucket: requiredEnv("STAGED_PDFS_BUCKET"),
       region: process.env["AWS_REGION"] ?? "eu-west-2",
     }),
+    isProfileLive: createIsProfileLive(client, requiredEnv("SYNC_PROFILES_TABLE")),
     ...(ttlSeconds === undefined ? {} : { ttlSeconds }),
   };
 }

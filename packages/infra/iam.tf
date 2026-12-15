@@ -481,6 +481,12 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
         Resource = aws_dynamodb_table.staged_changes.arn
       },
       {
+        Sid      = "DynamoDBReadProfiles"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
         Sid      = "S3DeleteStagedObjects"
         Effect   = "Allow"
         Action   = "s3:DeleteObject"
@@ -494,6 +500,82 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
           "logs:PutLogEvents",
         ]
         Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-staging-dispatch-${terraform.workspace}:*"
+      },
+    ]
+  })
+}
+
+# ---------------------------------------------------------------------------
+# Profile purge role: sync_profiles stream read → staged_records delete →
+# staged object delete under the staging prefix. The profile domain keeps the
+# row (soft delete); this role deletes only storage the staging domain owns.
+# ---------------------------------------------------------------------------
+
+resource "aws_iam_role" "petroglyph_profile_purge_role" {
+  name               = "petroglyph-profile-purge-${terraform.workspace}"
+  assume_role_policy = local.lambda_assume_role_policy
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
+  name = "petroglyph-profile-purge-policy"
+  role = aws_iam_role.petroglyph_profile_purge_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "DynamoDBReadProfilesStream"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:DescribeStream",
+          "dynamodb:GetRecords",
+          "dynamodb:GetShardIterator",
+        ]
+        Resource = "${aws_dynamodb_table.sync_profiles.arn}/stream/*"
+      },
+      {
+        Sid    = "DynamoDBDeleteStagedRecords"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:DeleteItem",
+        ]
+        Resource = aws_dynamodb_table.staged_records.arn
+      },
+      {
+        Sid      = "DynamoDBWriteProfilePurgedAt"
+        Effect   = "Allow"
+        Action   = ["dynamodb:UpdateItem"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
+        # The layout root, not the layout version: the version segment lives
+        # inside staging/, so a layout bump (v1 -> v2) does not widen or break
+        # this grant. DeleteObject is what the purge calls; the purge never
+        # lists the bucket, so there is no ListBucket grant.
+        Sid      = "S3DeleteStagedObjects"
+        Effect   = "Allow"
+        Action   = "s3:DeleteObject"
+        Resource = "${local.staged_bucket_arn}/staging/*"
+      },
+      {
+        Sid      = "SQSDeadLetterSend"
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.profile_purge_dlq.arn
+      },
+      {
+        Sid    = "CloudWatchLogsWrite"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+        ]
+        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-profile-purge-${terraform.workspace}:*"
       },
     ]
   })

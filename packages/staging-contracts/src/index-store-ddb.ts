@@ -1,4 +1,10 @@
-import { DeleteCommand, GetCommand, PutCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DeleteCommand,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  ScanCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { stagedRecordSchema, type StagedRecord } from "./record.js";
 import type { StagedIndexStore } from "./index-store.js";
 
@@ -14,9 +20,10 @@ import type { StagedIndexStore } from "./index-store.js";
  */
 /** The narrow slice of DynamoDBDocumentClient the index store uses. */
 export interface StagedIndexDocumentClient {
-  send(command: GetCommand | PutCommand | DeleteCommand | ScanCommand): Promise<{
+  send(command: GetCommand | PutCommand | DeleteCommand | QueryCommand | ScanCommand): Promise<{
     Item?: { [key: string]: unknown };
     Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
   }>;
 }
 
@@ -58,6 +65,31 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
         Key: { profileId, itemId },
       }),
     );
+  }
+
+  async listByProfile(
+    profileId: string,
+    options: { limit?: number; cursor?: string } = {},
+  ): Promise<{ records: StagedRecord[]; nextCursor?: string }> {
+    const result = await this.#client.send(
+      new QueryCommand({
+        TableName: this.#tableName,
+        KeyConditionExpression: "profileId = :profileId",
+        ExpressionAttributeValues: { ":profileId": profileId },
+        Limit: options.limit ?? 1000,
+        ...(options.cursor === undefined
+          ? {}
+          : { ExclusiveStartKey: { profileId, itemId: options.cursor } }),
+      }),
+    );
+    const records = (result.Items ?? []).map((item) => stagedRecordSchema.parse(item));
+    const last = records.at(-1);
+    const nextCursor =
+      result.LastEvaluatedKey !== undefined && last !== undefined ? last.itemId : undefined;
+    return {
+      records,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+    };
   }
 
   async listUnderPath(profileId: string, path: string): Promise<StagedRecord[]> {

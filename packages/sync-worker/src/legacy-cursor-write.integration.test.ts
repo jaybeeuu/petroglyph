@@ -20,7 +20,7 @@ const ACCOUNT_ID = "000000000000";
 const DELTA_CURSOR_TABLE = "petroglyph-delta-tokens-int";
 const FILE_RECORDS_TABLE = "petroglyph-file-records-int";
 const SYNC_JOBS_TABLE = "petroglyph-sync-jobs-int";
-const REFRESH_TOKENS_TABLE = "petroglyph-refresh-tokens-int";
+const TOKEN_VAULTS_TABLE = "petroglyph-token-vaults-int";
 
 /** The cursor the adapter wrote on this profile's row, keyed profileId. */
 const ADAPTER_DELTA_LINK =
@@ -121,7 +121,7 @@ describe("legacy sync run against LocalStack DynamoDB", () => {
     vi.stubEnv("DELTA_CURSOR_TABLE", DELTA_CURSOR_TABLE);
     vi.stubEnv("FILE_RECORDS_TABLE", FILE_RECORDS_TABLE);
     vi.stubEnv("SYNC_JOBS_TABLE", SYNC_JOBS_TABLE);
-    vi.stubEnv("REFRESH_TOKENS_TABLE", REFRESH_TOKENS_TABLE);
+    vi.stubEnv("TOKEN_VAULTS_TABLE", TOKEN_VAULTS_TABLE);
     vi.stubEnv("MICROSOFT_CLIENT_ID", "test-client-id");
 
     const dynamoClient = new DynamoDBClient({ region: REGION, endpoint, credentials: CREDENTIALS });
@@ -135,7 +135,11 @@ describe("legacy sync run against LocalStack DynamoDB", () => {
       rangeKey: "fileId",
     });
     await createTable(dynamoClient, { tableName: SYNC_JOBS_TABLE, hashKey: "jobId" });
-    await createTable(dynamoClient, { tableName: REFRESH_TOKENS_TABLE, hashKey: "tokenHash" });
+    await createTable(dynamoClient, {
+      tableName: TOKEN_VAULTS_TABLE,
+      hashKey: "userId",
+      rangeKey: "provider",
+    });
 
     const queueName = "petroglyph-ingest-int";
     await sqs.send(new CreateQueueCommand({ QueueName: queueName }));
@@ -165,12 +169,15 @@ describe("legacy sync run against LocalStack DynamoDB", () => {
     );
     await dynamo.send(
       new PutCommand({
-        TableName: REFRESH_TOKENS_TABLE,
+        TableName: TOKEN_VAULTS_TABLE,
         Item: {
-          tokenHash: "user-legacy",
+          userId: "user-legacy",
+          provider: "onedrive",
           accessToken: "onedrive-access-token",
           refreshToken: "onedrive-refresh-token",
           expirySeconds: Math.floor(Date.now() / 1000) + 3600,
+          updatedAt: "2026-11-01T00:00:00.000Z",
+          reconnectRequired: false,
         },
       }),
     );
