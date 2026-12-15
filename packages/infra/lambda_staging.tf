@@ -224,8 +224,10 @@ resource "aws_lambda_event_source_mapping" "profile_purge_profiles_stream" {
   maximum_retry_attempts  = 3
   function_response_types = ["ReportBatchItemFailures"]
 
-  dead_letter_config {
-    arn = aws_sqs_queue.profile_purge_dlq.arn
+  destination_config {
+    on_failure {
+      destination_arn = aws_sqs_queue.profile_purge_dlq.arn
+    }
   }
 
   filter_criteria {
