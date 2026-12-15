@@ -1,3 +1,5 @@
+export { consoleLogger } from "./log.js";
+export type { Logger } from "./log.js";
 export { syncProfileSchema } from "./sync-profile.js";
 export type { SyncProfile } from "./sync-profile.js";
 export {

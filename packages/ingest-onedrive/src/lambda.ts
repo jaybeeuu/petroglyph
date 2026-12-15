@@ -3,7 +3,13 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { OAuthTokenResolver, listProfiles, DynamoDBTokenStore } from "@petroglyph/core";
+import {
+  consoleLogger,
+  DynamoDBTokenStore,
+  listProfiles,
+  OAuthTokenResolver,
+  type Logger,
+} from "@petroglyph/core";
 import { DynamoDBEventLogWriter } from "@petroglyph/events";
 import { S3StagedObjectStore } from "@petroglyph/staging-contracts";
 import {
@@ -26,9 +32,9 @@ import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
  */
 export function createAdapterHandler(deps: {
   runDelta: (connection: { userId: string; provider: string }) => Promise<DeltaSyncResult>;
-  log?: (message: string) => void;
+  log?: Logger;
 }): (event: SQSEvent) => Promise<SQSBatchResponse> {
-  const log = deps.log ?? console.error;
+  const log = deps.log ?? consoleLogger;
   return async (event) => {
     const batchItemFailures: SQSBatchResponse["batchItemFailures"] = [];
     for (const message of event.Records) {
@@ -36,24 +42,26 @@ export function createAdapterHandler(deps: {
       try {
         body = JSON.parse(message.body);
       } catch {
-        log(`[adapter] invalid delta trigger (${message.body.slice(0, 120)}...): invalid JSON`);
+        log.error(
+          `[adapter] invalid delta trigger (${message.body.slice(0, 120)}...): invalid JSON`,
+        );
         continue;
       }
       const parsed = deltaTriggerSchema.safeParse(body);
       if (!parsed.success) {
-        log(
+        log.error(
           `[adapter] invalid delta trigger (${message.body.slice(0, 120)}...): ${parsed.error.message}`,
         );
         continue;
       }
       try {
         const result = await deps.runDelta(parsed.data);
-        log(describeProgress(parsed.data, result));
+        logProgress(log, parsed.data, result);
         if (result.outcome === "failed") {
           batchItemFailures.push({ itemIdentifier: message.messageId });
         }
       } catch (error) {
-        log(`[adapter] delta run failed: ${String(error)}`);
+        log.error(`[adapter] delta run failed: ${String(error)}`);
         batchItemFailures.push({ itemIdentifier: message.messageId });
       }
     }
@@ -63,18 +71,37 @@ export function createAdapterHandler(deps: {
 
 /**
  * The per-bell progress line. A deferred walk, a failed walk and a walk that
- * reached the terminal change token all report the same two numbers, because
- * they are the only per-invocation progress signal the adapter has: without
- * them a catch-up that stops advancing looks exactly like a healthy one. The
- * counts carry no token, resume link or secret — `pagesRemaining` is null when
- * pages remain, since Graph's delta reports no total.
+ * reached the terminal change token all report the same numbers, because they
+ * are the only per-invocation progress signal the adapter has: without them a
+ * catch-up that stops advancing looks exactly like a healthy one. The counts
+ * carry no token, resume link or secret — `pagesRemaining` is null when pages
+ * remain, since Graph's delta reports no total.
+ *
+ * The level is the whole point of the line: a walk that reaches the terminal
+ * token is the success case (INFO), a walk that stopped with pages left is
+ * expected (WARN — count it, do not page on it), and only a failed walk earns
+ * ERROR. Anything reading ERROR therefore means something broke.
  */
+function logProgress(log: Logger, trigger: DeltaTrigger, result: DeltaSyncResult): void {
+  const message = describeProgress(trigger, result);
+  if (result.outcome === "failed") {
+    log.error(message);
+    return;
+  }
+  if (result.pagesRemaining === null) {
+    log.warn(message);
+    return;
+  }
+  log.info(message);
+}
+
 function describeProgress(trigger: DeltaTrigger, result: DeltaSyncResult): string {
   const remaining =
     result.pagesRemaining === null ? "more remain" : `${result.pagesRemaining} remaining`;
   return (
     `[adapter] delta run for ${trigger.userId}/${trigger.provider} ${result.outcome}: ` +
-    `${result.pagesCompleted} page(s) completed, ${remaining}`
+    `${result.pagesCompleted} page(s) completed, ${remaining}, ` +
+    `${result.landed} landed, ${result.deleted} deleted, ${result.skipped} skipped`
   );
 }
 
@@ -130,10 +157,10 @@ function requiredEnv(name: string): string {
 const DEFAULT_DRIVE_ROOT_DELTA_URL =
   "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id,name,eTag,parentReference,file,folder,deleted";
 
-export function buildDeltaRunner(): (connection: {
-  userId: string;
-  provider: string;
-}) => Promise<DeltaSyncResult> {
+export function buildDeltaRunner(
+  deps: { log?: Logger } = {},
+): (connection: { userId: string; provider: string }) => Promise<DeltaSyncResult> {
+  const log = deps.log ?? consoleLogger;
   return async (connection) => {
     const [clientId, clientSecret] = await Promise.all([
       readSsmParameter(
@@ -149,6 +176,7 @@ export function buildDeltaRunner(): (connection: {
       store: new DynamoDBTokenStore({
         client: docClient(),
         tableName: requiredEnv("TOKEN_VAULTS_TABLE"),
+        log,
       }),
       now: () => Math.floor(Date.now() / 1000),
       requestTokens: (refreshToken) => tokenClient.requestTokens(refreshToken),
@@ -181,6 +209,7 @@ export function buildDeltaRunner(): (connection: {
       connection,
       profiles,
       initialUrl: env("GRAPH_DRIVE_ROOT_DELTA_URL", DEFAULT_DRIVE_ROOT_DELTA_URL),
+      log,
       requestContinuation: async (continuation) => {
         await sqsClient().send(
           new SendMessageCommand(

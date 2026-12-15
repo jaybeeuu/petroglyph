@@ -1,3 +1,4 @@
+import { consoleLogger, type Logger } from "@petroglyph/core";
 import type { EventLogWriter } from "@petroglyph/events";
 import { detectType, type StagedObjectStore } from "@petroglyph/staging-contracts";
 import type { GraphClient } from "../tokens/graph-client.js";
@@ -21,7 +22,7 @@ export interface ProcessChangeDeps {
   eventLog: EventLogWriter;
   /** CE id — reused on redelivery so the event log dedupes source+id. */
   emissionId: string;
-  log?: (message: string) => void;
+  log?: Logger;
 }
 
 /**
@@ -41,12 +42,17 @@ export interface ProcessChangeDeps {
  * - A suppressed emit (the event log already holds source+id) returns
  *   "deduped": the write did not happen, so callers must not count it as
  *   landed/deleted.
+ *
+ * A change that does not land logs at ERROR, even when a later walk re-evaluates
+ * it: the walk advances its cursor past the item, so a missing name or a content
+ * 404 would otherwise leave no ERROR line for a file that never landed. Healthy
+ * outcomes stay off ERROR: a deferred walk is WARN and a completed walk is INFO.
  */
 export async function processChange(
   change: FileChangeEvent,
   deps: ProcessChangeDeps,
 ): Promise<ProcessChangeOutcome> {
-  const log = deps.log ?? console.error;
+  const log = deps.log ?? consoleLogger;
 
   if (change.kind === "deleted") {
     const written = await emitFileDeleted(deps.eventLog, {
@@ -60,7 +66,7 @@ export async function processChange(
   if (name === undefined) {
     // No name, no staging key and no event name — nothing landable this walk.
     // Absence is handled, never substituted (petroglyph-j1gn.24).
-    log(`[land] item ${change.itemId} has no name; skipping`);
+    log.error(`[land] item ${change.itemId} has no name; skipping`);
     return "skipped";
   }
 
@@ -70,14 +76,19 @@ export async function processChange(
 
   const fetched = await fetchItemContent(deps.graph, change.itemId);
   if (fetched.kind === "not-found") {
-    log(`[land] item ${change.itemId} vanished before fetch; next walk re-evaluates`);
+    log.error(`[land] item ${change.itemId} vanished before fetch; next walk re-evaluates`);
     return "fetch-404";
   }
 
   const detected = detectType(fetched.bytes);
   if (detected === null) {
-    log(
-      `[land] lie telemetry — claim ${change.mimeType ?? "none"}, extension ${change.name}, detected null (${change.itemId})`,
+    // The claim passed the pre-download filter, so a user asked for this file.
+    // Bytes that match no known type mean a wrong claim, a truncated download,
+    // or an error page served as content. Nothing re-fetches it, so the
+    // document never lands — ERROR, because silence here is lost data.
+    log.error(
+      `[land] lie telemetry — claim ${change.mimeType ?? "none"}, extension ${change.name}, ` +
+        `detected null (${change.profileId}, item ${change.itemId}, ${fetched.bytes.byteLength} bytes)`,
     );
     return "gate-rejected";
   }

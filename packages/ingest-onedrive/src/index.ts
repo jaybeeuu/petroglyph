@@ -1,4 +1,5 @@
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
+import { consoleLogger } from "@petroglyph/core";
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from "aws-lambda";
 import { z } from "zod";
 
@@ -130,7 +131,7 @@ function readContentType(headers: WebhookEvent["headers"]): string | undefined {
 }
 
 function logRejectedNotification(event: WebhookEvent, failure: NotificationParseFailure): void {
-  console.error(`[ingest-onedrive] rejected notification: ${describeParseFailure(failure)}`, {
+  consoleLogger.error(`[ingest-onedrive] rejected notification: ${describeParseFailure(failure)}`, {
     reason: failure.reason,
     byteLength: Buffer.byteLength(event.body ?? "", "utf8"),
     contentType: readContentType(event.headers),
@@ -202,7 +203,7 @@ async function processNotifications(notifications: Notification[]): Promise<void
 function scheduleNotificationProcessing(notifications: Notification[]): void {
   const backgroundWork = processNotifications(notifications)
     .catch((error: unknown) => {
-      console.error("Failed to process OneDrive notifications", error);
+      consoleLogger.error("Failed to process OneDrive notifications", error);
     })
     .finally(() => {
       pendingNotificationWork.delete(backgroundWork);
