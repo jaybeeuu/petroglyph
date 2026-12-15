@@ -6,10 +6,10 @@ import { defineOperation } from "../operation.js";
  * identity token that carries none yields `undefined` rather than a 500.
  *
  * `oneDriveStatus` reports the connection, and the connection is the token
- * vault row's `reconnectRequired` plus the user record's `oneDriveStatus`. No
- * profile row is read: whether the user has a profile at all is the user
- * record's own `hasProfile` mark, written by `POST /profiles` and cleared with
- * the last profile.
+ * vault row's `reconnectRequired` plus the user record's `oneDriveStatus`.
+ * Whether the user has a profile is read from the caller's profile list only
+ * when the connection is live; a disconnected caller reads no profile row and
+ * no profile attribute decides the connection state.
  *
  * - `connected`: a live connection with a profile.
  * - `connected_no_profile`: a live connection with no profile yet. The user
@@ -19,15 +19,19 @@ import { defineOperation } from "../operation.js";
  * - `reconnect_required`: the stored grant or the user record says the
  *   connection died.
  */
+export const oneDriveStatusSchema = z.enum([
+  "connected",
+  "connected_no_profile",
+  "never_connected",
+  "reconnect_required",
+]);
+
+export type OneDriveStatus = z.infer<typeof oneDriveStatusSchema>;
+
 const statusResponseSchema = z.object({
   github: z.object({ connected: z.boolean(), username: z.string().optional() }),
   oneDrive: z.object({ connected: z.boolean() }),
-  oneDriveStatus: z.enum([
-    "connected",
-    "connected_no_profile",
-    "never_connected",
-    "reconnect_required",
-  ]),
+  oneDriveStatus: oneDriveStatusSchema,
 });
 
 export const getStatus = defineOperation({

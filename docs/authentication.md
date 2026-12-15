@@ -146,7 +146,7 @@ The plugin periodically calls `GET /status` to determine the current connection 
 | `oneDrive.connected` | boolean | `true` when the connection is live, whether or not a profile exists yet. `false` for a dead grant, a never-connected user, or a DynamoDB error.                                 |
 | `oneDriveStatus`     | string  | `connected` (live connection with a profile), `connected_no_profile` (live connection, no profile yet), `never_connected`, or `reconnect_required` (dead grant or user record). |
 
-The connection state comes from the `token_vaults` row's `reconnectRequired` and the `users` row's `oneDriveStatus`. Whether the user has a profile at all is the `users` row's own `hasProfile` mark, which `POST /profiles` sets and deleting the last profile clears, so `/status` reads no `sync_profiles` row anywhere and editing a profile cannot flip a connected user to `reconnect_required`.
+The connection state comes from the `token_vaults` row's `reconnectRequired` and the `users` row's `oneDriveStatus`. Profile presence is derived from the caller's profile list, read only when the connection is live; a disconnected caller reads no profile row. No profile attribute can flip a connected user to `reconnect_required` or the reverse.
 
 Unauthenticated requests (missing or invalid JWT) return `401 { "error": "UNAUTHORIZED" }` from the auth middleware before the handler is reached.
 
@@ -364,18 +364,17 @@ On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is c
 
 ### `users`
 
-| Attribute                  | Type        | Description                                                                                                                                                                                              |
-| -------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `userId`                   | String (PK) | GitHub user ID                                                                                                                                                                                           |
-| `githubUsername`           | String      | GitHub login name                                                                                                                                                                                        |
-| `oneDriveStatus`           | String      | Stored values are `connected` and `reconnect_required`. `GET /status` derives `never_connected` from an absent connection and `connected_no_profile` when `hasProfile` is not `true`; it stores neither. |
-| `hasProfile`               | Boolean     | `true` while the user has at least one `sync_profiles` row; `POST /profiles` sets it and deleting the last profile clears it                                                                             |
-| `oneDriveDisconnectReason` | String?     | `expired` \| `revoked` \| `error`                                                                                                                                                                        |
-| `createdAt`                | String      | ISO 8601                                                                                                                                                                                                 |
+| Attribute                  | Type        | Description                                                                                                                                                                                                                        |
+| -------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `userId`                   | String (PK) | GitHub user ID                                                                                                                                                                                                                     |
+| `githubUsername`           | String      | GitHub login name                                                                                                                                                                                                                  |
+| `oneDriveStatus`           | String      | Stored values are `connected` and `reconnect_required`. `GET /status` derives `never_connected` from an absent connection and `connected_no_profile` when the connection is live and the profile list is empty; it stores neither. |
+| `oneDriveDisconnectReason` | String?     | `expired` \| `revoked` \| `error`                                                                                                                                                                                                  |
+| `createdAt`                | String      | ISO 8601                                                                                                                                                                                                                           |
 
 ### `refresh_tokens`
 
-This table holds the GitHub credential (issued after login) and short-lived OAuth state tokens (issued by `GET /onedrive/auth-url`). From this release no code reads or writes a OneDrive grant here — those live in `token_vaults` — though legacy OneDrive rows (no `type` attribute, keyed `tokenHash=userId`) may remain until `petroglyph-l1fq`. The `type` attribute discriminates between the record kinds.
+This table holds the GitHub credential (issued after login) and short-lived OAuth state tokens (issued by `GET /onedrive/auth-url`). From this release no code reads or writes a OneDrive grant here — those live in `token_vaults` — and `/onedrive/connect` deletes any legacy OneDrive row (no `type` attribute, keyed `tokenHash=userId`) left by an earlier release. The `type` attribute discriminates between the record kinds.
 
 | Attribute    | Type        | Description                                                                                    |
 | ------------ | ----------- | ---------------------------------------------------------------------------------------------- |

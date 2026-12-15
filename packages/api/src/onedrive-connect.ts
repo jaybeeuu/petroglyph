@@ -1,6 +1,7 @@
 import { markConnected } from "./onedrive-lifecycle.js";
 import { z } from "zod";
-import { DeleteCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
+import { DeleteCommand, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { bridgeOnedriveCallback, connectOnedrive } from "@petroglyph/contracts/operations";
 import type { AppContext } from "./auth-middleware.js";

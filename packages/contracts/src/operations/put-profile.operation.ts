@@ -9,12 +9,13 @@ export const profileIdParamsSchema = z.object({ id: z.string().min(1) });
 /**
  * A partial profile update. Strict, so a misspelled key is rejected rather than
  * silently ignored: a rename that nobody applied is worse than a 400.
- * `sourceFolderPath` keeps the presence check only; see create-profile.
+ * A supplied `sourceFolderPath` is required to name a folder below the drive
+ * root; a blank or root form is rejected with 400 (see create-profile).
  */
 export const putProfileBodySchema = z
   .object({
     name: z.string().min(1).optional(),
-    sourceFolderPath: z.string().min(1).optional(),
+    sourceFolderPath: z.string().optional(),
     destinationVaultPath: z.string().min(1).optional(),
     pollingIntervalMinutes: z.number().int().positive().optional(),
     enabled: z.boolean().optional(),
@@ -41,6 +42,7 @@ export const putProfile = defineOperation({
   },
   responses: {
     200: putProfileResponseSchema,
+    400: flatErrorSchema,
     404: flatErrorSchema,
     409: flatErrorSchema,
   },

@@ -802,6 +802,7 @@ describe("handleOneDriveCallback", () => {
 
     expect(Notice).toHaveBeenCalledWith("No profiles yet - create one to start syncing");
     expect(startSyncPolling).not.toHaveBeenCalled();
+    expect(plugin.data.oneDriveStatus).toBe("connected_no_profile");
   });
 
   it("starts the sync poll and claims only the connection when a profile exists", async () => {
@@ -828,6 +829,7 @@ describe("handleOneDriveCallback", () => {
 
     expect(startSyncPolling).toHaveBeenCalledOnce();
     expect(Notice).toHaveBeenCalledWith("OneDrive connected");
+    expect(plugin.data.oneDriveStatus).toBe("connected");
   });
 
   it("shows notice when response is not ok", async () => {
@@ -908,7 +910,7 @@ describe("pollStatus", () => {
 
     global.fetch = vi.fn().mockResolvedValue({
       ok: true,
-      json: () => Promise.resolve({ oneDrive: { status: "reconnect_required" } }),
+      json: () => Promise.resolve({ oneDriveStatus: "reconnect_required" }),
     });
 
     await plugin.pollStatus();
@@ -2098,7 +2100,8 @@ describe("feed sync", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedCursors: { default: legacyCursor },
+      activeProfileId: "profile-1",
+      feedCursors: { "profile-1": legacyCursor },
     });
 
     const requestedUrls: string[] = [];
@@ -2122,7 +2125,7 @@ describe("feed sync", () => {
       `https://api.petroglyph.page/files?nextToken=${legacyCursor}`,
       "https://api.petroglyph.page/files",
     ]);
-    expect(plugin.data.feedCursors?.["default"]).toBeUndefined();
+    expect(plugin.data.feedCursors?.["profile-1"]).toBeUndefined();
   });
 
   it("gives up rather than looping when a cursor is rejected twice", async () => {
@@ -2610,11 +2613,37 @@ describe("sync poller", () => {
       oneDriveConnected: true,
       activeProfileId: "profile-1",
     });
+    global.fetch = vi.fn().mockResolvedValue(
+      jsonResponse([
+        {
+          profileId: "profile-1",
+          name: "Proofs",
+          sourceFolderPath: "onyx/proofs",
+          destinationVaultPath: "proofs",
+          active: true,
+        },
+      ]),
+    ) as unknown as typeof fetch;
 
     const setIntervalSpy = vi.spyOn(window, "setInterval");
     await plugin.onload();
 
     expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 5 * 60 * 1000);
+  });
+
+  it("does not start sync polling when the loaded profile list is empty", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+    });
+    global.fetch = vi.fn().mockResolvedValue(jsonResponse([])) as unknown as typeof fetch;
+
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    await plugin.onload();
+
+    const syncCalls = setIntervalSpy.mock.calls.filter((call) => call[1] === 5 * 60 * 1000);
+    expect(syncCalls).toHaveLength(0);
   });
 
   it("does not start sync polling when oneDrive is not connected", async () => {
@@ -3705,7 +3734,8 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": recordedVersion(OLD_VERSION) } },
     });
     const vault = makeVaultStub();
     attachVault(plugin, vault);
@@ -3721,13 +3751,17 @@ describe("version reconciliation", () => {
     expect(downloads).toEqual([]);
     expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
     expect(vault.adapter.write).not.toHaveBeenCalled();
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
     });
   });
 
   it("writes an item the vault holds no version for, and records its version and path", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token", oneDriveConnected: true });
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+    });
     const vault = makeVaultStub();
     attachVault(plugin, vault);
     const downloads: string[] = [];
@@ -3741,7 +3775,7 @@ describe("version reconciliation", () => {
 
     expect(downloads).toEqual(["https://s3.example.com/file.pdf"]);
     expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(NEW_VERSION),
     });
   });
@@ -3750,7 +3784,8 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": recordedVersion(OLD_VERSION) } },
     });
     const vault = makeVaultStub();
     vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
@@ -3765,7 +3800,7 @@ describe("version reconciliation", () => {
     await plugin.performSync();
 
     expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(NEW_VERSION),
     });
   });
@@ -3774,7 +3809,8 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": recordedVersion(OLD_VERSION) } },
     });
     const vault = makeVaultStub();
     vault.adapter.readBinary.mockResolvedValue(NEW_BYTES.buffer);
@@ -3790,7 +3826,7 @@ describe("version reconciliation", () => {
 
     expect(downloads).toHaveLength(1);
     expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(NEW_VERSION),
     });
   });
@@ -3799,7 +3835,8 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": recordedVersion(OLD_VERSION) } },
     });
     const vault = makeVaultStub();
     vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
@@ -3821,8 +3858,9 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
+      activeProfileId: "profile-1",
       feedEtags: {
-        default: {
+        "profile-1": {
           "item-1": recordedVersion(OLD_VERSION, "handwritten/old/note.pdf"),
         },
       },
@@ -3840,7 +3878,7 @@ describe("version reconciliation", () => {
 
     expect(downloads).toHaveLength(1);
     expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
     });
   });
@@ -3849,7 +3887,8 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": recordedVersion(OLD_VERSION) } },
     });
     const vault = makeVaultStub();
     vault.adapter.exists.mockResolvedValueOnce(false);
@@ -3865,7 +3904,7 @@ describe("version reconciliation", () => {
 
     expect(downloads).toHaveLength(1);
     expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
     });
   });
@@ -3874,9 +3913,10 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": OLD_VERSION } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": OLD_VERSION } },
     });
-    expect(plugin.data.feedEtags?.["default"]).toBeUndefined();
+    expect(plugin.data.feedEtags?.["profile-1"]).toBeUndefined();
     const vault = makeVaultStub();
     attachVault(plugin, vault);
     const downloads: string[] = [];
@@ -3890,7 +3930,7 @@ describe("version reconciliation", () => {
 
     expect(downloads).toHaveLength(1);
     expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
     });
   });
@@ -3899,8 +3939,9 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
+      activeProfileId: "profile-1",
       feedEtags: {
-        default: {
+        "profile-1": {
           "item-legacy": OLD_VERSION,
           "item-corrupt": { eTag: OLD_VERSION },
           "item-valid": recordedVersion(OLD_VERSION),
@@ -3908,7 +3949,7 @@ describe("version reconciliation", () => {
       },
     });
 
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-valid": recordedVersion(OLD_VERSION),
     });
   });
@@ -3917,7 +3958,8 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": { eTag: OLD_VERSION } } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": { eTag: OLD_VERSION } } },
     });
     const vault = makeVaultStub();
     attachVault(plugin, vault);
@@ -3938,7 +3980,8 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-a": recordedVersion(OLD_VERSION) } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-a": recordedVersion(OLD_VERSION) } },
     });
     const vault = makeVaultStub();
     vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
@@ -3969,7 +4012,7 @@ describe("version reconciliation", () => {
     await plugin.performSync();
 
     expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-a": recordedVersion(NEW_VERSION),
     });
   });
@@ -3978,8 +4021,9 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
+      activeProfileId: "profile-1",
       feedEtags: {
-        default: {
+        "profile-1": {
           "item-1": recordedVersion(OLD_VERSION),
           "item-gone": recordedVersion(OLD_VERSION),
         },
@@ -3996,7 +4040,7 @@ describe("version reconciliation", () => {
 
     await plugin.performSync();
 
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
     });
   });
@@ -4005,8 +4049,9 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
+      activeProfileId: "profile-1",
       feedEtags: {
-        default: {
+        "profile-1": {
           "item-1": recordedVersion(OLD_VERSION),
           "item-later": recordedVersion(OLD_VERSION, "handwritten/later.pdf"),
         },
@@ -4042,7 +4087,7 @@ describe("version reconciliation", () => {
 
     await plugin.performSync();
 
-    expect(plugin.data.feedEtags?.["default"]).toEqual({
+    expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
       "item-later": recordedVersion(OLD_VERSION, "handwritten/later.pdf"),
     });
@@ -4052,11 +4097,12 @@ describe("version reconciliation", () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
-      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+      activeProfileId: "profile-1",
+      feedEtags: { "profile-1": { "item-1": recordedVersion(OLD_VERSION) } },
     });
     await plugin.resetPluginState();
 
-    expect(plugin.data.feedEtags?.["default"]).toBeUndefined();
+    expect(plugin.data.feedEtags?.["profile-1"]).toBeUndefined();
 
     const vault = makeVaultStub();
     vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
@@ -4093,6 +4139,27 @@ describe("version reconciliation", () => {
     expect(plugin.data.feedEtags?.["p1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
     });
+  });
+
+  it("clears every profile's cursor and recorded versions on Full Reset", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      feedCursors: { "profile-1": "cursor-1", "profile-2": "cursor-2" },
+      feedEtags: {
+        "profile-1": { "item-1": recordedVersion(OLD_VERSION) },
+        "profile-2": { "item-2": recordedVersion(OLD_VERSION) },
+      },
+    });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValue(statusResponse(200, { resetToken: true })) as unknown as typeof fetch;
+
+    await plugin.fullReset();
+
+    expect(plugin.data.feedCursors).toEqual({});
+    expect(plugin.data.feedEtags).toEqual({});
   });
 
   it("re-compares bytes for a non-default profile on the drain after Reset Plugin State", async () => {

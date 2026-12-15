@@ -10,7 +10,7 @@ Durable decisions that apply across all phases:
 - **API routes**: `/auth/url`, `/auth/callback`, `/auth/refresh`, `/onedrive/auth-url`, `/onedrive/connect`, `/onedrive/lifecycle`, `/files/changes`, `/sync/run`, `/sync/reset`, `/status`
 - **DynamoDB tables**: `users`, `refresh_tokens`, `sync_profiles`, `file_records`
 - **SSM prefix**: `/petroglyph/`
-- **Auth**: GitHub OAuth → cloud JWT + refresh token (rotate on use); OneDrive OAuth PKCE → tokens in SSM
+- **Auth**: GitHub OAuth → cloud JWT + refresh token (rotate on use); OneDrive OAuth PKCE → grant in the connection token vault (DynamoDB)
 - **Compute**: Lambda (Node.js 24 / TypeScript) behind API Gateway HTTP API
 - **Storage**: S3 for staged PDFs, DynamoDB for state, SSM SecureString for credentials
 - **IaC**: Terraform in `packages/infra`
@@ -62,7 +62,7 @@ Implement the GitHub OAuth flow end-to-end. The cloud API exposes `GET /auth/url
 
 ### What to build
 
-Implement the OneDrive PKCE OAuth flow. The cloud API exposes `GET /onedrive/auth-url` (generates PKCE verifier, stores it in DynamoDB, returns the Microsoft authorise URL) and `POST /onedrive/connect` (exchanges the code, stores access + refresh tokens in SSM, and writes neither a sync profile nor a Graph change notification subscription: choosing the folder-to-vault mapping is the user's own profile action, and a subscription is created and deleted with the profiles that cover it, by the subscription reconciler). The plugin adds a "Connect OneDrive" button in settings and registers the `obsidian://petroglyph/oauth/callback` URI handler. `GET /status` reflects `oneDriveStatus: "connected_no_profile"` until the user creates a profile, then `"connected"`.
+Implement the OneDrive PKCE OAuth flow. The cloud API exposes `GET /onedrive/auth-url` (generates PKCE verifier, stores it in DynamoDB, returns the Microsoft authorise URL) and `POST /onedrive/connect` (exchanges the code, stores the grant in the connection token vault and deletes any legacy OneDrive row, and writes neither a sync profile nor a Graph change notification subscription: choosing the folder-to-vault mapping is the user's own profile action, and a subscription is created and deleted with the profiles that cover it, by the subscription reconciler). The plugin adds a "Connect OneDrive" button in settings and registers the `obsidian://petroglyph/oauth/callback` URI handler. `GET /status` reflects `oneDriveStatus: "connected_no_profile"` until the user creates a profile, then `"connected"`.
 
 ### Acceptance criteria
 
@@ -81,7 +81,7 @@ Implement the OneDrive PKCE OAuth flow. The cloud API exposes `GET /onedrive/aut
 
 ### What to build
 
-Implement the Webhook Receiver Lambda (validates the Microsoft Graph change notification — including the initial validation token handshake — and enqueues a job to SQS) and the Processor Lambda (consumes SQS notifications, resolves DriveItem metadata, refreshes tokens via SSM, skips non-PDF/non-downloadable items, downloads PDFs from OneDrive, uploads to S3 under the configured prefix plus OneDrive folder path, and writes file-record status to DynamoDB). The staged-file contract and processing logic are documented in `packages/processor/src/index.ts`. The SQS ingestion queue is configured with a visibility timeout that exceeds the processor Lambda timeout, preventing duplicate processing. Failed processor invocations are sent to the DLQ, which nothing watches: `packages/infra` defines no alarm and no SNS topic, so depth is read by hand ([Checking for stuck messages](../docs/ops.md#checking-for-stuck-messages)). The processor Lambda's environment includes `MICROSOFT_CLIENT_ID` and uses tightly scoped SQS IAM permissions. Webhook route and output updates are reflected in the Terraform configuration.
+Implement the Webhook Receiver Lambda (validates the Microsoft Graph change notification — including the initial validation token handshake — and enqueues a job to SQS) and the Processor Lambda (consumes SQS notifications, resolves DriveItem metadata, resolves the grant from the connection token vault, skips non-PDF/non-downloadable items, downloads PDFs from OneDrive, uploads to S3 under the configured prefix plus OneDrive folder path, and writes file-record status to DynamoDB). The staged-file contract and processing logic are documented in `packages/processor/src/index.ts`. The SQS ingestion queue is configured with a visibility timeout that exceeds the processor Lambda timeout, preventing duplicate processing. Failed processor invocations are sent to the DLQ, which nothing watches: `packages/infra` defines no alarm and no SNS topic, so depth is read by hand ([Checking for stuck messages](../docs/ops.md#checking-for-stuck-messages)). The processor Lambda's environment includes `MICROSOFT_CLIENT_ID` and uses tightly scoped SQS IAM permissions. Webhook route and output updates are reflected in the Terraform configuration.
 
 ### Acceptance criteria
 

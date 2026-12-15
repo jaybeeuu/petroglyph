@@ -25,16 +25,6 @@ import { resetKeyCache } from "./jwt.js";
 
 const app = createApp();
 
-/** The attribute values of every write sent to `tableName`, in call order. */
-function dbWritesTo(tableName: string): unknown[] {
-  return mockDbSend.mock.calls
-    .map(
-      (call) => call[0] as { input?: { TableName?: string; ExpressionAttributeValues?: unknown } },
-    )
-    .filter((command) => command.input?.TableName === tableName)
-    .map((command) => command.input?.ExpressionAttributeValues);
-}
-
 describe("/profiles", () => {
   let privateKey: CryptoKey;
   let publicKeyPem: string;
@@ -49,7 +39,6 @@ describe("/profiles", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubEnv("JWT_PUBLIC_KEY", publicKeyPem);
     vi.stubEnv("SYNC_PROFILES_TABLE", "test-sync-profiles");
-    vi.stubEnv("USERS_TABLE", "test-users");
     resetKeyCache();
     mockListProfiles.mockResolvedValue([]);
     mockPutProfile.mockResolvedValue(undefined);
@@ -214,6 +203,30 @@ describe("/profiles", () => {
       expect(body.updatedAt).toBeDefined();
     });
 
+    it.each(["", "   ", "/", "///", ".", "./"])(
+      "rejects the blank or root sourceFolderPath %j with a flat 400",
+      async (sourceFolderPath) => {
+        const token = await makeValidToken("user-42");
+
+        const res = await app.request("/profiles", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "My Profile",
+            sourceFolderPath,
+            destinationVaultPath: "/vault",
+          }),
+        });
+
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: "A source folder is required" });
+        expect(mockPutProfile).not.toHaveBeenCalled();
+      },
+    );
+
     it("stores a leading-slash source folder path without the leading slash", async () => {
       const token = await makeValidToken("user-42");
 
@@ -329,50 +342,6 @@ describe("/profiles", () => {
         "test-sync-profiles",
         expect.objectContaining({ userId: "user-42", name: "My Profile" }),
       );
-    });
-
-    it("marks the user record as having a profile", async () => {
-      const token = await makeValidToken("user-42");
-
-      await app.request("/profiles", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          name: "My Profile",
-          sourceFolderPath: "/source",
-          destinationVaultPath: "/vault",
-        }),
-      });
-
-      expect(dbWritesTo("test-users")).toEqual([{ ":hasProfile": true }]);
-    });
-
-    it("keeps the created profile when the users row is absent", async () => {
-      const token = await makeValidToken("user-42");
-      mockDbSend.mockRejectedValue(
-        Object.assign(new Error("The conditional request failed"), {
-          name: "ConditionalCheckFailedException",
-        }),
-      );
-
-      const res = await app.request("/profiles", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          name: "My Profile",
-          sourceFolderPath: "/source",
-          destinationVaultPath: "/vault",
-        }),
-      });
-
-      expect(res.status).toBe(201);
-      expect(mockPutProfile).toHaveBeenCalledOnce();
     });
   });
 });

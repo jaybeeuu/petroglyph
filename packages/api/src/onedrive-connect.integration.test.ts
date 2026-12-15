@@ -210,9 +210,7 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
       }),
     );
 
-    // The profile the user created themselves: connect must not touch it. Login
-    // writes the user record and `POST /profiles` writes the profile, so the
-    // user record's presence mark is set the way the product sets it.
+    // The profile the user created themselves: connect must not touch it.
     await vault.send(
       new PutCommand({
         TableName: USERS_TABLE,

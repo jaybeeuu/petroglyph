@@ -3,6 +3,8 @@ import type { App, PluginManifest } from "obsidian";
 import type { PetroglyphPlugin } from "./main.js";
 
 const buttonHandlers = new Map<string, () => Promise<void> | void>();
+const textHandlers = new Map<string, (value: string) => Promise<void> | void>();
+let currentSettingName = "";
 
 /* eslint-disable @typescript-eslint/no-extraneous-class, @typescript-eslint/no-useless-constructor, @typescript-eslint/no-unused-vars, @typescript-eslint/explicit-function-return-type */
 vi.mock("obsidian", () => ({
@@ -27,7 +29,8 @@ vi.mock("obsidian", () => ({
     close() {}
   },
   Setting: class {
-    setName(_: string) {
+    setName(name: string) {
+      currentSettingName = name;
       return this;
     }
     setHeading() {
@@ -65,7 +68,8 @@ vi.mock("obsidian", () => ({
         setValue(_: string) {
           return text;
         },
-        onChange(_: (v: string) => Promise<void> | void) {
+        onChange(cb: (v: string) => Promise<void> | void) {
+          textHandlers.set(currentSettingName, cb);
           return text;
         },
       };
@@ -120,6 +124,8 @@ describe("PetroglyphSettingTab", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     buttonHandlers.clear();
+    textHandlers.clear();
+    currentSettingName = "";
   });
 
   it("renders once per state change, however many times it has rendered", async () => {
@@ -182,6 +188,8 @@ describe("PetroglyphSettingTab OneDrive section", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     buttonHandlers.clear();
+    textHandlers.clear();
+    currentSettingName = "";
   });
 
   it("shows Connect OneDrive button when not connected", async () => {
@@ -218,6 +226,8 @@ describe("PetroglyphSettingTab Profiles section", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     buttonHandlers.clear();
+    textHandlers.clear();
+    currentSettingName = "";
   });
 
   it("shows the empty state when no profile exists", async () => {
@@ -255,6 +265,44 @@ describe("PetroglyphSettingTab Profiles section", () => {
     const tab = new PetroglyphSettingTab({} as App, plugin);
     tab.display();
     expect(buttonHandlers.has("Set active")).toBe(true);
+  });
+
+  it("refuses to submit a new profile with an empty source folder and shows the required message", async () => {
+    const plugin = await makePlugin({ username: "alice" });
+    plugin.createProfile = vi.fn().mockResolvedValue(undefined);
+    const { PetroglyphSettingTab } = await import("./settings.js");
+    const tab = new PetroglyphSettingTab({} as App, plugin);
+    tab.display();
+
+    await buttonHandlers.get("New Profile")?.();
+    await buttonHandlers.get("Save")?.();
+    await Promise.resolve();
+
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    expect(plugin.createProfile).not.toHaveBeenCalled();
+    expect(Notice).toHaveBeenCalledWith("A source folder is required");
+  });
+
+  it("submits a new profile with a valid source folder path", async () => {
+    const plugin = await makePlugin({ username: "alice" });
+    plugin.createProfile = vi.fn().mockResolvedValue(undefined);
+    const { PetroglyphSettingTab } = await import("./settings.js");
+    const tab = new PetroglyphSettingTab({} as App, plugin);
+    tab.display();
+
+    await buttonHandlers.get("New Profile")?.();
+    await textHandlers.get("Name")?.("Proofs");
+    await textHandlers.get("Source folder path")?.("onyx/Notebooks");
+    await textHandlers.get("Destination vault path")?.("proofs");
+    await buttonHandlers.get("Save")?.();
+    await Promise.resolve();
+
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    expect(plugin.createProfile).toHaveBeenCalledWith({
+      name: "Proofs",
+      sourceFolderPath: "onyx/Notebooks",
+      destinationVaultPath: "proofs",
+    });
   });
 
   it("'Set active' button calls setActiveProfile with profile id", async () => {

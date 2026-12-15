@@ -1,5 +1,6 @@
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SyncProfile } from "@petroglyph/core";
 
 const mockSend = vi.hoisted(() => vi.fn().mockResolvedValue({}));
 
@@ -34,6 +35,23 @@ function makeConnectionRow(overrides: { reconnectRequired?: boolean } = {}): obj
   };
 }
 
+function makeProfileRow(overrides: Partial<SyncProfile> = {}): SyncProfile {
+  return {
+    profileId: "profile-1",
+    userId: "user-42",
+    name: "My Profile",
+    sourceFolderPath: "onyx/NoteAir5C/Notebooks",
+    destinationVaultPath: "handwritten",
+    pollingIntervalMinutes: 5,
+    enabled: true,
+    active: true,
+    initialSyncEnabled: true,
+    createdAt: "2026-11-15T00:00:00.000Z",
+    updatedAt: "2026-11-15T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
 describe("GET /status", () => {
   let privateKey: CryptoKey;
   let publicKeyPem: string;
@@ -64,8 +82,10 @@ describe("GET /status", () => {
   function mockStatusReads(options?: {
     connectionItem?: object;
     userItem?: object;
+    profileItems?: SyncProfile[];
     rejectConnection?: boolean;
     rejectUser?: boolean;
+    rejectProfiles?: boolean;
   }): void {
     mockSend.mockImplementation((command: { input: { TableName: string } }) => {
       const tableName = command.input.TableName;
@@ -78,9 +98,11 @@ describe("GET /status", () => {
       }
 
       if (tableName === SYNC_PROFILES_TABLE) {
-        // A profile row always exists here, so any handler that consulted the
-        // table would answer `connected`. `/status` must ignore it.
-        return Promise.resolve({ Items: [{ profileId: "profile-1" }], Count: 1 });
+        if (options?.rejectProfiles === true) {
+          return Promise.reject(new Error("Profiles table unavailable"));
+        }
+        const items = options?.profileItems ?? [];
+        return Promise.resolve({ Items: items, Count: items.length });
       }
 
       if (tableName === USERS_TABLE) {
@@ -116,6 +138,12 @@ describe("GET /status", () => {
     return (await res.json()) as StatusBody;
   }
 
+  function readTables(): string[] {
+    return mockSend.mock.calls.map(
+      (call) => (call[0] as { input: { TableName: string } }).input.TableName,
+    );
+  }
+
   describe("authenticated request", () => {
     it("returns 200 with github connected status and username", async () => {
       mockStatusReads();
@@ -143,7 +171,7 @@ describe("GET /status", () => {
     });
 
     it("reports connected_no_profile for a live connection with no profile", async () => {
-      mockStatusReads({ connectionItem: makeConnectionRow() });
+      mockStatusReads({ connectionItem: makeConnectionRow(), profileItems: [] });
 
       const body = await getStatus();
 
@@ -152,7 +180,10 @@ describe("GET /status", () => {
     });
 
     it("reports connected_no_profile when only the user record knows the connection", async () => {
-      mockStatusReads({ userItem: { userId: "user-42", oneDriveStatus: "connected" } });
+      mockStatusReads({
+        userItem: { userId: "user-42", oneDriveStatus: "connected" },
+        profileItems: [],
+      });
 
       const body = await getStatus();
 
@@ -160,10 +191,10 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("connected_no_profile");
     });
 
-    it("reports connected for a live connection with a profile", async () => {
+    it("reports connected for a live connection with a profile in the profile list", async () => {
       mockStatusReads({
         connectionItem: makeConnectionRow(),
-        userItem: { userId: "user-42", hasProfile: true },
+        profileItems: [makeProfileRow()],
       });
 
       const body = await getStatus();
@@ -195,7 +226,7 @@ describe("GET /status", () => {
     it("reports never_connected for a profile with no connection behind it", async () => {
       // The regression this design removes: a profile row used to decide the
       // connection state, so a profile outlived the grant and read connected.
-      mockStatusReads({ userItem: { userId: "user-42", hasProfile: true } });
+      mockStatusReads({ profileItems: [makeProfileRow()] });
 
       const body = await getStatus();
 
@@ -203,27 +234,32 @@ describe("GET /status", () => {
       expect(body.oneDriveStatus).toBe("never_connected");
     });
 
-    it("reads no sync_profiles row", async () => {
-      mockStatusReads({ connectionItem: makeConnectionRow() });
+    it("does not read the profiles table when the user is not connected", async () => {
+      mockStatusReads();
 
       await getStatus();
 
-      const tables = mockSend.mock.calls.map(
-        (call) => (call[0] as { input: { TableName: string } }).input.TableName,
-      );
-      expect(tables).not.toContain(SYNC_PROFILES_TABLE);
+      expect(readTables()).not.toContain(SYNC_PROFILES_TABLE);
     });
 
-    it("keeps the connection when the first profile is created", async () => {
+    it("reads the profiles table when the connection is live", async () => {
+      mockStatusReads({ connectionItem: makeConnectionRow(), profileItems: [] });
+
+      await getStatus();
+
+      expect(readTables()).toContain(SYNC_PROFILES_TABLE);
+    });
+
+    it("switches from connected_no_profile to connected when the profile list becomes non-empty", async () => {
       mockStatusReads({
         connectionItem: makeConnectionRow(),
-        userItem: { userId: "user-42", oneDriveStatus: "connected" },
+        profileItems: [],
       });
       const before = await getStatus();
 
       mockStatusReads({
         connectionItem: makeConnectionRow(),
-        userItem: { userId: "user-42", oneDriveStatus: "connected", hasProfile: true },
+        profileItems: [makeProfileRow()],
       });
       const after = await getStatus();
 
@@ -233,16 +269,16 @@ describe("GET /status", () => {
       expect(after.oneDrive.connected).toBe(true);
     });
 
-    it("keeps the connection when the last profile is deleted", async () => {
+    it("switches from connected to connected_no_profile when the profile list becomes empty", async () => {
       mockStatusReads({
         connectionItem: makeConnectionRow(),
-        userItem: { userId: "user-42", oneDriveStatus: "connected", hasProfile: true },
+        profileItems: [makeProfileRow()],
       });
       const before = await getStatus();
 
       mockStatusReads({
         connectionItem: makeConnectionRow(),
-        userItem: { userId: "user-42", oneDriveStatus: "connected", hasProfile: false },
+        profileItems: [],
       });
       const after = await getStatus();
 
@@ -253,8 +289,24 @@ describe("GET /status", () => {
     });
 
     it("reports connected when the user record read fails", async () => {
-      // An unknown presence mark must not tell a user to create a profile.
-      mockStatusReads({ connectionItem: makeConnectionRow(), rejectUser: true });
+      mockStatusReads({
+        connectionItem: makeConnectionRow(),
+        profileItems: [makeProfileRow()],
+        rejectUser: true,
+      });
+
+      const body = await getStatus();
+
+      expect(body.oneDrive.connected).toBe(true);
+      expect(body.oneDriveStatus).toBe("connected");
+    });
+
+    it("reports connected when the profile list read fails", async () => {
+      // An unknown profile list must not tell a user to create a profile.
+      mockStatusReads({
+        connectionItem: makeConnectionRow(),
+        rejectProfiles: true,
+      });
 
       const body = await getStatus();
 
@@ -269,6 +321,7 @@ describe("GET /status", () => {
 
       expect(body.oneDrive.connected).toBe(false);
       expect(body.oneDriveStatus).toBe("never_connected");
+      expect(readTables()).not.toContain(SYNC_PROFILES_TABLE);
     });
   });
 

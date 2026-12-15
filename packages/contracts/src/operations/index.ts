@@ -26,6 +26,8 @@ import { withUnauthorized } from "../authentication.js";
  * Every operation, re-exported by name so a handler imports the one it binds
  * without reaching into the registry object.
  */
+export { oneDriveStatusSchema, type OneDriveStatus } from "./get-status.operation.js";
+
 export {
   getHealth,
   getAuthUrl,

@@ -979,7 +979,7 @@ export class PetroglyphPlugin extends Plugin {
     if (this._data.jwt !== undefined) {
       this.scheduleRefresh(this._data.jwt);
       this.startStatusPolling();
-      if (this._data.oneDriveConnected) {
+      if (this._data.oneDriveConnected && !this.loadedNoProfiles()) {
         this.startSyncPolling();
       }
     }
@@ -1388,8 +1388,9 @@ export class PetroglyphPlugin extends Plugin {
         return;
       }
       this.setOneDriveConnected(true);
-      this._data = { ...this._data, oneDriveStatus: "connected" };
       await this.loadProfiles();
+      const oneDriveStatus = this.loadedNoProfiles() ? "connected_no_profile" : "connected";
+      this._data = { ...this._data, oneDriveStatus };
       await this.savePluginData();
       this.refreshSettingsUi();
       if (this.loadedNoProfiles()) {
@@ -1419,12 +1420,6 @@ export class PetroglyphPlugin extends Plugin {
         if (typeof oneDrive["connected"] === "boolean") {
           if (this._data.oneDriveConnected !== oneDrive["connected"]) {
             this.setOneDriveConnected(oneDrive["connected"]);
-            stateChanged = true;
-          }
-        }
-        if (typeof oneDrive["status"] === "string") {
-          if (this._data.oneDriveStatus !== oneDrive["status"]) {
-            this._data = { ...this._data, oneDriveStatus: oneDrive["status"] };
             stateChanged = true;
           }
         }

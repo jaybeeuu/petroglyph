@@ -8,15 +8,16 @@ import {
 import type { EndpointInput } from "@petroglyph/contracts";
 import {
   getProfile,
+  isValidSourceFolderPath,
   listProfiles,
   normalizeSourceFolderPath,
   updateProfile,
   deleteProfile,
+  SOURCE_FOLDER_REQUIRED_MESSAGE,
 } from "@petroglyph/core";
 import type { SyncProfile } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
-import { setProfilePresence } from "./user-record.js";
 
 function syncProfilesTableName(): string {
   return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
@@ -118,11 +119,17 @@ export const putProfileEndpoint = defineEndpoint(
   async (input, c: AppContext) => {
     const userId = c.get("userId");
     const profileId = input.params.id;
+    const updates = input.body;
+    if (
+      updates.sourceFolderPath !== undefined &&
+      !isValidSourceFolderPath(updates.sourceFolderPath)
+    ) {
+      return c.json({ error: SOURCE_FOLDER_REQUIRED_MESSAGE }, 400);
+    }
     const existing = await getProfile(docClient(), syncProfilesTableName(), userId, profileId);
     if (existing === null || existing.userId !== userId) {
       return c.json({ error: "Profile not found" }, 404);
     }
-    const updates = input.body;
     if (updates.active === false && existing.active) {
       return c.json(
         { error: "Cannot deactivate the active profile; activate another profile instead" },
@@ -170,8 +177,6 @@ export const deleteProfileEndpoint = defineEndpoint(
     await deleteFileRecordsForProfile(profileId);
     const remaining = await listProfiles(docClient(), syncProfilesTableName(), userId);
     const others = remaining.filter((p) => p.profileId !== profileId);
-    // Promote before recording presence: the presence mark is best-effort, so it
-    // must never gate a promotion the user needs after losing the active profile.
     if (existing.active && others.length > 0) {
       const newest = others.reduce((best: SyncProfile, p: SyncProfile) =>
         p.createdAt > best.createdAt ? p : best,
@@ -181,9 +186,6 @@ export const deleteProfileEndpoint = defineEndpoint(
         updatedAt: new Date().toISOString(),
       });
     }
-    // The user record carries profile presence, so `/status` never reads a
-    // profile row. Clearing it with the last profile keeps that mark honest.
-    await setProfilePresence(userId, others.length > 0);
     return new Response(null, { status: 204 });
   },
 );

@@ -421,14 +421,14 @@ describe("POST /onedrive/connect", () => {
     expect(profileWrites()).toHaveLength(0);
   });
 
-  it("leaves an existing SyncProfile untouched", async () => {
+  it("marks the user connected and writes no SyncProfile row", async () => {
     setupDynamoMock(makeStateItem());
     setupFetchMock();
 
     await postConnect({ code: VALID_CODE, state: VALID_STATE });
 
-    // Only the profile's owner chooses its folder mapping, and the connection
-    // state lives on the connection, so connect reads and writes no profile.
+    // Connect owns the connection mark only: the profile's owner chooses its
+    // folder mapping, and connection state lives on the connection.
     expect(profileWrites()).toHaveLength(0);
     const userUpdate = mockDbSend.mock.calls.find(
       ([cmd]) => cmd instanceof UpdateCommand && cmd.input.TableName === "petroglyph-users-test",
