@@ -1,6 +1,7 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import type { DynamoDBBatchResponse, DynamoDBRecord, DynamoDBStreamEvent } from "aws-lambda";
+import { markProfilePurged, type ProfilePurgeCompletion } from "@petroglyph/core";
 import { DynamoDBStagedIndexStore, S3StagedObjectStore } from "@petroglyph/staging-contracts";
 import { z } from "zod";
 import { purgeStagedStorageForProfile, type PurgeOutcome } from "./profile-purge.js";
@@ -10,25 +11,35 @@ import { purgeStagedStorageForProfile, type PurgeOutcome } from "./profile-purge
  * external input, so the image is checked rather than trusted.
  */
 const profileImageSchema = z.looseObject({
+  userId: z.object({ S: z.string().min(1) }),
   profileId: z.object({ S: z.string().min(1) }),
   deletedAt: z.object({ S: z.string().min(1) }).optional(),
 });
 
 const deletedProfileImageSchema = z.looseObject({
+  userId: z.object({ S: z.string().min(1) }),
   profileId: z.object({ S: z.string().min(1) }),
   deletedAt: z.object({ S: z.string().min(1) }),
 });
 
+/** The profile key a stream record carries. */
+export interface ProfileRef {
+  readonly userId: string;
+  readonly profileId: string;
+}
+
 /**
- * The profileId of a deletion transition, or undefined for a record that must
+ * The profile of a deletion transition, or undefined for a record that must
  * not start a purge.
  *
  * The transition is `NewImage.deletedAt` present and `OldImage.deletedAt`
  * absent. That excludes a rename or an edit (no deletedAt at all) and a later
  * change to an already-deleted profile (both images carry it), so the purge runs
- * once per deletion, never on a response to some other write.
+ * once per deletion, never on a response to some other write. An OldImage that
+ * is missing or fails validation is not a proven deletion transition, so this
+ * fails closed and returns undefined.
  */
-function deletedProfileId(record: DynamoDBRecord): string | undefined {
+function deletedProfile(record: DynamoDBRecord): ProfileRef | undefined {
   if (record.eventName !== "MODIFY") {
     return undefined;
   }
@@ -37,25 +48,35 @@ function deletedProfileId(record: DynamoDBRecord): string | undefined {
     return undefined;
   }
   const oldImage = profileImageSchema.safeParse(record.dynamodb?.OldImage);
-  if (oldImage.success && oldImage.data.deletedAt !== undefined) {
+  if (!oldImage.success || oldImage.data.deletedAt !== undefined) {
     return undefined;
   }
-  return newImage.data.profileId.S;
+  return {
+    userId: newImage.data.userId.S,
+    profileId: newImage.data.profileId.S,
+  };
 }
 
 export interface ProfilePurgeHandlerDeps {
-  purge: (profileId: string) => Promise<PurgeOutcome>;
+  purge: (profile: ProfileRef) => Promise<PurgeOutcome>;
+  markPurged: (profile: ProfileRef) => Promise<ProfilePurgeCompletion>;
   log?: (message: string) => void;
+}
+
+/** The error's name only: an S3 error message can echo the object key. */
+function errorLabel(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown error";
 }
 
 /**
  * The profile-purge lambda: the profiles stream's deletion records in, the
- * profile's staged storage out.
+ * profile's staged storage out, then `purgedAt` on the profile row.
  *
- * A record that did not finish is reported as a batch item failure, so DynamoDB
- * Streams delivers it again and the purge converges from any point. A record
- * that is not a deletion is skipped silently — the event source mapping filters
- * on the same transition, and this check keeps the handler correct without it.
+ * A record that did not finish — a failed step or an exhausted object budget —
+ * is reported as a batch item failure, so DynamoDB Streams delivers it again and
+ * the purge converges from any point. A record that is not a deletion is skipped
+ * silently: the event source mapping filters on the same transition, and this
+ * check keeps the handler correct without it.
  */
 export function createProfilePurgeHandler(
   deps: ProfilePurgeHandlerDeps,
@@ -75,18 +96,20 @@ export function createProfilePurgeHandler(
     };
 
     for (const record of event.Records) {
-      const profileId = deletedProfileId(record);
-      if (profileId === undefined) {
+      const profile = deletedProfile(record);
+      if (profile === undefined) {
         continue;
       }
       try {
-        const outcome = await deps.purge(profileId);
+        const outcome = await deps.purge(profile);
         if (outcome.status === "exhausted") {
-          log(`[profile-purge] budget exhausted for ${profileId}; handing the record back`);
+          log(`[profile-purge] budget exhausted for ${profile.profileId}; handing the record back`);
           reportFailure(record);
+          continue;
         }
+        await deps.markPurged(profile);
       } catch (error) {
-        log(`[profile-purge] failed to purge ${profileId}: ${String(error)}`);
+        log(`[profile-purge] failed to purge ${profile.profileId}: ${errorLabel(error)}`);
         reportFailure(record);
       }
     }
@@ -111,13 +134,16 @@ function requiredEnv(name: string): string {
 }
 
 /**
- * Binds the purge to its runtime config. Built per invocation, so missing
- * configuration fails fast at cold start instead of at import.
+ * Binds the purge to its runtime config. Built once per invocation, so the
+ * stores and client serve every record in the batch and missing configuration
+ * fails fast at cold start instead of at import.
  */
-function createPurge(): (profileId: string) => Promise<PurgeOutcome> {
+function createPurgeDependencies(): Pick<ProfilePurgeHandlerDeps, "purge" | "markPurged"> {
+  const client = docClient();
+  const syncProfilesTable = requiredEnv("SYNC_PROFILES_TABLE");
   const index = new DynamoDBStagedIndexStore({
     // The staged index table, under the env name the dispatch lambda uses.
-    client: docClient(),
+    client,
     tableName: requiredEnv("FILE_RECORDS_TABLE"),
   });
   const objectStore = new S3StagedObjectStore({
@@ -125,9 +151,19 @@ function createPurge(): (profileId: string) => Promise<PurgeOutcome> {
     region: process.env["AWS_REGION"] ?? "eu-west-2",
   });
 
-  return (profileId) => purgeStagedStorageForProfile({ index, objectStore }, profileId);
+  return {
+    purge: (profile) => purgeStagedStorageForProfile({ index, objectStore }, profile.profileId),
+    markPurged: (profile) =>
+      markProfilePurged(
+        client,
+        syncProfilesTable,
+        profile.userId,
+        profile.profileId,
+        new Date().toISOString(),
+      ),
+  };
 }
 
 /** Profile-purge lambda entrypoint: the profiles stream's deletion records. */
 export const handler = (event: DynamoDBStreamEvent): Promise<DynamoDBBatchResponse> =>
-  createProfilePurgeHandler({ purge: createPurge() })(event);
+  createProfilePurgeHandler(createPurgeDependencies())(event);

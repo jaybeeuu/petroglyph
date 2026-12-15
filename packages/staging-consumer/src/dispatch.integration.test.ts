@@ -120,7 +120,12 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
       region: REGION,
       client: s3,
     });
-    const dependencies: DispatchDependencies = { index, objectStore, log: () => undefined };
+    const dependencies: DispatchDependencies = {
+      index,
+      objectStore,
+      isProfileLive: () => Promise.resolve(true),
+      log: () => undefined,
+    };
     handler = createDispatchHandler(dependencies);
   }, 180_000);
 

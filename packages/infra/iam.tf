@@ -461,6 +461,12 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
         Resource = aws_dynamodb_table.staged_records.arn
       },
       {
+        Sid      = "DynamoDBReadProfiles"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
         Sid      = "S3DeleteStagedObjects"
         Effect   = "Allow"
         Action   = "s3:DeleteObject"
@@ -508,12 +514,8 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
           "dynamodb:DescribeStream",
           "dynamodb:GetRecords",
           "dynamodb:GetShardIterator",
-          "dynamodb:ListStreams",
         ]
-        Resource = [
-          aws_dynamodb_table.sync_profiles.arn,
-          "${aws_dynamodb_table.sync_profiles.arn}/stream/*",
-        ]
+        Resource = "${aws_dynamodb_table.sync_profiles.arn}/stream/*"
       },
       {
         Sid    = "DynamoDBDeleteStagedRecords"
@@ -525,29 +527,26 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
         Resource = aws_dynamodb_table.staged_records.arn
       },
       {
+        Sid      = "DynamoDBWriteProfilePurgedAt"
+        Effect   = "Allow"
+        Action   = ["dynamodb:UpdateItem"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
         # The layout root, not the layout version: the version segment lives
         # inside staging/, so a layout bump (v1 -> v2) does not widen or break
-        # this grant. DeleteObject is what the purge calls; ListBucket is
-        # scoped to the same prefix by condition so the capability cannot read
-        # outside the staging layout.
+        # this grant. DeleteObject is what the purge calls; the purge never
+        # lists the bucket, so there is no ListBucket grant.
         Sid      = "S3DeleteStagedObjects"
         Effect   = "Allow"
         Action   = "s3:DeleteObject"
         Resource = "${local.staged_bucket_arn}/staging/*"
       },
       {
-        Sid      = "S3ListStagingPrefix"
+        Sid      = "SQSDeadLetterSend"
         Effect   = "Allow"
-        Action   = "s3:ListBucket"
-        Resource = local.staged_bucket_arn
-        Condition = {
-          StringLike = {
-            "s3:prefix" = [
-              "staging/",
-              "staging/*",
-            ]
-          }
-        }
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.profile_purge_dlq.arn
       },
       {
         Sid    = "CloudWatchLogsWrite"

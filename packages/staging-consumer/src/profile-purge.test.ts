@@ -97,7 +97,7 @@ function createPurgeFixture(records: StagedRecord[], objectKeys: string[]): Purg
 }
 
 describe("purgeStagedStorageForProfile", () => {
-  it("deletes every staged object and its row, object before row", async () => {
+  it("deletes every staged row before the objects those rows name", async () => {
     const fixture = createPurgeFixture(
       [
         createStagedRecord({
@@ -118,13 +118,41 @@ describe("purgeStagedStorageForProfile", () => {
 
     expect(outcome).toEqual({ status: "complete" });
     expect(fixture.operations).toEqual([
-      "delete-object:staging/v1/p1/notes/item-1.pdf",
       "delete-row:item-1",
-      "delete-object:staging/v1/p1/reports/item-2.pdf",
       "delete-row:item-2",
+      "delete-object:staging/v1/p1/notes/item-1.pdf",
+      "delete-object:staging/v1/p1/reports/item-2.pdf",
     ]);
     expect(fixture.objectKeys()).toEqual([]);
     expect(fixture.remainingRows("p1")).toEqual([]);
+  });
+
+  it("deletes rows across pages before deleting any object", async () => {
+    const fixture = createPurgeFixture(
+      [
+        createStagedRecord({
+          profileId: "p1",
+          itemId: "item-1",
+          s3Key: "staging/v1/p1/notes/item-1.pdf",
+        }),
+        createStagedRecord({
+          profileId: "p1",
+          itemId: "item-2",
+          s3Key: "staging/v1/p1/notes/item-2.pdf",
+        }),
+      ],
+      ["staging/v1/p1/notes/item-1.pdf", "staging/v1/p1/notes/item-2.pdf"],
+    );
+
+    const outcome = await purgeStagedStorageForProfile({ ...fixture, pageSize: 1 }, "p1");
+
+    expect(outcome).toEqual({ status: "complete" });
+    expect(fixture.operations).toEqual([
+      "delete-row:item-1",
+      "delete-row:item-2",
+      "delete-object:staging/v1/p1/notes/item-1.pdf",
+      "delete-object:staging/v1/p1/notes/item-2.pdf",
+    ]);
   });
 
   it("leaves another profile's rows and objects alone", async () => {

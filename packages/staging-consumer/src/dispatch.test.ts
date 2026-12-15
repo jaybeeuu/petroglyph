@@ -166,7 +166,12 @@ describe("createDispatchHandler", () => {
   it("applies each valid staged event once, preserving receipt order and ignoring redelivery", async () => {
     const store = createMemIndexStore();
     const { objectStore } = createObjectStoreSpy();
-    const handler = createDispatchHandler({ index: store, objectStore, log: () => undefined });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      isProfileLive: () => Promise.resolve(true),
+      log: () => undefined,
+    });
 
     const response = await handler(
       createSqsEvent([
@@ -206,7 +211,12 @@ describe("createDispatchHandler", () => {
       createdAt: "2026-09-01T00:00:00.000Z",
     });
     const { objectStore, deletedKeys } = createObjectStoreSpy();
-    const handler = createDispatchHandler({ index: store, objectStore, log: () => undefined });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      isProfileLive: () => Promise.resolve(true),
+      log: () => undefined,
+    });
 
     const response = await handler(
       createSqsEvent([createSqsRecord(JSON.stringify(createDeletedDocument()), "message-1")]),
@@ -221,7 +231,12 @@ describe("createDispatchHandler", () => {
     const store = createMemIndexStore({ failOnItemId: "poison" });
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const handler = createDispatchHandler({ index: store, objectStore, log });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      isProfileLive: () => Promise.resolve(true),
+      log,
+    });
 
     const response = await handler(
       createSqsEvent([
@@ -250,7 +265,12 @@ describe("createDispatchHandler", () => {
     const store = createMemIndexStore();
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const handler = createDispatchHandler({ index: store, objectStore, log });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      isProfileLive: () => Promise.resolve(true),
+      log,
+    });
 
     const response = await handler(
       createSqsEvent([
@@ -273,6 +293,24 @@ describe("createDispatchHandler", () => {
     );
   });
 
+  it("does not write a staged row when the profile is deleted", async () => {
+    const store = createMemIndexStore();
+    const { objectStore } = createObjectStoreSpy();
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      isProfileLive: () => Promise.resolve(false),
+      log: () => undefined,
+    });
+
+    const response = await handler(
+      createSqsEvent([createSqsRecord(JSON.stringify(createStagedDocument()), "message-1")]),
+    );
+
+    expect(response.batchItemFailures).toEqual([]);
+    expect(store.records).toEqual([]);
+  });
+
   it("logs the identity of every applied event", async () => {
     const store = createMemIndexStore();
     store.records.push({
@@ -288,7 +326,12 @@ describe("createDispatchHandler", () => {
     });
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const handler = createDispatchHandler({ index: store, objectStore, log });
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      isProfileLive: () => Promise.resolve(true),
+      log,
+    });
 
     await handler(
       createSqsEvent([
