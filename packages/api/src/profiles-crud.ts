@@ -8,10 +8,12 @@ import {
 import type { EndpointInput } from "@petroglyph/contracts";
 import {
   getProfile,
+  isValidSourceFolderPath,
   listProfiles,
   normalizeSourceFolderPath,
   updateProfile,
   deleteProfile,
+  SOURCE_FOLDER_REQUIRED_MESSAGE,
 } from "@petroglyph/core";
 import type { SyncProfile } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
@@ -117,11 +119,17 @@ export const putProfileEndpoint = defineEndpoint(
   async (input, c: AppContext) => {
     const userId = c.get("userId");
     const profileId = input.params.id;
+    const updates = input.body;
+    if (
+      updates.sourceFolderPath !== undefined &&
+      !isValidSourceFolderPath(updates.sourceFolderPath)
+    ) {
+      return c.json({ error: SOURCE_FOLDER_REQUIRED_MESSAGE }, 400);
+    }
     const existing = await getProfile(docClient(), syncProfilesTableName(), userId, profileId);
     if (existing === null || existing.userId !== userId) {
       return c.json({ error: "Profile not found" }, 404);
     }
-    const updates = input.body;
     if (updates.active === false && existing.active) {
       return c.json(
         { error: "Cannot deactivate the active profile; activate another profile instead" },
@@ -167,18 +175,16 @@ export const deleteProfileEndpoint = defineEndpoint(
     }
     await deleteProfile(docClient(), syncProfilesTableName(), userId, profileId);
     await deleteFileRecordsForProfile(profileId);
-    if (existing.active) {
-      const remaining = await listProfiles(docClient(), syncProfilesTableName(), userId);
-      const others = remaining.filter((p) => p.profileId !== profileId);
-      if (others.length > 0) {
-        const newest = others.reduce((best: SyncProfile, p: SyncProfile) =>
-          p.createdAt > best.createdAt ? p : best,
-        );
-        await updateProfile(docClient(), syncProfilesTableName(), userId, newest.profileId, {
-          active: true,
-          updatedAt: new Date().toISOString(),
-        });
-      }
+    const remaining = await listProfiles(docClient(), syncProfilesTableName(), userId);
+    const others = remaining.filter((p) => p.profileId !== profileId);
+    if (existing.active && others.length > 0) {
+      const newest = others.reduce((best: SyncProfile, p: SyncProfile) =>
+        p.createdAt > best.createdAt ? p : best,
+      );
+      await updateProfile(docClient(), syncProfilesTableName(), userId, newest.profileId, {
+        active: true,
+        updatedAt: new Date().toISOString(),
+      });
     }
     return new Response(null, { status: 204 });
   },

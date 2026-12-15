@@ -17,7 +17,6 @@ const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
 const SYNC_PROFILES_TABLE = "petroglyph-sync-profiles-crud-int";
 const FILE_RECORDS_TABLE = "petroglyph-file-records-crud-int";
-const USERS_TABLE = "petroglyph-users-crud-int";
 const USER_ID = "user-42";
 
 /** A profile row as DynamoDB stores it, including attributes outside the domain schema. */
@@ -48,7 +47,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
 
     await createTable(client, SYNC_PROFILES_TABLE, "userId", "profileId");
     await createTable(client, FILE_RECORDS_TABLE, "profileId", "fileId");
-    await createTable(client, USERS_TABLE, "userId");
     dynamo = DynamoDBDocumentClient.from(client);
 
     // The handlers compose their own document client from the environment, so
@@ -59,7 +57,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     vi.stubEnv("AWS_REGION", REGION);
     vi.stubEnv("SYNC_PROFILES_TABLE", SYNC_PROFILES_TABLE);
     vi.stubEnv("FILE_RECORDS_TABLE", FILE_RECORDS_TABLE);
-    vi.stubEnv("USERS_TABLE", USERS_TABLE);
 
     const keyPair = await generateKeyPair("RS256");
     privateKey = keyPair.privateKey as CryptoKey;
@@ -81,7 +78,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       {
         profileId: "profile-rename",
         name: "Old Name",
-        oneDriveConnected: true,
         retainedFlag: true,
         retainedText: "kept across the update",
       },
@@ -94,22 +90,15 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     const stored = await readStoredProfile("profile-rename", userId);
     expect(stored).toMatchObject({
       name: "New Name",
-      oneDriveConnected: true,
       retainedFlag: true,
       retainedText: "kept across the update",
     });
   });
 
-  // `petroglyph-bw3p` deletes `oneDriveConnected` from the profile schema and moves
-  // `/status` off the profile row. It retires the `/status` round-trip test below
-  // and the `oneDriveConnected` assertions in this file; the `retainedFlag` and
-  // `retainedText` assertions above stay, because they prove the class property
-  // that any unnamed attribute survives.
-
-  it("keeps the OneDrive connection marker when a connected profile is activated", async () => {
+  it("keeps an out-of-schema attribute when a profile is activated", async () => {
     const userId = "user-activate";
     await putStoredProfile(
-      { profileId: "profile-activate", active: false, oneDriveConnected: true },
+      { profileId: "profile-activate", active: false, retainedFlag: true },
       userId,
     );
 
@@ -118,34 +107,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     expect(response.status).toBe(200);
     const stored = await readStoredProfile("profile-activate", userId);
     expect(stored["active"]).toBe(true);
-    expect(stored["oneDriveConnected"]).toBe(true);
-  });
-
-  it("reports connected after a connect followed by a profile update", async () => {
-    const userId = "user-status";
-    // The connect path stamps `oneDriveConnected` on the default profile.
-    await putStoredProfile({ profileId: "default", oneDriveConnected: true }, userId);
-    await dynamo.send(
-      new PutCommand({
-        TableName: USERS_TABLE,
-        Item: { userId, oneDriveStatus: "connected" },
-      }),
-    );
-
-    const updateResponse = await request(
-      "PUT",
-      "/profiles/default",
-      { pollingIntervalMinutes: 10 },
-      userId,
-    );
-    const statusResponse = await request("GET", "/status", undefined, userId);
-
-    expect(updateResponse.status).toBe(200);
-    expect(statusResponse.status).toBe(200);
-    expect(await statusResponse.json()).toMatchObject({
-      oneDrive: { connected: true },
-      oneDriveStatus: "connected",
-    });
+    expect(stored["retainedFlag"]).toBe(true);
   });
 
   it("creates a profile with every attribute a new profile needs", async () => {
@@ -174,7 +136,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     expect(stored["createdAt"]).toEqual(expect.any(String));
   });
 
-  it("promotes the newest remaining profile without clearing its connection marker", async () => {
+  it("promotes the newest remaining profile without clearing an out-of-schema attribute", async () => {
     const userId = "user-delete";
     await putStoredProfile(
       { profileId: "profile-active", active: true, createdAt: "2024-01-01T00:00:00.000Z" },
@@ -185,7 +147,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
         profileId: "profile-newest",
         active: false,
         createdAt: "2024-06-01T00:00:00.000Z",
-        oneDriveConnected: true,
+        retainedFlag: true,
       },
       userId,
     );
@@ -195,7 +157,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     expect(response.status).toBe(204);
     const promoted = await readStoredProfile("profile-newest", userId);
     expect(promoted["active"]).toBe(true);
-    expect(promoted["oneDriveConnected"]).toBe(true);
+    expect(promoted["retainedFlag"]).toBe(true);
   });
 
   it("refuses a profile update when the row is not there instead of writing a partial row", async () => {

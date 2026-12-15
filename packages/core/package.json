@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./source-folder-path": {
+      "types": "./dist/source-folder-path.d.ts",
+      "default": "./dist/source-folder-path.js"
     }
   },
   "scripts": {

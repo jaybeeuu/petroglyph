@@ -1,6 +1,10 @@
 export { syncProfileSchema } from "./sync-profile.js";
 export type { SyncProfile } from "./sync-profile.js";
-export { normalizeSourceFolderPath } from "./source-folder-path.js";
+export {
+  isValidSourceFolderPath,
+  normalizeSourceFolderPath,
+  SOURCE_FOLDER_REQUIRED_MESSAGE,
+} from "./source-folder-path.js";
 export {
   getProfile,
   listProfiles,

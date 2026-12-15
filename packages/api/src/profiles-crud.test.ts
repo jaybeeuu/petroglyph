@@ -185,6 +185,19 @@ describe("profiles CRUD handlers", () => {
       expect(writtenName.name).toBe("New Name");
     });
 
+    it.each(["", "   ", "/", "///", ".", "./"])(
+      "rejects the blank or root sourceFolderPath %j with a flat 400",
+      async (sourceFolderPath) => {
+        mockGetProfile.mockResolvedValue(makeProfile());
+
+        const response = await request("PUT", "/profiles/profile-1", { sourceFolderPath });
+
+        expect(response.status).toBe(400);
+        expect(await response.json()).toEqual({ error: "A source folder is required" });
+        expect(mockUpdateProfile).not.toHaveBeenCalled();
+      },
+    );
+
     it("stores a leading-slash source folder path without the leading slash", async () => {
       const existing = makeProfile({ sourceFolderPath: "onyx/NoteAir5C/Notebooks" });
       mockGetProfile.mockResolvedValue(existing);

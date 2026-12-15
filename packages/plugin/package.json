@@ -16,6 +16,7 @@
     "obsidian": "^1.12.3"
   },
   "dependencies": {
+    "@petroglyph/core": "workspace:*",
     "zod": "^4.3.6"
   }
 }

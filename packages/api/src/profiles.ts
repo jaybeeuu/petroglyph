@@ -4,7 +4,13 @@ import {
   listProfiles as listProfilesOperation,
 } from "@petroglyph/contracts/operations";
 import { randomUUID } from "node:crypto";
-import { listProfiles, normalizeSourceFolderPath, putProfile } from "@petroglyph/core";
+import {
+  isValidSourceFolderPath,
+  listProfiles,
+  normalizeSourceFolderPath,
+  putProfile,
+  SOURCE_FOLDER_REQUIRED_MESSAGE,
+} from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 
@@ -25,6 +31,9 @@ export const createProfileEndpoint = defineEndpoint(
   createProfileOperation,
   async (input, c: AppContext) => {
     const userId = c.get("userId");
+    if (!isValidSourceFolderPath(input.body.sourceFolderPath)) {
+      return c.json({ error: SOURCE_FOLDER_REQUIRED_MESSAGE }, 400);
+    }
     const existingProfiles = await listProfiles(docClient(), syncProfilesTableName(), userId);
     const isFirst = existingProfiles.length === 0;
     const now = new Date().toISOString();

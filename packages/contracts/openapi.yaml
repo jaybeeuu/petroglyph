@@ -689,7 +689,6 @@ paths:
                   minLength: 1
                 sourceFolderPath:
                   type: string
-                  minLength: 1
                 destinationVaultPath:
                   type: string
                   minLength: 1
@@ -754,6 +753,18 @@ paths:
                   - initialSyncEnabled
                   - createdAt
                   - updatedAt
+                additionalProperties: false
+        "400":
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                required:
+                  - error
                 additionalProperties: false
         "401":
           description: Unauthorized
@@ -873,7 +884,6 @@ paths:
                   minLength: 1
                 sourceFolderPath:
                   type: string
-                  minLength: 1
                 destinationVaultPath:
                   type: string
                   minLength: 1
@@ -944,6 +954,18 @@ paths:
                   - createdAt
                   - updatedAt
                   - deactivatedProfileIds
+                additionalProperties: false
+        "400":
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                required:
+                  - error
                 additionalProperties: false
         "401":
           description: Unauthorized
@@ -1047,7 +1069,7 @@ paths:
                     type: string
                     enum:
                       - connected
-                      - disconnected
+                      - connected_no_profile
                       - never_connected
                       - reconnect_required
                 required:

@@ -1,14 +1,14 @@
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
+import { z } from "zod";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
-import { getStatus } from "@petroglyph/contracts/operations";
+import { getStatus, type OneDriveStatus } from "@petroglyph/contracts/operations";
+import { listProfiles, type TokenRecord } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
+import { ONEDRIVE_PROVIDER, readConnection } from "./token-vault.js";
+import { usersTableName } from "./user-record.js";
 
-export type OneDriveStatus =
-  | "connected"
-  | "disconnected"
-  | "never_connected"
-  | "reconnect_required";
+export type { OneDriveStatus };
 
 export interface StatusResponse {
   github: { connected: boolean; username?: string };
@@ -16,78 +16,62 @@ export interface StatusResponse {
   oneDriveStatus: OneDriveStatus;
 }
 
-function syncProfilesTable(): string {
+const userStatusRecordSchema = z.object({
+  oneDriveStatus: z.string().optional(),
+});
+
+type UserStatusRecord = z.infer<typeof userStatusRecordSchema>;
+
+function syncProfilesTableName(): string {
   return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
 }
 
-function usersTable(): string {
-  return process.env["USERS_TABLE"] ?? "petroglyph-users-default";
-}
-
-interface UserStatusRecord {
-  oneDriveStatus?: string;
-}
-
-interface SyncProfileStatus {
-  exists: boolean;
-  oneDriveConnected: boolean;
-}
-
 function parseUserStatus(item: unknown): UserStatusRecord {
-  if (typeof item !== "object" || item === null || Array.isArray(item)) {
-    return {};
-  }
-
-  const value = item as { [key: string]: unknown };
-  return typeof value["oneDriveStatus"] === "string"
-    ? { oneDriveStatus: value["oneDriveStatus"] }
-    : {};
+  const parsed = userStatusRecordSchema.safeParse(item);
+  return parsed.success ? parsed.data : {};
 }
 
-function parseSyncProfileStatus(item: unknown): SyncProfileStatus {
-  if (typeof item !== "object" || item === null || Array.isArray(item)) {
-    return { exists: false, oneDriveConnected: false };
-  }
-
-  const value = item as { [key: string]: unknown };
-  return {
-    exists: true,
-    oneDriveConnected: value["oneDriveConnected"] === true,
-  };
-}
-
-async function fetchSyncProfileStatus(userId: string): Promise<SyncProfileStatus> {
+/**
+ * The stored connection, or null when onboarding never completed. This is the
+ * authority for the connection state; a profile says nothing about it.
+ */
+async function fetchConnection(userId: string): Promise<TokenRecord | null> {
   try {
-    const result = await docClient().send(
-      new GetCommand({
-        TableName: syncProfilesTable(),
-        Key: { userId, profileId: "default" },
-      }),
-    );
-    return parseSyncProfileStatus(result.Item);
+    return await readConnection(docClient(), userId, ONEDRIVE_PROVIDER);
   } catch (err) {
-    console.error("[status] Failed to fetch SyncProfile from DynamoDB", err);
-    return { exists: false, oneDriveConnected: false };
+    console.error("[status] Failed to read the OneDrive connection", err);
+    return null;
   }
 }
 
-async function fetchStoredReconnectRequired(userId: string): Promise<boolean> {
+async function fetchUserStatus(userId: string): Promise<UserStatusRecord> {
   try {
     const result = await docClient().send(
       new GetCommand({
-        TableName: usersTable(),
+        TableName: usersTableName(),
         Key: { userId },
       }),
     );
-    const { oneDriveStatus } = parseUserStatus(result.Item);
-
-    if (oneDriveStatus === "reconnect_required" || oneDriveStatus === "disconnected") {
-      return true;
-    }
-    return false;
+    return parseUserStatus(result.Item);
   } catch (err) {
     console.error("[status] Failed to fetch user record from DynamoDB", err);
-    return false;
+    return {};
+  }
+}
+
+/**
+ * Whether the caller has at least one profile, read from the profile store.
+ * Called only when a connection is established, so a disconnected user never
+ * pays for the read. A failed read reports presence, because an unknown state
+ * must not prompt a user to create a profile they may already have.
+ */
+async function fetchHasProfile(userId: string): Promise<boolean> {
+  try {
+    const profiles = await listProfiles(docClient(), syncProfilesTableName(), userId);
+    return profiles.length > 0;
+  } catch (err) {
+    console.error("[status] Failed to fetch profiles from DynamoDB", err);
+    return true;
   }
 }
 
@@ -95,22 +79,32 @@ export const getStatusEndpoint = defineEndpoint(getStatus, async (_input, c: App
   const username = c.get("username");
   const userId = c.get("userId");
 
-  const [syncProfileStatus, storedReconnectRequired] = await Promise.all([
-    fetchSyncProfileStatus(userId),
-    fetchStoredReconnectRequired(userId),
+  const [connection, userStatus] = await Promise.all([
+    fetchConnection(userId),
+    fetchUserStatus(userId),
   ]);
-  const oneDriveStatus = storedReconnectRequired
+
+  // The connection is the only authority: the vault row holds the grant and
+  // whether it died, and the user record holds the lifecycle mark. Profile
+  // presence comes from the profile store only when a connection is live, and
+  // no profile attribute can flip a connected user to reconnect_required or
+  // the reverse.
+  const reconnectRequired =
+    connection?.reconnectRequired === true || userStatus.oneDriveStatus === "reconnect_required";
+  const hasConnection = connection !== null || userStatus.oneDriveStatus === "connected";
+
+  const oneDriveStatus: OneDriveStatus = reconnectRequired
     ? "reconnect_required"
-    : syncProfileStatus.oneDriveConnected
-      ? "connected"
-      : syncProfileStatus.exists
-        ? "reconnect_required"
-        : "never_connected";
+    : !hasConnection
+      ? "never_connected"
+      : (await fetchHasProfile(userId))
+        ? "connected"
+        : "connected_no_profile";
 
   const body: StatusResponse = {
     github: { connected: true, username },
     oneDrive: {
-      connected: oneDriveStatus === "connected" && syncProfileStatus.oneDriveConnected,
+      connected: oneDriveStatus === "connected" || oneDriveStatus === "connected_no_profile",
     },
     oneDriveStatus,
   };

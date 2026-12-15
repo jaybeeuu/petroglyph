@@ -4,6 +4,7 @@ import type { SyncProfile } from "@petroglyph/core";
 
 const mockListProfiles = vi.hoisted(() => vi.fn<() => Promise<SyncProfile[]>>());
 const mockPutProfile = vi.hoisted(() => vi.fn<() => Promise<void>>());
+const mockDbSend = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<unknown>>());
 
 vi.mock("@petroglyph/core", async (importOriginal) => {
   // eslint-disable-next-line @typescript-eslint/consistent-type-imports
@@ -16,7 +17,7 @@ vi.mock("@petroglyph/core", async (importOriginal) => {
 });
 
 vi.mock("./db.js", () => ({
-  docClient: () => ({}),
+  docClient: () => ({ send: mockDbSend }),
 }));
 
 import { createApp } from "./app.js";
@@ -41,6 +42,8 @@ describe("/profiles", () => {
     resetKeyCache();
     mockListProfiles.mockResolvedValue([]);
     mockPutProfile.mockResolvedValue(undefined);
+    mockDbSend.mockReset();
+    mockDbSend.mockResolvedValue({});
   });
 
   afterEach(() => {
@@ -199,6 +202,30 @@ describe("/profiles", () => {
       expect(body.createdAt).toBeDefined();
       expect(body.updatedAt).toBeDefined();
     });
+
+    it.each(["", "   ", "/", "///", ".", "./"])(
+      "rejects the blank or root sourceFolderPath %j with a flat 400",
+      async (sourceFolderPath) => {
+        const token = await makeValidToken("user-42");
+
+        const res = await app.request("/profiles", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "My Profile",
+            sourceFolderPath,
+            destinationVaultPath: "/vault",
+          }),
+        });
+
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: "A source folder is required" });
+        expect(mockPutProfile).not.toHaveBeenCalled();
+      },
+    );
 
     it("stores a leading-slash source folder path without the leading slash", async () => {
       const token = await makeValidToken("user-42");

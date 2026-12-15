@@ -1,6 +1,11 @@
 import type { App } from "obsidian";
 import { Modal, Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+  isValidSourceFolderPath,
+  SOURCE_FOLDER_REQUIRED_MESSAGE,
+} from "@petroglyph/core/source-folder-path";
 import type { PetroglyphPlugin } from "./main.js";
+import { NO_PROFILES_NOTICE } from "./types.js";
 
 class ProfileModal extends Modal {
   private readonly onSubmit: (
@@ -42,11 +47,14 @@ class ProfileModal extends Modal {
       }),
     );
 
-    new Setting(contentEl).setName("Source folder path").addText((text) =>
-      text.setValue(sourceFolderPath).onChange((value) => {
-        sourceFolderPath = value;
-      }),
-    );
+    new Setting(contentEl)
+      .setName("Source folder path")
+      .setDesc("Required: a folder below the drive root, e.g. onyx/Notebooks")
+      .addText((text) =>
+        text.setValue(sourceFolderPath).onChange((value) => {
+          sourceFolderPath = value;
+        }),
+      );
 
     new Setting(contentEl).setName("Destination vault path").addText((text) =>
       text.setValue(destinationVaultPath).onChange((value) => {
@@ -60,6 +68,10 @@ class ProfileModal extends Modal {
           .setButtonText("Save")
           .setCta()
           .onClick(() => {
+            if (!isValidSourceFolderPath(sourceFolderPath)) {
+              new Notice(SOURCE_FOLDER_REQUIRED_MESSAGE);
+              return;
+            }
             this.close();
             this.onSubmit(name, sourceFolderPath, destinationVaultPath);
           }),
@@ -235,7 +247,7 @@ export class PetroglyphSettingTab extends PluginSettingTab {
       );
     const profiles = this.plugin.data.profiles ?? [];
     if (profiles.length === 0) {
-      containerEl.createEl("p", { text: "No profiles found." });
+      containerEl.createEl("p", { text: NO_PROFILES_NOTICE });
     } else {
       for (const profile of profiles) {
         const isActive = profile.profileId === this.plugin.data.activeProfileId;
