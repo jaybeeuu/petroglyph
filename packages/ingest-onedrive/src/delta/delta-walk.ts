@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { normalizeSourceFolderPath } from "@petroglyph/core";
+import { eTagSchema } from "@petroglyph/staging-contracts";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { DeltaStateStore } from "./delta-state-store.js";
 
@@ -54,7 +55,7 @@ const driveItemSchema = z
     name: z.string().min(1).optional(),
     // Top-level driveItem version property. Graph never returns it on the
     // `file` facet, so it must be read from here.
-    eTag: z.string().min(1).optional(),
+    eTag: eTagSchema.optional(),
     // Graph delta supplies `parentReference.path` for items inside the drive;
     // the drive-root folder omits it. A present parentReference without path
     // must not fail the whole page (the root folder is always present).

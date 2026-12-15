@@ -1,6 +1,6 @@
 import { Notice, Plugin } from "obsidian";
 import { z } from "zod";
-import { parseFilesFeed, resolveVaultRoot, vaultPathsFor } from "./feed.js";
+import { eTagSchema, parseFilesFeed, resolveVaultRoot, vaultPathsFor } from "./feed.js";
 import type { FeedEntry } from "./feed.js";
 import {
   LOG_PATH,
@@ -12,13 +12,14 @@ import {
   revealInOs,
 } from "./log.js";
 import { PetroglyphSettingTab } from "./settings.js";
-import type { PluginData, SyncProfile } from "./types.js";
+import type { FeedVersionMap, FeedVersions, PluginData, SyncProfile } from "./types.js";
 import { hasStringProp, isRecord } from "./validate.js";
 
 const DEFAULT_DATA: PluginData = {
   apiBaseUrl: "https://api.petroglyph.page",
   syncIntervalMinutes: 5,
   feedCursors: {},
+  feedEtags: {},
 };
 
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -191,6 +192,49 @@ function companionNote(entry: FeedEntry): string {
     "---",
     "",
   ].join("\n");
+}
+
+/**
+ * Records the version and vault path the vault now holds. An entry that carried
+ * no version records nothing, so that item is compared by its bytes on the next
+ * drain — an absent version must never be read back as "unchanged".
+ */
+function recordVersion(
+  seen: FeedVersionMap,
+  itemId: string,
+  eTag: string | undefined,
+  path: string,
+): void {
+  if (eTag !== undefined) seen[itemId] = { eTag, path };
+}
+
+const recordedFeedVersionSchema = z.object({
+  eTag: eTagSchema,
+  path: z.string().min(1),
+});
+
+const unknownRecordSchema = z.record(z.string(), z.unknown());
+
+/**
+ * The saved `{profileId: {itemId: {eTag, path}}}` map. The state is local and
+ * hand-editable, so each entry is validated with zod and a malformed entry is
+ * dropped instead of breaking the whole map.
+ */
+function parseFeedEtags(raw: unknown): FeedVersions {
+  const profiles = unknownRecordSchema.safeParse(raw);
+  if (!profiles.success) return {};
+  const versions: FeedVersions = {};
+  for (const [profileId, rawItems] of Object.entries(profiles.data)) {
+    const items = unknownRecordSchema.safeParse(rawItems);
+    if (!items.success) continue;
+    const byItem: FeedVersionMap = {};
+    for (const [itemId, rawVersion] of Object.entries(items.data)) {
+      const version = recordedFeedVersionSchema.safeParse(rawVersion);
+      if (version.success) byItem[itemId] = version.data;
+    }
+    if (Object.keys(byItem).length > 0) versions[profileId] = byItem;
+  }
+  return versions;
 }
 
 function decodeJwtExpiry(jwt: string): number {
@@ -425,9 +469,29 @@ export class PetroglyphPlugin extends Plugin {
 
     const headers = { Authorization: `Bearer ${jwt}` };
     let cursor = this._data.feedCursors?.[profileId];
+    // A drain that starts at the head re-reads every item the profile holds, so
+    // what it sees is the whole served set: pruning the recorded versions to it
+    // bounds the map and drops items that were deleted. A drain resumed mid-feed
+    // only adds what it sees and keeps the rest.
+    let startedAtHead = cursor === undefined;
+    const recordedEtags = this.feedEtagsFor(profileId);
+    const seenEtags: FeedVersionMap = {};
     let retriedRejectedCursor = false;
     let synced = 0;
     let failed = 0;
+
+    /**
+     * Saves this drain's progress: the versions it confirmed and, when it has
+     * one, its cursor. Only a completed head drain may prune the map to what it
+     * saw; a page that failed or an unfinished head walk keeps the previous map.
+     */
+    const saveProgress = async (nextCursor: string | undefined, prune: boolean): Promise<void> => {
+      const etags = prune ? seenEtags : { ...recordedEtags, ...seenEtags };
+      await this.saveFeedState(profileId, {
+        ...(nextCursor === undefined ? {} : { cursor: nextCursor }),
+        etags,
+      });
+    };
 
     for (let page = 0; ; page += 1) {
       if (page >= MAX_FEED_PAGES) return { ok: false, reason: "stalled", synced, failed };
@@ -446,8 +510,10 @@ export class PetroglyphPlugin extends Plugin {
 
       if (response.status === 400 && !retriedRejectedCursor) {
         retriedRejectedCursor = true;
-        await this.saveFeedCursor(profileId, undefined);
+        await this.saveFeedState(profileId, { etags: recordedEtags });
         cursor = undefined;
+        // The retry starts at the head, so its seen set is the whole profile.
+        startedAtHead = true;
         continue;
       }
       if (!response.ok) {
@@ -469,45 +535,107 @@ export class PetroglyphPlugin extends Plugin {
       this.logFeedPage(feed.files.length, feed.nextToken);
 
       for (const entry of feed.files) {
-        if ((await this.writeFeedEntry(entry, destination.root)) === "failed") failed += 1;
+        const outcome = await this.writeFeedEntry(entry, destination.root, {
+          recorded: recordedEtags,
+          seen: seenEtags,
+        });
+        if (outcome === "failed") failed += 1;
         else synced += 1;
       }
 
-      if (failed > 0) return { ok: false, reason: "files", synced, failed };
+      // A page whose files failed must not advance the cursor, but the versions it
+      // did confirm are kept, so those files are not downloaded again. The
+      // previous map is preserved: a head drain that failed part-way has not
+      // reached every item, so it must not drop the ones it never saw.
+      if (failed > 0) {
+        await saveProgress(cursor, false);
+        return { ok: false, reason: "files", synced, failed };
+      }
 
-      await this.saveFeedCursor(profileId, feed.nextToken ?? cursor);
-      if (feed.nextToken === null) return { ok: true, synced, failed };
-      cursor = feed.nextToken;
+      const nextToken = feed.nextToken;
+      await saveProgress(nextToken ?? cursor, startedAtHead && nextToken === null);
+      if (nextToken === null) return { ok: true, synced, failed };
+      cursor = nextToken;
     }
   }
 
-  /** Stores the profile's feed cursor; `undefined` forgets it. */
-  private async saveFeedCursor(profileId: string, cursor: string | undefined): Promise<void> {
+  /** The versions the vault holds for one profile, or an empty map. */
+  private feedEtagsFor(profileId: string): FeedVersionMap {
+    return this._data.feedEtags?.[profileId] ?? {};
+  }
+
+  /**
+   * Stores one profile's feed progress: its itemId cursor and the versions the
+   * vault holds. Both live in the same saved data, so Reset Plugin State (local)
+   * clears them together — a reset that kept the versions would skip every
+   * rewrite the re-enumeration was meant to make. An `undefined` cursor forgets
+   * the cursor; an empty version map forgets the versions.
+   */
+  private async saveFeedState(
+    profileId: string,
+    state: { cursor?: string; etags: FeedVersionMap },
+  ): Promise<void> {
     const cursors: { [key: string]: string } = {};
     for (const [key, value] of Object.entries(this._data.feedCursors ?? {})) {
       if (key !== profileId) cursors[key] = value;
     }
-    if (cursor !== undefined) cursors[profileId] = cursor;
-    this._data = { ...this._data, feedCursors: cursors };
+    if (state.cursor !== undefined) cursors[profileId] = state.cursor;
+
+    const etags: FeedVersions = {};
+    for (const [key, value] of Object.entries(this._data.feedEtags ?? {})) {
+      if (key !== profileId) etags[key] = value;
+    }
+    if (Object.keys(state.etags).length > 0) etags[profileId] = state.etags;
+
+    this._data = { ...this._data, feedCursors: cursors, feedEtags: etags };
     await this.savePluginData();
   }
 
   /**
-   * Writes one staged file into the vault, plus its companion note. An entry
-   * whose bytes already match the vault file is skipped, so a repeated poll
-   * does not churn the note's timestamps. An entry whose path would leave the
-   * vault is rejected before anything is downloaded or written, and a failed
-   * entry is reported, never thrown: one bad file must not abort the rest of
-   * the page.
+   * Writes one staged file into the vault, plus its companion note. An entry is
+   * skipped without a download only when the recorded eTag and vault path both
+   * match the entry served today and that file still exists; an entry whose
+   * bytes already match the vault file is skipped without a write, so neither a
+   * repeated poll nor a metadata-only change churns the file. An entry whose
+   * path would leave the vault is rejected before anything is downloaded or
+   * written, and a failed entry is reported, never thrown: one bad file must not
+   * abort the rest of the page.
    */
-  private async writeFeedEntry(entry: FeedEntry, root: string): Promise<"synced" | "failed"> {
+  private async writeFeedEntry(
+    entry: FeedEntry,
+    root: string,
+    versions: {
+      /** The version and path the vault received the last time this item was served. */
+      recorded: FeedVersionMap;
+      /** The versions this drain has confirmed, saved as the new local state. */
+      seen: FeedVersionMap;
+    },
+  ): Promise<"synced" | "failed"> {
     const mapping = vaultPathsFor(root, entry);
     if (!mapping.ok) {
       this.logVault("rejected: outside the vault", entry.relativePath);
       return "failed";
     }
     const paths = mapping.paths;
+    const eTag = entry.eTag;
+    const recorded = versions.recorded[entry.itemId];
     try {
+      // The version and path say "unchanged"; the bytes still say "rewrite". A
+      // matching recorded version and path skips the download only while the
+      // vault file still exists — a missing file must be fetched again whatever
+      // the version says, and a different vault path must be written too.
+      if (
+        eTag !== undefined &&
+        recorded !== undefined &&
+        recorded.eTag === eTag &&
+        recorded.path === paths.pdf &&
+        (await this.app.vault.adapter.exists(paths.pdf))
+      ) {
+        this.logVault("skipped unchanged version", paths.pdf);
+        recordVersion(versions.seen, entry.itemId, eTag, paths.pdf);
+        return "synced";
+      }
+
       const startedAt = Date.now();
       const response = await fetch(entry.s3PresignedUrl);
       this.logDownloadFailure(entry, startedAt, response);
@@ -522,6 +650,7 @@ export class PetroglyphPlugin extends Plugin {
 
       if (await this.isCurrentFile(paths.pdf, bytes)) {
         this.logVault("skipped identical", paths.pdf);
+        recordVersion(versions.seen, entry.itemId, eTag, paths.pdf);
         return "synced";
       }
 
@@ -530,6 +659,7 @@ export class PetroglyphPlugin extends Plugin {
       if (paths.markdown !== paths.pdf) {
         await this.app.vault.adapter.write(paths.markdown, companionNote(entry));
       }
+      recordVersion(versions.seen, entry.itemId, eTag, paths.pdf);
       return "synced";
     } catch (error) {
       this.logDownloadError(entry, error);
@@ -553,12 +683,20 @@ export class PetroglyphPlugin extends Plugin {
   }
 
   /**
-   * Reset plugin state: forget the feed cursor for the active profile only, so
-   * the next sync re-enumerates the feed from the head.
+   * Reset plugin state: forget the feed cursor AND the recorded versions for the
+   * active profile only, so the next sync re-enumerates the feed from the head
+   * and rewrites whatever the bytes say changed. Keeping the versions would make
+   * the reset skip every rewrite it exists to cause. The profile comes from the
+   * same resolver every drain writes under, so a user whose active profile is not
+   * "default" is reset too.
    */
   async resetPluginState(): Promise<void> {
-    if (this._data.feedCursors?.[DEFAULT_PROFILE_ID] !== undefined) {
-      await this.saveFeedCursor(DEFAULT_PROFILE_ID, undefined);
+    const profileId = this.resolveProfileId();
+    const hasRecordedState =
+      this._data.feedCursors?.[profileId] !== undefined ||
+      Object.keys(this._data.feedEtags?.[profileId] ?? {}).length > 0;
+    if (hasRecordedState) {
+      await this.saveFeedState(profileId, { etags: {} });
     }
     new Notice("Plugin state reset: local sync token cleared");
   }
@@ -591,7 +729,17 @@ export class PetroglyphPlugin extends Plugin {
   }
 
   /**
-   * Full reset: POST /sync/reset {scope: 'full'}; clear local token if resetToken in response.
+   * Full reset: POST /sync/reset {scope: 'full'} and, when the response confirms
+   * the server token was dropped, forget the active profile's cursor AND recorded
+   * versions, so the next sync re-enumerates and re-compares every file.
+   *
+   * The two scopes do NOT agree off the default profile. The server reset always
+   * targets its own default profile (`packages/api/src/sync-reset.ts`), while the
+   * local clear covers the profile every drain writes under, resolved by
+   * {@link resolveProfileId}. For a user on another profile the server therefore
+   * keeps that profile's delta token and records. Both halves are fail-safe — a
+   * local clear only costs a re-download — so this is a documented asymmetry, not
+   * a coupling. See petroglyph-drck for aligning the two scopes.
    */
   async fullReset(): Promise<void> {
     if (this._data.jwt === undefined) {
@@ -613,7 +761,7 @@ export class PetroglyphPlugin extends Plugin {
       }
       const body: unknown = await resp.json();
       if (isRecord(body) && body["resetToken"] === true) {
-        await this.saveFeedCursor(DEFAULT_PROFILE_ID, undefined);
+        await this.saveFeedState(this.resolveProfileId(), { etags: {} });
       }
       new Notice("Full reset complete");
     } catch {
@@ -971,6 +1119,9 @@ export class PetroglyphPlugin extends Plugin {
       if (isRecord(savedCursors)) {
         saved.feedCursors = savedCursors as { [key: string]: string };
       }
+      if (isRecord(raw["feedEtags"])) {
+        saved.feedEtags = parseFeedEtags(raw["feedEtags"]);
+      }
       if (hasStringProp(raw, "oneDriveStatus")) {
         saved.oneDriveStatus = raw.oneDriveStatus;
       }
@@ -1009,7 +1160,7 @@ export class PetroglyphPlugin extends Plugin {
         ...(activeProfileId !== undefined ? { activeProfileId } : {}),
       };
 
-      // Clean up cursors whose profile IDs no longer exist
+      // Clean up cursors and versions whose profile IDs no longer exist
       if (this._data.feedCursors !== undefined) {
         const profileIds = new Set(profiles.map((p) => p.profileId));
         const cleanedCursors: { [key: string]: string } = {};
@@ -1019,6 +1170,17 @@ export class PetroglyphPlugin extends Plugin {
           }
         }
         this._data = { ...this._data, feedCursors: cleanedCursors };
+      }
+
+      if (this._data.feedEtags !== undefined) {
+        const profileIds = new Set(profiles.map((p) => p.profileId));
+        const cleanedEtags: FeedVersions = {};
+        for (const [key, val] of Object.entries(this._data.feedEtags)) {
+          if (profileIds.has(key)) {
+            cleanedEtags[key] = val;
+          }
+        }
+        this._data = { ...this._data, feedEtags: cleanedEtags };
       }
 
       await this.savePluginData();

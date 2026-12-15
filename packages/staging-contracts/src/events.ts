@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { cloudEventSchema } from "@petroglyph/events";
+import { eTagSchema } from "./e-tag.js";
 
 export const stagedChangeTypeSchema = z.enum(["created", "updated"]);
 export const deletedChangeTypeSchema = z.literal("deleted");
@@ -26,8 +27,13 @@ export const fileStagedDataSchema = z
     relativePath: z.string().min(1),
     s3Key: z.string().min(1),
     mimeType: z.string().min(1),
-    /** The provider's content version, recorded on the change-log row. */
-    eTag: z.string().min(1).optional(),
+    /**
+     * The landed driveItem's version, carried from the delta page and recorded
+     * on the change-log row. OPTIONAL: the delta `$select` asks for it and the
+     * adapter sends it when present, but a page may omit it, and a reader must
+     * treat absence as "unknown version".
+     */
+    eTag: eTagSchema.optional(),
   })
   .strict();
 

@@ -175,6 +175,10 @@ paths:
                         createdAt:
                           type: string
                           minLength: 1
+                        eTag:
+                          type: string
+                          minLength: 1
+                          maxLength: 256
                       required:
                         - itemId
                         - name
@@ -335,6 +339,10 @@ paths:
                   createdAt:
                     type: string
                     minLength: 1
+                  eTag:
+                    type: string
+                    minLength: 1
+                    maxLength: 256
                 required:
                   - itemId
                   - name

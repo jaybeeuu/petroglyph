@@ -4,6 +4,7 @@ import type { App, PluginManifest } from "obsidian";
 import type { FeedEntry } from "./feed.js";
 import { readErrorMessage } from "./main.js";
 import type { PetroglyphPlugin } from "./main.js";
+import type { RecordedFeedVersion } from "./types.js";
 
 // Hoisted so the `obsidian` mock factory can use it: importing `main.js` for its
 // recheck delay evaluates that factory before any ordinary module-scope binding.
@@ -3372,5 +3373,475 @@ describe("diagnostics log", () => {
     const written = files[LOG_PATH] ?? "";
     expect(written).toContain("ERROR auth onedrive connect failed");
     expect(written).toContain("status=502");
+  });
+});
+
+describe("version reconciliation", () => {
+  const OLD_VERSION = '"{00000000-0000-0000-0000-000000000001},21"';
+  const NEW_VERSION = '"{00000000-0000-0000-0000-000000000001},22"';
+  const NOTE_PATH = "handwritten/note.pdf";
+  const OLD_BYTES = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  const NEW_BYTES = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x32]);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.stubGlobal("window", makeWindowStub());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function recordedVersion(eTag: string, path: string = NOTE_PATH): RecordedFeedVersion {
+    return { eTag, path };
+  }
+
+  function attachVault(plugin: PetroglyphPlugin, vault: VaultStub): void {
+    Object.assign(plugin.app, { vault });
+  }
+
+  function requestUrl(input: RequestInfo | URL): string {
+    if (typeof input === "string") return input;
+    return input instanceof URL ? input.toString() : input.url;
+  }
+
+  /** Answers `/files` with one page, and every other URL with PDF bytes. */
+  function feedThenBytes(options: {
+    files: FeedEntry[];
+    bytes: Uint8Array;
+    downloads: string[];
+  }): typeof fetch {
+    return (input) => {
+      const url = requestUrl(input);
+      if (url.includes("/files")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ files: options.files, nextToken: null })),
+        );
+      }
+      options.downloads.push(url);
+      return Promise.resolve(new Response(new Uint8Array(options.bytes)));
+    };
+  }
+
+  it("skips an item whose version and recorded path the vault already holds", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+    });
+    const vault = makeVaultStub();
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: OLD_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toEqual([]);
+    expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
+    expect(vault.adapter.write).not.toHaveBeenCalled();
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(OLD_VERSION),
+    });
+  });
+
+  it("writes an item the vault holds no version for, and records its version and path", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", oneDriveConnected: true });
+    const vault = makeVaultStub();
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: NEW_VERSION })],
+      bytes: NEW_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toEqual(["https://s3.example.com/file.pdf"]);
+    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(NEW_VERSION),
+    });
+  });
+
+  it("rewrites the vault file when the version changed and the bytes differ", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+    });
+    const vault = makeVaultStub();
+    vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: NEW_VERSION })],
+      bytes: NEW_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(NEW_VERSION),
+    });
+  });
+
+  it("does not rewrite when a changed version carries the same bytes, but records the version and path", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+    });
+    const vault = makeVaultStub();
+    vault.adapter.readBinary.mockResolvedValue(NEW_BYTES.buffer);
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: NEW_VERSION })],
+      bytes: NEW_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(NEW_VERSION),
+    });
+  });
+
+  it("downloads and byte-compares when the feed carries no version", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+    });
+    const vault = makeVaultStub();
+    vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({})],
+      bytes: OLD_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
+  });
+
+  it("downloads and writes when the recorded path differs from the path the entry resolves to", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: {
+        default: {
+          "item-1": recordedVersion(OLD_VERSION, "handwritten/old/note.pdf"),
+        },
+      },
+    });
+    const vault = makeVaultStub();
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: NEW_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(OLD_VERSION),
+    });
+  });
+
+  it("downloads and writes when the recorded path matches but the vault file is absent", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+    });
+    const vault = makeVaultStub();
+    vault.adapter.exists.mockResolvedValueOnce(false);
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: NEW_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(OLD_VERSION),
+    });
+  });
+
+  it("downloads and writes when the saved version entry is a legacy bare eTag", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": OLD_VERSION } },
+    });
+    expect(plugin.data.feedEtags?.["default"]).toBeUndefined();
+    const vault = makeVaultStub();
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: NEW_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(OLD_VERSION),
+    });
+  });
+
+  it("keeps valid version entries and drops malformed ones when loading saved state", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: {
+        default: {
+          "item-legacy": OLD_VERSION,
+          "item-corrupt": { eTag: OLD_VERSION },
+          "item-valid": recordedVersion(OLD_VERSION),
+        },
+      },
+    });
+
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-valid": recordedVersion(OLD_VERSION),
+    });
+  });
+
+  it("downloads and writes when the recorded version entry is corrupt", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": { eTag: OLD_VERSION } } },
+    });
+    const vault = makeVaultStub();
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: NEW_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
+  });
+
+  it("rewrites a re-uploaded item on a drain that starts again at the head", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-a": recordedVersion(OLD_VERSION) } },
+    });
+    const vault = makeVaultStub();
+    vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
+    attachVault(plugin, vault);
+    let version = OLD_VERSION;
+    global.fetch = (input) => {
+      const url = requestUrl(input);
+      if (url.includes("/files")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              files: [makeFeedEntry({ itemId: "item-a", eTag: version })],
+              nextToken: null,
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(new Response(new Uint8Array(NEW_BYTES)));
+    };
+
+    // First drain: the vault already holds item-a's version, so nothing is read.
+    await plugin.performSync();
+    expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
+
+    // Re-upload: same itemId, new version. The completed head drain stored no
+    // cursor, so the next drain starts at the head and is served the item again.
+    version = NEW_VERSION;
+    await plugin.performSync();
+
+    expect(vault.adapter.writeBinary).toHaveBeenCalledWith(NOTE_PATH, NEW_BYTES);
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-a": recordedVersion(NEW_VERSION),
+    });
+  });
+
+  it("keeps only the versions the completed drain was served", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: {
+        default: {
+          "item-1": recordedVersion(OLD_VERSION),
+          "item-gone": recordedVersion(OLD_VERSION),
+        },
+      },
+    });
+    const vault = makeVaultStub();
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: OLD_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(OLD_VERSION),
+    });
+  });
+
+  it("keeps previously recorded versions when a head page fails part-way", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: {
+        default: {
+          "item-1": recordedVersion(OLD_VERSION),
+          "item-later": recordedVersion(OLD_VERSION, "handwritten/later.pdf"),
+        },
+      },
+    });
+    const vault = makeVaultStub();
+    attachVault(plugin, vault);
+    global.fetch = (input) => {
+      const url = requestUrl(input);
+      if (url.includes("/files")) {
+        const afterCursor = new URL(url).searchParams.get("nextToken");
+        if (afterCursor === null) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                files: [makeFeedEntry({ itemId: "item-1", eTag: OLD_VERSION })],
+                nextToken: "seq-2",
+              }),
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              files: [makeFeedEntry({ itemId: "item-2", name: "fail.pdf", eTag: NEW_VERSION })],
+              nextToken: null,
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(new Response("failed", { status: 500 }));
+    };
+
+    await plugin.performSync();
+
+    expect(plugin.data.feedEtags?.["default"]).toEqual({
+      "item-1": recordedVersion(OLD_VERSION),
+      "item-later": recordedVersion(OLD_VERSION, "handwritten/later.pdf"),
+    });
+  });
+
+  it("forgets the recorded versions on Reset Plugin State, so the next drain compares bytes again", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      feedEtags: { default: { "item-1": recordedVersion(OLD_VERSION) } },
+    });
+    await plugin.resetPluginState();
+
+    expect(plugin.data.feedEtags?.["default"]).toBeUndefined();
+
+    const vault = makeVaultStub();
+    vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: OLD_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
+  });
+
+  it("forgets the active profile's cursor and versions on Reset Plugin State", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "p2",
+      feedCursors: { p1: "after-item-1", p2: "after-item-1" },
+      feedEtags: {
+        p1: { "item-1": recordedVersion(OLD_VERSION) },
+        p2: { "item-1": recordedVersion(OLD_VERSION) },
+      },
+    });
+
+    await plugin.resetPluginState();
+
+    expect(plugin.data.feedCursors?.["p2"]).toBeUndefined();
+    expect(plugin.data.feedEtags?.["p2"]).toBeUndefined();
+    expect(plugin.data.feedEtags?.["p1"]).toEqual({
+      "item-1": recordedVersion(OLD_VERSION),
+    });
+  });
+
+  it("re-compares bytes for a non-default profile on the drain after Reset Plugin State", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "p2",
+      feedEtags: { p2: { "item-1": recordedVersion(OLD_VERSION) } },
+    });
+    await plugin.resetPluginState();
+
+    const vault = makeVaultStub();
+    vault.adapter.readBinary.mockResolvedValue(OLD_BYTES.buffer);
+    attachVault(plugin, vault);
+    const downloads: string[] = [];
+    global.fetch = feedThenBytes({
+      files: [makeFeedEntry({ eTag: OLD_VERSION })],
+      bytes: OLD_BYTES,
+      downloads,
+    });
+
+    await plugin.performSync();
+
+    expect(downloads).toHaveLength(1);
+    expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
+    expect(plugin.data.feedEtags?.["p2"]?.["item-1"]).toEqual(recordedVersion(OLD_VERSION));
   });
 });

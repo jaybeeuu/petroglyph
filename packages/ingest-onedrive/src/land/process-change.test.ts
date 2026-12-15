@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type Mock } from "vitest";
+import type { CloudEvent } from "@petroglyph/events";
 import type { StagedObjectStore } from "@petroglyph/staging-contracts";
 import { processChange, type ProcessChangeDeps } from "./process-change.js";
 import type { GraphClient } from "../tokens/graph-client.js";
@@ -41,7 +42,7 @@ interface Harness {
   graph: GraphClient;
   request: ReturnType<typeof vi.fn>;
   put: ReturnType<typeof vi.fn>;
-  putIfAbsent: ReturnType<typeof vi.fn>;
+  putIfAbsent: Mock<(document: CloudEvent<unknown>) => Promise<boolean>>;
   log: ReturnType<typeof vi.fn>;
   run: (change: FileChangeEvent, emissionId?: string) => Promise<string>;
 }
@@ -54,7 +55,9 @@ function makeHarness(
   const graph: GraphClient = { request };
   const put = vi.fn().mockResolvedValue({});
   const store = { put } as unknown as StagedObjectStore;
-  const putIfAbsent = vi.fn<(document: unknown) => Promise<boolean>>().mockResolvedValue(true);
+  const putIfAbsent = vi
+    .fn<(document: CloudEvent<unknown>) => Promise<boolean>>()
+    .mockResolvedValue(true);
   const eventLog = { putIfAbsent };
   const log = vi.fn<(message: string) => void>();
   const deps: ProcessChangeDeps = {
@@ -110,6 +113,24 @@ describe("processChange", () => {
       s3Key: "staging/v1/p1/notes/a.pdf",
       mimeType: "application/pdf",
     });
+  });
+
+  it("carries the driveItem version onto the staged event", async () => {
+    const { putIfAbsent, run } = makeHarness();
+
+    await run({ ...created, eTag: '"{GUID},22"' });
+
+    const document = putIfAbsent.mock.calls[0]?.[0];
+    expect(document).toMatchObject({ data: { eTag: '"{GUID},22"' } });
+  });
+
+  it("emits no version key when the change carries none", async () => {
+    const { putIfAbsent, run } = makeHarness();
+
+    await run(created);
+
+    const document = putIfAbsent.mock.calls[0]?.[0];
+    expect(document).not.toHaveProperty("data.eTag");
   });
 
   it("pre-filter: claim and extension both non-pdf -> no download, no land, no event", async () => {

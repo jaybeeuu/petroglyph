@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { DynamoDBStagedIndexStore } from "./index-store-ddb.js";
+import { DynamoDBStagedIndexStore, type StagedIndexDocumentClient } from "./index-store-ddb.js";
 import type { StagedRecord } from "./record.js";
 
 function commandCall(
@@ -107,6 +107,22 @@ describe("DynamoDBStagedIndexStore", () => {
     await expect(store.listUnderPath("p1", "notes")).resolves.toMatchObject([
       { itemId: "item-1", subscriptionId: "p1" },
     ]);
+  });
+
+  it("reads back a record stored before the version field existed", async () => {
+    // A row written by a producer that never knew the field must not break the
+    // read: the version is optional, so the feed keeps serving the item.
+    const stored = previousReleaseRow();
+    const client: StagedIndexDocumentClient = {
+      send() {
+        return Promise.resolve({ Item: stored });
+      },
+    };
+    const store = new DynamoDBStagedIndexStore({ ...options, client });
+
+    const result = await store.get("p1", "item-1");
+    expect(result).toMatchObject({ itemId: "item-1", subscriptionId: "p1" });
+    expect(result).not.toHaveProperty("eTag");
   });
 
   it("removes a record idempotently", async () => {

@@ -48,6 +48,24 @@ describe("parseFilesFeed", () => {
   it("rejects a payload that is not a feed", () => {
     expect(parseFilesFeed(null)).toBeNull();
   });
+
+  it("accepts an entry carrying an eTag", () => {
+    const feed = parseFilesFeed({
+      files: [createFeedEntry({ eTag: '"{GUID},22"' })],
+      nextToken: null,
+    });
+
+    expect(feed?.files[0]?.eTag).toBe('"{GUID},22"');
+  });
+
+  it("rejects an entry whose eTag exceeds 256 characters", () => {
+    expect(
+      parseFilesFeed({
+        files: [createFeedEntry({ eTag: "x".repeat(257) })],
+        nextToken: null,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("vaultPathsFor", () => {
