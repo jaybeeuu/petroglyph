@@ -9,10 +9,9 @@ import {
   SQSClient,
   type Message,
 } from "@aws-sdk/client-sqs";
-import type { TokenRecord } from "@petroglyph/core";
+import { DynamoDBTokenStore, type TokenRecord } from "@petroglyph/core";
 import { DEDUPE_WINDOW_SECONDS, createScheduledSweep } from "./catch-up.js";
 import { deltaTriggerSchema, type DeltaTrigger } from "@petroglyph/contracts";
-import { DynamoDBTokenStore } from "./tokens/token-store-ddb.js";
 
 const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
@@ -110,7 +109,7 @@ describe("catch-up sweep against LocalStack DynamoDB + FIFO SQS", () => {
       }),
     );
 
-    vi.stubEnv("REFRESH_TOKENS_TABLE", tableName);
+    vi.stubEnv("TOKEN_VAULTS_TABLE", tableName);
     vi.stubEnv("DELTA_TRIGGER_QUEUE_URL", queueUrl);
 
     return {

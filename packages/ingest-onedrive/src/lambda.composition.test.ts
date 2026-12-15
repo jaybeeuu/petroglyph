@@ -171,7 +171,7 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     mockS3Send.mockReset().mockResolvedValue({});
     mockSqsSend.mockReset().mockResolvedValue({});
     mockFetch.mockReset();
-    vi.stubEnv("REFRESH_TOKENS_TABLE", TABLES.refreshTokens);
+    vi.stubEnv("TOKEN_VAULTS_TABLE", TABLES.refreshTokens);
     vi.stubEnv("SYNC_PROFILES_TABLE", TABLES.syncProfiles);
     vi.stubEnv("EVENT_LOG_TABLE", TABLES.eventLog);
     vi.stubEnv("DELTA_TOKENS_TABLE", TABLES.deltaTokens);
@@ -239,7 +239,7 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
   });
 
   it.each([
-    ["REFRESH_TOKENS_TABLE"],
+    ["TOKEN_VAULTS_TABLE"],
     ["SYNC_PROFILES_TABLE"],
     ["EVENT_LOG_TABLE"],
     ["DELTA_TOKENS_TABLE"],

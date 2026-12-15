@@ -178,17 +178,23 @@ resource "aws_iam_role_policy" "petroglyph_processor_policy" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid    = "DynamoDBFileRecordsAndTokens"
+        Sid    = "DynamoDBFileRecords"
         Effect = "Allow"
         Action = [
           "dynamodb:GetItem",
           "dynamodb:PutItem",
           "dynamodb:UpdateItem",
         ]
-        Resource = [
-          local.file_records_table_arn,
-          aws_dynamodb_table.refresh_tokens.arn,
+        Resource = local.file_records_table_arn
+      },
+      {
+        Sid    = "DynamoDBTokenVaultReadWrite"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:UpdateItem",
         ]
+        Resource = aws_dynamodb_table.token_vaults.arn
       },
       {
         Sid      = "S3PutObject"
@@ -197,13 +203,10 @@ resource "aws_iam_role_policy" "petroglyph_processor_policy" {
         Resource = "${local.staged_bucket_arn}/*"
       },
       {
-        Sid    = "SSMReadWriteOnedriveTokens"
-        Effect = "Allow"
-        Action = [
-          "ssm:GetParameter",
-          "ssm:PutParameter",
-        ]
-        Resource = "${local.ssm_parameter_arn_prefix}/onedrive/*"
+        Sid      = "SSMReadOnedriveClientSecret"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "${local.ssm_parameter_arn_prefix}/onedrive/client-secret"
       },
       {
         Sid    = "SQSReadIngestQueue"
@@ -323,8 +326,16 @@ resource "aws_iam_role_policy" "petroglyph_sync_worker_policy" {
           local.file_records_table_arn,
           aws_dynamodb_table.delta_tokens.arn,
           aws_dynamodb_table.sync_jobs.arn,
-          aws_dynamodb_table.refresh_tokens.arn,
         ]
+      },
+      {
+        Sid    = "DynamoDBTokenVaultReadWrite"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:UpdateItem",
+        ]
+        Resource = aws_dynamodb_table.token_vaults.arn
       },
       {
         Sid    = "SQSReadSyncJobsQueue"
@@ -343,13 +354,10 @@ resource "aws_iam_role_policy" "petroglyph_sync_worker_policy" {
         Resource = aws_sqs_queue.ingest.arn
       },
       {
-        Sid    = "SSMReadWriteOnedriveTokens"
-        Effect = "Allow"
-        Action = [
-          "ssm:GetParameter",
-          "ssm:PutParameter",
-        ]
-        Resource = "${local.ssm_parameter_arn_prefix}/onedrive/*"
+        Sid      = "SSMReadOnedriveClientSecret"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "${local.ssm_parameter_arn_prefix}/onedrive/client-secret"
       },
       {
         Sid    = "CloudWatchLogsWrite"
@@ -512,7 +520,7 @@ resource "aws_iam_role_policy" "petroglyph_adapter_onedrive_policy" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      # Per-table least privilege: the adapter's env points REFRESH_TOKENS_TABLE at
+      # Per-table least privilege: the adapter's env points TOKEN_VAULTS_TABLE at
       # token_vaults and DELTA_TOKENS_TABLE at delta_states, so the legacy
       # refresh_tokens/delta_tokens tables are not reachable from its code.
       {

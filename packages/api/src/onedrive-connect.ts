@@ -1,6 +1,7 @@
 import { markConnected, registerGraphSubscription } from "./onedrive-lifecycle.js";
 import { z } from "zod";
 import { DeleteCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { bridgeOnedriveCallback, connectOnedrive } from "@petroglyph/contracts/operations";
 import type { AppContext } from "./auth-middleware.js";
@@ -66,6 +67,29 @@ async function deleteStateItem(state: string): Promise<void> {
   );
 }
 
+/**
+ * Removes the legacy per-user OneDrive copy seeded before the vault existed.
+ * GitHub refresh tokens and OAuth state rows carry a `type` attribute; the old
+ * OneDrive row did not, so the condition cannot touch either of them.
+ */
+async function deleteLegacyOnedriveToken(userId: string): Promise<void> {
+  try {
+    await docClient().send(
+      new DeleteCommand({
+        TableName: refreshTokensTable(),
+        Key: { tokenHash: userId },
+        ConditionExpression: "attribute_not_exists(#type)",
+        ExpressionAttributeNames: { "#type": "type" },
+      }),
+    );
+  } catch (error) {
+    if (error instanceof ConditionalCheckFailedException) {
+      return;
+    }
+    throw error;
+  }
+}
+
 function decodeState(state: string): { stateHash: string; callbackUri: string | undefined } {
   const pipeIdx = state.indexOf("|");
   if (pipeIdx === -1) {
@@ -112,30 +136,6 @@ async function exchangeCodeForTokens(
   }
 
   return parseMicrosoftTokenResponse(await response.json());
-}
-
-async function storeTokensInDynamoDB(
-  userId: string,
-  accessToken: string,
-  refreshToken: string,
-  expiresIn: number,
-): Promise<void> {
-  const expirySeconds = Math.floor(Date.now() / 1000) + expiresIn;
-
-  await docClient().send(
-    new UpdateCommand({
-      TableName: refreshTokensTable(),
-      Key: { tokenHash: userId },
-      UpdateExpression:
-        "SET accessToken = :accessToken, refreshToken = :refreshToken, expirySeconds = :expirySeconds, updatedAt = :now",
-      ExpressionAttributeValues: {
-        ":accessToken": accessToken,
-        ":refreshToken": refreshToken,
-        ":expirySeconds": expirySeconds,
-        ":now": new Date().toISOString(),
-      },
-    }),
-  );
 }
 
 async function upsertSyncProfile(userId: string): Promise<void> {
@@ -252,13 +252,6 @@ export const connectOnedriveEndpoint = defineEndpoint(
     }
 
     console.info("[onedrive-connect] Microsoft token exchange succeeded", { userId });
-    await storeTokensInDynamoDB(
-      userId,
-      tokens.access_token,
-      tokens.refresh_token,
-      tokens.expires_in,
-    );
-    console.info("[onedrive-connect] Stored Microsoft tokens in DynamoDB", { userId });
     await writeInitialConnectionTokens(docClient(), {
       userId,
       accessToken: tokens.access_token,
@@ -266,6 +259,7 @@ export const connectOnedriveEndpoint = defineEndpoint(
       expiresInSeconds: tokens.expires_in,
     });
     console.info("[onedrive-connect] Seeded the connection token vault", { userId });
+    await deleteLegacyOnedriveToken(userId);
     await registerGraphSubscription(tokens.access_token, userId);
     await upsertSyncProfile(userId);
     console.info("[onedrive-connect] OneDrive profile updated", { userId });

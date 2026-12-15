@@ -92,7 +92,7 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
     await Promise.all(tokenEndpoints.splice(0).map(closeServer));
   });
 
-  it("writes the connection row into the token vault and the legacy refresh_tokens row", async () => {
+  it("writes the connection row into the token vault and leaves no legacy copy", async () => {
     const tokens: MicrosoftTokenBody = {
       access_token: "ms-access-token",
       refresh_token: "ms-refresh-token",
@@ -109,6 +109,19 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
           type: "onedrive_state",
           verifier: "code-verifier",
           ttl: Math.floor(Date.now() / 1000) + 600,
+        },
+      }),
+    );
+    // The legacy per-user OneDrive copy a pre-vault release left behind.
+    await vault.send(
+      new PutCommand({
+        TableName: REFRESH_TOKENS_TABLE,
+        Item: {
+          tokenHash: "user-42",
+          accessToken: "legacy-access-token",
+          refreshToken: "legacy-refresh-token",
+          expirySeconds: 1_000,
+          updatedAt: "2026-09-01T00:00:00.000Z",
         },
       }),
     );
@@ -149,12 +162,54 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
         Key: { tokenHash: "user-42" },
       }),
     );
-    expect(legacyRow.Item).toMatchObject({
-      accessToken: "ms-access-token",
-      refreshToken: "ms-refresh-token",
+    expect(legacyRow.Item).toBeUndefined();
+  }, 60_000);
+
+  it("leaves a GitHub-shaped refresh-token row untouched even when its key collides", async () => {
+    const tokenEndpoint = await startTokenEndpoint({
+      access_token: "ms-access-token",
+      refresh_token: "ms-refresh-token",
+      expires_in: 3600,
     });
-    expect(Number(legacyRow.Item?.["expirySeconds"])).toBeGreaterThanOrEqual(startedAt + 3600);
-    expect(Number(legacyRow.Item?.["expirySeconds"])).toBeLessThanOrEqual(finishedAt + 3600);
+    redirectMicrosoftFetch(tokenEndpoint.origin);
+
+    await vault.send(
+      new PutCommand({
+        TableName: REFRESH_TOKENS_TABLE,
+        Item: {
+          tokenHash: "state-github",
+          type: "onedrive_state",
+          verifier: "code-verifier",
+          ttl: Math.floor(Date.now() / 1000) + 600,
+        },
+      }),
+    );
+    const githubRow = {
+      tokenHash: "user-42",
+      type: "refresh_token",
+      userId: "user-42",
+      ttl: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
+      superseded: false,
+    };
+    await vault.send(new PutCommand({ TableName: REFRESH_TOKENS_TABLE, Item: githubRow }));
+
+    const response = await createApp().request("/onedrive/connect", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${await makeToken("user-42")}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ code: "ms-authorization-code", state: "state-github" }),
+    });
+
+    expect(response.status).toBe(200);
+    const stored = await vault.send(
+      new GetCommand({
+        TableName: REFRESH_TOKENS_TABLE,
+        Key: { tokenHash: "user-42" },
+      }),
+    );
+    expect(stored.Item).toEqual(githubRow);
   }, 60_000);
 
   async function makeToken(userId: string): Promise<string> {

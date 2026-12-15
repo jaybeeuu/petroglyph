@@ -5,7 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockS3Send = vi.hoisted(() => vi.fn());
 const mockDocSend = vi.hoisted(() => vi.fn());
+const mockSsmSend = vi.hoisted(() => vi.fn());
 const mockFetch = vi.hoisted(() => vi.fn());
+
+vi.mock("@aws-sdk/client-ssm", async (importOriginal) => {
+  const actual = await importOriginal();
+  return Object.assign({}, actual as object, {
+    SSMClient: class {
+      send = mockSsmSend;
+    },
+  });
+});
 
 vi.mock("@aws-sdk/client-s3", async (importOriginal) => {
   const actual = await importOriginal();
@@ -58,6 +68,8 @@ interface MockTokenRecord {
   accessToken: string;
   refreshToken: string;
   expirySeconds: number;
+  updatedAt: string;
+  reconnectRequired: boolean;
 }
 
 function makeTokenRecord(overrides: Partial<MockTokenRecord> = {}): MockTokenRecord {
@@ -65,15 +77,17 @@ function makeTokenRecord(overrides: Partial<MockTokenRecord> = {}): MockTokenRec
     accessToken: "existing-access-token",
     refreshToken: "existing-refresh-token",
     expirySeconds: Math.floor(Date.now() / 1000) + 60 * 60,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    reconnectRequired: false,
     ...overrides,
   };
 }
 
-function mockOneDriveParams(userId: string, record: MockTokenRecord): void {
+function mockVaultRecord(userId: string, record: MockTokenRecord): void {
   mockDocSend.mockImplementation((command: unknown) => {
     if (command instanceof GetCommand) {
-      const key = command.input.Key as { tokenHash: string };
-      if (key.tokenHash === userId) {
+      const key = command.input.Key as { userId: string; provider: string };
+      if (key.userId === userId && key.provider === "onedrive") {
         return Promise.resolve({ Item: record });
       }
       return Promise.resolve({});
@@ -86,6 +100,8 @@ describe("processor handler", () => {
   beforeEach(() => {
     mockS3Send.mockReset();
     mockDocSend.mockReset();
+    mockSsmSend.mockReset();
+    mockSsmSend.mockResolvedValue({ Parameter: { Value: "test-microsoft-client-secret" } });
     mockFetch.mockReset();
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -93,8 +109,9 @@ describe("processor handler", () => {
     vi.stubEnv("STAGED_PDFS_BUCKET", "petroglyph-staged-pdfs-staging");
     vi.stubEnv("STAGED_PDF_PREFIX", "handwritten");
     vi.stubEnv("FILE_RECORDS_TABLE", "petroglyph-file-records-staging");
-    vi.stubEnv("REFRESH_TOKENS_TABLE", "petroglyph-refresh_tokens-staging");
+    vi.stubEnv("TOKEN_VAULTS_TABLE", "petroglyph-token-vaults-staging");
     vi.stubEnv("MICROSOFT_CLIENT_ID", "test-microsoft-client-id");
+    vi.stubEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH", "/petroglyph/staging/onedrive/client-secret");
   });
 
   afterEach(() => {
@@ -103,7 +120,7 @@ describe("processor handler", () => {
   });
 
   it("downloads the PDF, uploads it to S3, and writes a staged file record", async () => {
-    mockOneDriveParams("default", makeTokenRecord());
+    mockVaultRecord("user-1", makeTokenRecord());
 
     mockFetch
       .mockResolvedValueOnce(
@@ -141,6 +158,7 @@ describe("processor handler", () => {
       makeEvent({
         fileId: "file-123",
         profileId: "default",
+        userId: "user-1",
         itemMetadata: {
           id: "file-123",
           odataType: "#Microsoft.Graph.DriveItem",
@@ -185,8 +203,8 @@ describe("processor handler", () => {
     expect(putCommands).toHaveLength(1);
 
     const [getCommand] = getCommands[0] as [GetCommand];
-    expect(getCommand.input.TableName).toBe("petroglyph-refresh_tokens-staging");
-    expect(getCommand.input.Key).toEqual({ tokenHash: "default" });
+    expect(getCommand.input.TableName).toBe("petroglyph-token-vaults-staging");
+    expect(getCommand.input.Key).toEqual({ userId: "user-1", provider: "onedrive" });
 
     const [putCommand] = putCommands[0] as [PutCommand];
     expect(putCommand.input.TableName).toBe("petroglyph-file-records-staging");
@@ -202,8 +220,8 @@ describe("processor handler", () => {
 
   it("refreshes an expired access token before fetching and downloading the PDF", async () => {
     const expiredTime = Math.floor(Date.now() / 1000) - 60;
-    mockOneDriveParams(
-      "default",
+    mockVaultRecord(
+      "user-1",
       makeTokenRecord({
         accessToken: "expired-access-token",
         refreshToken: "stale-refresh-token",
@@ -261,6 +279,7 @@ describe("processor handler", () => {
       makeEvent({
         fileId: "file-123",
         profileId: "default",
+        userId: "user-1",
         itemMetadata: {
           id: "file-123",
           odataType: "#Microsoft.Graph.DriveItem",
@@ -278,7 +297,7 @@ describe("processor handler", () => {
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
         },
-        body: "client_id=test-microsoft-client-id&grant_type=refresh_token&refresh_token=stale-refresh-token&scope=files.readwrite+offline_access",
+        body: "client_id=test-microsoft-client-id&client_secret=test-microsoft-client-secret&grant_type=refresh_token&refresh_token=stale-refresh-token&scope=files.readwrite+offline_access",
       },
     ]);
 
@@ -306,8 +325,8 @@ describe("processor handler", () => {
     expect(updateCommands).toHaveLength(1);
 
     const [updateCommand] = updateCommands[0];
-    expect(updateCommand.input.TableName).toBe("petroglyph-refresh_tokens-staging");
-    expect(updateCommand.input.Key).toEqual({ tokenHash: "default" });
+    expect(updateCommand.input.TableName).toBe("petroglyph-token-vaults-staging");
+    expect(updateCommand.input.Key).toEqual({ userId: "user-1", provider: "onedrive" });
     expect(updateCommand.input.ExpressionAttributeValues).toMatchObject({
       ":accessToken": "fresh-access-token",
       ":refreshToken": "fresh-refresh-token",
@@ -315,10 +334,42 @@ describe("processor handler", () => {
     expect(updateCommand.input.ExpressionAttributeValues?.[":expirySeconds"]).toEqual(
       expect.any(Number),
     );
+    expect(mockSsmSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: {
+          Name: "/petroglyph/staging/onedrive/client-secret",
+          WithDecryption: true,
+        },
+      }),
+    );
+  });
+
+  it("skips a legacy ingest message without userId instead of retrying it to the DLQ", async () => {
+    const result = await handler(
+      makeEvent({
+        fileId: "file-legacy",
+        profileId: "default",
+        itemMetadata: {
+          id: "file-legacy",
+          odataType: "#Microsoft.Graph.DriveItem",
+          name: "legacy.pdf",
+          resource: "me/drive/items/file-legacy",
+        },
+      }),
+    );
+
+    expect(result).toEqual({ batchItemFailures: [] });
+    expect(console.warn).toHaveBeenCalledWith(
+      "[processor] skipping legacy ingest message missing required field: userId",
+      { fileId: "file-legacy", profileId: "default" },
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockS3Send).not.toHaveBeenCalled();
+    expect(mockDocSend).not.toHaveBeenCalled();
   });
 
   it("skips non-PDF drive items without uploading or writing a file record", async () => {
-    mockOneDriveParams("default", makeTokenRecord());
+    mockVaultRecord("user-1", makeTokenRecord());
 
     mockFetch.mockResolvedValue(
       new Response(
@@ -346,6 +397,7 @@ describe("processor handler", () => {
       makeEvent({
         fileId: "file-123",
         profileId: "default",
+        userId: "user-1",
         itemMetadata: {
           id: "file-123",
           odataType: "#Microsoft.Graph.DriveItem",
@@ -363,7 +415,7 @@ describe("processor handler", () => {
   });
 
   it("returns a batch item failure when PDF download fails", async () => {
-    mockOneDriveParams("default", makeTokenRecord());
+    mockVaultRecord("user-1", makeTokenRecord());
 
     mockFetch
       .mockResolvedValueOnce(
@@ -398,6 +450,7 @@ describe("processor handler", () => {
       makeEvent({
         fileId: "file-123",
         profileId: "default",
+        userId: "user-1",
         itemMetadata: {
           id: "file-123",
           odataType: "#Microsoft.Graph.DriveItem",
@@ -413,5 +466,88 @@ describe("processor handler", () => {
     expect(mockS3Send).not.toHaveBeenCalled();
     const putCommands = mockDocSend.mock.calls.filter(([command]) => command instanceof PutCommand);
     expect(putCommands).toHaveLength(0);
+  });
+
+  it("fails the record when the connection requires reconnect", async () => {
+    mockVaultRecord("user-1", makeTokenRecord({ reconnectRequired: true }));
+
+    const result = await handler(
+      makeEvent({
+        fileId: "file-123",
+        profileId: "default",
+        userId: "user-1",
+        itemMetadata: {
+          id: "file-123",
+          odataType: "#Microsoft.Graph.DriveItem",
+          name: "notes.pdf",
+          resource: "me/drive/items/file-123",
+        },
+      }),
+    );
+
+    expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "message-123" }] });
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockS3Send).not.toHaveBeenCalled();
+  });
+
+  it("fails loudly when TOKEN_VAULTS_TABLE is unset", async () => {
+    vi.resetModules();
+    vi.stubEnv("TOKEN_VAULTS_TABLE", "");
+    mockVaultRecord("user-1", makeTokenRecord());
+    const { handler: freshHandler } = await import("./index.js");
+
+    const result = await freshHandler(
+      makeEvent({
+        fileId: "file-123",
+        profileId: "default",
+        userId: "user-1",
+        itemMetadata: {
+          id: "file-123",
+          odataType: "#Microsoft.Graph.DriveItem",
+          name: "notes.pdf",
+          resource: "me/drive/items/file-123",
+        },
+      }),
+    );
+
+    expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "message-123" }] });
+    expect(console.error).toHaveBeenCalledWith(
+      "[processor] failed to process record:",
+      expect.objectContaining({
+        message: "Missing required environment variable: TOKEN_VAULTS_TABLE",
+      }),
+    );
+  });
+
+  it("fails loudly when ONEDRIVE_CLIENT_SECRET_SSM_PATH is unset", async () => {
+    vi.resetModules();
+    vi.stubEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH", "");
+    mockVaultRecord(
+      "user-1",
+      makeTokenRecord({ expirySeconds: Math.floor(Date.now() / 1000) - 60 }),
+    );
+    const { handler: freshHandler } = await import("./index.js");
+
+    const result = await freshHandler(
+      makeEvent({
+        fileId: "file-123",
+        profileId: "default",
+        userId: "user-1",
+        itemMetadata: {
+          id: "file-123",
+          odataType: "#Microsoft.Graph.DriveItem",
+          name: "notes.pdf",
+          resource: "me/drive/items/file-123",
+        },
+      }),
+    );
+
+    expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "message-123" }] });
+    expect(console.error).toHaveBeenCalledWith(
+      "[processor] failed to process record:",
+      expect.objectContaining({
+        message: "Missing required environment variable: ONEDRIVE_CLIENT_SECRET_SSM_PATH",
+      }),
+    );
   });
 });

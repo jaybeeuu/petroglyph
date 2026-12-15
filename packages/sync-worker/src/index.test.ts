@@ -4,7 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDocSend = vi.hoisted(() => vi.fn());
 const mockSqsSend = vi.hoisted(() => vi.fn());
+const mockSsmSend = vi.hoisted(() => vi.fn());
 const mockFetch = vi.hoisted(() => vi.fn());
+
+vi.mock("@aws-sdk/client-ssm", async (importOriginal) => {
+  const actual = await importOriginal();
+  return Object.assign({}, actual as object, {
+    SSMClient: class {
+      send = mockSsmSend;
+    },
+  });
+});
 
 vi.mock("@aws-sdk/lib-dynamodb", async (importOriginal) => {
   const actual = await importOriginal();
@@ -60,33 +70,42 @@ interface MockTokenRecord {
   accessToken: string;
   refreshToken: string;
   expirySeconds: number;
+  updatedAt: string;
+  reconnectRequired: boolean;
 }
 
 function mockTokenRecord({
   accessToken = "onedrive-access-token",
   refreshToken = "onedrive-refresh-token",
   expirySeconds = Math.floor((Date.now() + 60 * 60 * 1000) / 1000),
+  updatedAt = "2026-01-01T00:00:00.000Z",
+  reconnectRequired = false,
 }: Partial<MockTokenRecord> = {}): MockTokenRecord {
-  return { accessToken, refreshToken, expirySeconds };
+  return { accessToken, refreshToken, expirySeconds, updatedAt, reconnectRequired };
 }
 
 describe("sync-worker handler", () => {
   beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.stubEnv("FILE_RECORDS_TABLE", "petroglyph-file-records-test");
     vi.stubEnv("DELTA_TOKENS_TABLE", "petroglyph-delta-tokens-test");
     vi.stubEnv("SYNC_JOBS_TABLE", "petroglyph-sync-jobs-test");
-    vi.stubEnv("REFRESH_TOKENS_TABLE", "petroglyph-refresh-tokens-test");
+    vi.stubEnv("TOKEN_VAULTS_TABLE", "petroglyph-token-vaults-test");
     vi.stubEnv(
       "INGEST_QUEUE_URL",
       "https://sqs.eu-west-2.amazonaws.com/123456789/petroglyph-ingest-test",
     );
     vi.stubEnv("MICROSOFT_CLIENT_ID", "test-client-id");
+    vi.stubEnv("ONEDRIVE_CLIENT_SECRET_SSM_PATH", "/petroglyph/test/onedrive/client-secret");
     mockDocSend.mockReset();
     mockSqsSend.mockReset();
+    mockSsmSend.mockReset();
+    mockSsmSend.mockResolvedValue({ Parameter: { Value: "test-client-secret" } });
     mockFetch.mockReset();
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
@@ -94,7 +113,7 @@ describe("sync-worker handler", () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -187,12 +206,52 @@ describe("sync-worker handler", () => {
     );
     expect(deltaTokenPut).toBeDefined();
   });
+  it("sends an ingest message carrying the keys the processor requires", async () => {
+    mockDocSend.mockImplementation((command: unknown) => {
+      if (command instanceof GetCommand) {
+        return Promise.resolve(
+          command.input.TableName === "petroglyph-token-vaults-test"
+            ? { Item: mockTokenRecord() }
+            : { Item: undefined },
+        );
+      }
+      return Promise.resolve({});
+    });
+    mockSqsSend.mockResolvedValue({});
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          value: [{ id: "pdf-1", name: "notes.pdf", file: { mimeType: "application/pdf" } }],
+          "@odata.deltaLink":
+            "https://graph.microsoft.com/v1.0/me/drive/root:/OnyxBoox:/delta?token=delta-token-1",
+        }),
+    });
+    await handler(
+      makeEvent({
+        jobId: "job-ingest-body",
+        profileId: "profile-456",
+        sourceFolderPath: "OnyxBoox",
+        userId: "user-42",
+      }),
+    );
+    const [ingestSend] = mockSqsSend.mock.calls[0] as [{ input: { MessageBody: string } }];
+    const body = JSON.parse(ingestSend.input.MessageBody) as { [key: string]: unknown };
+    // The processor's ingestQueueMessageSchema requires userId to resolve the
+    // connection's grant from the token vault.
+    expect(Object.keys(body).sort()).toEqual(["fileId", "itemMetadata", "profileId", "userId"]);
+    expect(body).toMatchObject({
+      fileId: "pdf-1",
+      profileId: "profile-456",
+      userId: "user-42",
+    });
+  });
 
   it("updates job status to failed when Graph API fails", async () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -246,15 +305,15 @@ describe("sync-worker handler", () => {
     );
   });
 
-  it("refreshes access token when it is about to expire", async () => {
+  it("refreshes an expired access token before walking the delta", async () => {
     const expiringToken = mockTokenRecord({
-      expirySeconds: Math.floor((Date.now() + 5 * 60 * 1000) / 1000),
+      expirySeconds: Math.floor(Date.now() / 1000) - 60,
     });
 
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: expiringToken });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -303,6 +362,17 @@ describe("sync-worker handler", () => {
       ([url]) => url === "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     );
     expect(refreshCall).toBeDefined();
+    const [, refreshOptions] = refreshCall as [string, RequestInit];
+    const sentParams = new URLSearchParams(refreshOptions.body as string);
+    expect(sentParams.get("client_secret")).toBe("test-client-secret");
+    expect(mockSsmSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: {
+          Name: "/petroglyph/test/onedrive/client-secret",
+          WithDecryption: true,
+        },
+      }),
+    );
 
     // Check that Graph API was called with fresh token
     const graphCall = mockFetch.mock.calls.find(
@@ -315,11 +385,59 @@ describe("sync-worker handler", () => {
     );
   });
 
+  it("marks the vault connection reconnect-required when Microsoft answers invalid_grant", async () => {
+    mockDocSend.mockImplementation((command: unknown) => {
+      if (command instanceof GetCommand) {
+        const tableName = command.input.TableName;
+        if (tableName === "petroglyph-token-vaults-test") {
+          return Promise.resolve({
+            Item: mockTokenRecord({ expirySeconds: Math.floor(Date.now() / 1000) - 60 }),
+          });
+        }
+        if (tableName === "petroglyph-delta-tokens-test") {
+          return Promise.resolve({ Item: undefined });
+        }
+      }
+      return Promise.resolve({});
+    });
+
+    mockSqsSend.mockResolvedValue({});
+
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
+    );
+
+    const result = await handler(
+      makeEvent({
+        jobId: "job-grant-invalid",
+        profileId: "profile-456",
+        sourceFolderPath: "OnyxBoox",
+        userId: "user-42",
+      }),
+    );
+
+    expect(result.batchItemFailures).toHaveLength(1);
+
+    const reconnectUpdates = mockDocSend.mock.calls.filter(
+      ([command]) =>
+        command instanceof UpdateCommand &&
+        command.input.TableName === "petroglyph-token-vaults-test" &&
+        command.input.ExpressionAttributeValues?.[":reconnectRequired"] === true,
+    ) as [[UpdateCommand]];
+    expect(reconnectUpdates).toHaveLength(1);
+
+    const [reconnectCommand] = reconnectUpdates[0];
+    expect(reconnectCommand.input.Key).toEqual({ userId: "user-42", provider: "onedrive" });
+    expect(reconnectCommand.input.ExpressionAttributeValues?.[":refreshToken"]).toBe(
+      "onedrive-refresh-token",
+    );
+  });
+
   it("continues from existing delta token", async () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -416,7 +534,7 @@ describe("sync-worker handler", () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -501,7 +619,7 @@ describe("sync-worker handler", () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -601,7 +719,7 @@ describe("sync-worker handler", () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -650,7 +768,7 @@ describe("sync-worker handler", () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -704,7 +822,7 @@ describe("sync-worker handler", () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -758,7 +876,7 @@ describe("sync-worker handler", () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {
         const tableName = command.input.TableName;
-        if (tableName === "petroglyph-refresh-tokens-test") {
+        if (tableName === "petroglyph-token-vaults-test") {
           return Promise.resolve({ Item: mockTokenRecord() });
         }
         if (tableName === "petroglyph-delta-tokens-test") {
@@ -801,5 +919,29 @@ describe("sync-worker handler", () => {
     const failedTtlSeconds = failureCommand.input.ExpressionAttributeValues[":expiresAt"];
     expect(failedTtlSeconds).toBeGreaterThanOrEqual(before + 90 * 24 * 60 * 60 - 1);
     expect(failedTtlSeconds).toBeLessThanOrEqual(after + 90 * 24 * 60 * 60 + 1);
+  });
+
+  it("fails loudly when TOKEN_VAULTS_TABLE is unset", async () => {
+    vi.resetModules();
+    vi.stubEnv("TOKEN_VAULTS_TABLE", "");
+    mockDocSend.mockResolvedValue({});
+    const { handler: freshHandler } = await import("./index.js");
+
+    const result = await freshHandler(
+      makeEvent({
+        jobId: "job-no-vaults-table",
+        profileId: "profile-456",
+        sourceFolderPath: "OnyxBoox",
+        userId: "user-42",
+      }),
+    );
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "message-123" }]);
+    expect(console.error).toHaveBeenCalledWith(
+      "[sync-worker] failed to process record:",
+      expect.objectContaining({
+        message: "Missing required environment variable: TOKEN_VAULTS_TABLE",
+      }),
+    );
   });
 });

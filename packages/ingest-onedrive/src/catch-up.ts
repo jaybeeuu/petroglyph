@@ -2,7 +2,7 @@ import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { createDeltaTriggerSend, type DeltaTrigger } from "@petroglyph/contracts";
-import { DynamoDBTokenStore } from "./tokens/token-store-ddb.js";
+import { DynamoDBTokenStore } from "@petroglyph/core";
 
 /**
  * SQS keeps a deduplication id for five minutes from the send, and no longer.
@@ -93,7 +93,7 @@ export function createScheduledSweep(now: () => number): () => Promise<void> {
   const queueUrl = requiredEnv("DELTA_TRIGGER_QUEUE_URL");
   const tokenStore = new DynamoDBTokenStore({
     client: docClient,
-    tableName: requiredEnv("REFRESH_TOKENS_TABLE"),
+    tableName: requiredEnv("TOKEN_VAULTS_TABLE"),
   });
 
   return createCatchUpHandler({

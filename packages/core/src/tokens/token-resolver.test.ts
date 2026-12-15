@@ -70,7 +70,10 @@ class InMemoryTokenStore implements TokenStore {
       return Promise.resolve(true);
     }
     const current = this.records.get(key);
-    if (current?.updatedAt !== expected.updatedAt) {
+    if (
+      current?.updatedAt !== expected.updatedAt ||
+      current.refreshToken !== expected.refreshToken
+    ) {
       return Promise.resolve(false);
     }
     this.records.set(key, record);
@@ -134,6 +137,36 @@ describe("OAuthTokenResolver", () => {
     const stored = store.records.get("github|12345:onedrive");
     expect(stored?.reconnectRequired).toBe(true);
     expect(stored?.accessToken).toBe("access-stale"); // old fields kept
+  });
+
+  it("grant-invalid on a row another process already rotated adopts the winner token", async () => {
+    const rotated = makeTokenRecord({
+      accessToken: "winner-access-token",
+      refreshToken: "winner-refresh-token",
+      expirySeconds: 200 + 3600,
+      updatedAt: "2026-09-01T00:00:01.000Z",
+    });
+    const store = new InMemoryTokenStore({
+      records: new Map([
+        [
+          "github|12345:onedrive",
+          makeTokenRecord({ expirySeconds: 100, refreshToken: "old-refresh" }),
+        ],
+      ]),
+    });
+    const requestTokens = vi.fn().mockImplementation(() => {
+      // The other process rotates the row while this request is in flight.
+      store.records.set("github|12345:onedrive", rotated);
+      return Promise.resolve({ kind: "grant-invalid" as const });
+    });
+    const resolver = new OAuthTokenResolver({ store, now: () => 200, requestTokens });
+
+    const outcome = await resolver.resolveAccessToken(CONNECTION.userId, CONNECTION.provider);
+
+    expect(outcome).toEqual({ kind: "success", accessToken: "winner-access-token" });
+    const stored = store.records.get("github|12345:onedrive");
+    expect(stored).toEqual(rotated);
+    expect(stored?.reconnectRequired).toBe(false);
   });
 
   it("fast-fails a record already marked reconnectRequired with zero MS calls", async () => {

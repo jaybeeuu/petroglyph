@@ -68,9 +68,14 @@ export class OAuthTokenResolver implements TokenResolver {
     }
     const pending = this.#resolveOnce(userId, provider, resolveOptions);
     this.#inFlight.set(key, pending);
-    void pending.finally(() => {
-      this.#inFlight.delete(key);
-    });
+    void pending.then(
+      () => {
+        this.#inFlight.delete(key);
+      },
+      () => {
+        this.#inFlight.delete(key);
+      },
+    );
     return pending;
   }
 
@@ -92,8 +97,21 @@ export class OAuthTokenResolver implements TokenResolver {
 
     const outcome = await this.#requestTokens(record.refreshToken);
     if (outcome.kind === "grant-invalid") {
-      await this.#persistReconnectRequired(userId, provider, record);
-      return { kind: "reconnect-required" };
+      const persisted = await this.#persistReconnectRequired(userId, provider, record);
+      if (persisted) {
+        return { kind: "reconnect-required" };
+      }
+      // The write lost the race: another process may have rotated the row while
+      // we presented the old grant. Adopt the winner's token when the row moved.
+      const winner = await this.#store.read(userId, provider);
+      if (
+        winner === null ||
+        winner.reconnectRequired ||
+        winner.refreshToken === record.refreshToken
+      ) {
+        return { kind: "reconnect-required" };
+      }
+      return { kind: "success", accessToken: winner.accessToken };
     }
 
     const rotated: TokenRecord = {
@@ -121,7 +139,7 @@ export class OAuthTokenResolver implements TokenResolver {
     userId: string,
     provider: string,
     record: TokenRecord,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const written = await this.#store.write(
       userId,
       provider,
@@ -134,5 +152,6 @@ export class OAuthTokenResolver implements TokenResolver {
         `[token-resolver] connection ${userId}@${provider} entered reconnect-required (grant invalid)`,
       );
     }
+    return written;
   }
 }

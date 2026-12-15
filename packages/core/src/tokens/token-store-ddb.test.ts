@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { DynamoDBTokenStore } from "./token-store-ddb.js";
-import type { TokenRecord } from "@petroglyph/core";
+import { DynamoDBTokenStore, type TokenStoreDocumentClient } from "./token-store-ddb.js";
+import type { TokenRecord } from "./token-store.js";
 
 const record: TokenRecord = {
   accessToken: "access-1",
@@ -23,7 +22,7 @@ describe("DynamoDBTokenStore", () => {
 
   it("reads a record keyed by the composite (userId, provider) key", async () => {
     const send = vi.fn().mockResolvedValue({ Item: record });
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const client: TokenStoreDocumentClient = { send };
     const store = new DynamoDBTokenStore({ ...options, client });
 
     const result = await store.read("github|12345", "onedrive");
@@ -37,7 +36,7 @@ describe("DynamoDBTokenStore", () => {
 
   it("returns null when no record exists for the connection", async () => {
     const send = vi.fn().mockResolvedValue({});
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const client: TokenStoreDocumentClient = { send };
     const store = new DynamoDBTokenStore({ ...options, client });
 
     await expect(store.read("github|12345", "onedrive")).resolves.toBeNull();
@@ -47,7 +46,7 @@ describe("DynamoDBTokenStore", () => {
     const send = vi.fn().mockResolvedValue({
       Item: { accessToken: "access-1", provider: "onedrive" /* missing fields */ },
     });
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const client: TokenStoreDocumentClient = { send };
     const store = new DynamoDBTokenStore({ ...options, client });
 
     await expect(store.read("github|12345", "onedrive")).rejects.toThrow();
@@ -55,7 +54,7 @@ describe("DynamoDBTokenStore", () => {
 
   it("blind write (bootstrap) puts the full record without a condition", async () => {
     const send = vi.fn().mockResolvedValue({});
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const client: TokenStoreDocumentClient = { send };
     const store = new DynamoDBTokenStore({ ...options, client });
 
     const written = await store.write("github|12345", "onedrive", record, undefined);
@@ -71,7 +70,7 @@ describe("DynamoDBTokenStore", () => {
       name: "ConditionalCheckFailedException",
     });
     const send = vi.fn().mockRejectedValue(conditionalFailure);
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const client: TokenStoreDocumentClient = { send };
     const store = new DynamoDBTokenStore({ ...options, client });
 
     const written = await store.write("github|12345", "onedrive", record, record);
@@ -85,15 +84,17 @@ describe("DynamoDBTokenStore", () => {
     expect(input.UpdateExpression).toContain("SET");
     expect(input.ConditionExpression).toContain("updatedAt");
     expect(input.ConditionExpression).toContain("expirySeconds");
+    expect(input.ConditionExpression).toContain("refreshToken");
     expect(input.ExpressionAttributeValues).toMatchObject({
       ":expectedUpdatedAt": record.updatedAt,
       ":expectedExpirySeconds": record.expirySeconds,
+      ":expectedRefreshToken": record.refreshToken,
     });
   });
 
   it("CAS write succeeds when the condition holds", async () => {
     const send = vi.fn().mockResolvedValue({});
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const client: TokenStoreDocumentClient = { send };
     const store = new DynamoDBTokenStore({ ...options, client });
 
     const written = await store.write("github|12345", "onedrive", record, record);
@@ -103,7 +104,7 @@ describe("DynamoDBTokenStore", () => {
 
   it("rethrows non-condition failures", async () => {
     const send = vi.fn().mockRejectedValue(new Error("ProvisionedThroughputExceeded"));
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const client: TokenStoreDocumentClient = { send };
     const store = new DynamoDBTokenStore({ ...options, client });
 
     await expect(store.write("github|12345", "onedrive", record, record)).rejects.toThrow();
@@ -117,7 +118,7 @@ describe("DynamoDBTokenStore", () => {
           { userId: "github|2", provider: "onedrive", reconnectRequired: true },
         ],
       });
-      const client = { send } as unknown as DynamoDBDocumentClient;
+      const client: TokenStoreDocumentClient = { send };
       const store = new DynamoDBTokenStore({ ...options, client });
 
       const connections = await store.list();
@@ -141,7 +142,7 @@ describe("DynamoDBTokenStore", () => {
         .mockResolvedValueOnce({
           Items: [{ userId: "github|2", provider: "onedrive", reconnectRequired: false }],
         });
-      const client = { send } as unknown as DynamoDBDocumentClient;
+      const client: TokenStoreDocumentClient = { send };
       const store = new DynamoDBTokenStore({ ...options, client });
 
       const connections = await store.list();
@@ -159,7 +160,7 @@ describe("DynamoDBTokenStore", () => {
           { userId: "github|2", provider: "onedrive" },
         ],
       });
-      const client = { send } as unknown as DynamoDBDocumentClient;
+      const client: TokenStoreDocumentClient = { send };
       const store = new DynamoDBTokenStore({ ...options, client, log: vi.fn() });
 
       const connections = await store.list();
@@ -173,7 +174,7 @@ describe("DynamoDBTokenStore", () => {
       const send = vi.fn().mockResolvedValue({
         Items: [{ userId: "github|2", provider: "onedrive", reconnectRequired: null }],
       });
-      const client = { send } as unknown as DynamoDBDocumentClient;
+      const client: TokenStoreDocumentClient = { send };
       const log = vi.fn();
       const store = new DynamoDBTokenStore({ ...options, client, log });
 
@@ -189,7 +190,7 @@ describe("DynamoDBTokenStore", () => {
           { accessToken: "orphaned" },
         ],
       });
-      const client = { send } as unknown as DynamoDBDocumentClient;
+      const client: TokenStoreDocumentClient = { send };
       const log = vi.fn();
       const store = new DynamoDBTokenStore({ ...options, client, log });
 
@@ -201,7 +202,7 @@ describe("DynamoDBTokenStore", () => {
 
     it("is empty when the table holds no connection", async () => {
       const send = vi.fn().mockResolvedValue({});
-      const client = { send } as unknown as DynamoDBDocumentClient;
+      const client: TokenStoreDocumentClient = { send };
       const store = new DynamoDBTokenStore({ ...options, client });
 
       await expect(store.list()).resolves.toEqual([]);

@@ -74,7 +74,7 @@ export interface StagedChangeLog {
 
 /**
  * The sync unit a change belongs to. Under Option 1 a profile IS its own sync
- * unit, so until the subscription registry lands (petroglyph-y5bm.2) its
+ * unit, so until the subscription registry lands (petroglyph-y5bm.3) its
  * subscription id is its profile id. The adapter fills the field as soon as the
  * registry can name a shared root, which flips the unit without a schema
  * change — this function is the one place that decision lives.
