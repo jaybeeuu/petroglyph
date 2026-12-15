@@ -312,20 +312,25 @@ else
   success "Deploy role created"
 fi
 
-# NOTE: LambdaProjectFunctions and ProjectQueues name every function/queue ARN
-# explicitly, matching DynamoDbProjectTables. LambdaEventSourceMappings scopes
-# to the mapping ARNs, but lambda:CreateEventSourceMapping and
-# lambda:ListEventSourceMappings do not support resource-level permissions, so
-# they need "Resource": "*". Only CreateEventSourceMapping and
-# ListEventSourceMappings are non-scopable; GetEventSourceMapping and the other
-# mapping actions are scoped. This exception is justified in docs/ops.md.
+# NOTE: the workload statements (DynamoDB tables, Lambda functions, SQS
+# queues) grant on environment-scoped wildcards -- table/petroglyph-*-<env>,
+# function:petroglyph-*-<env>, queue petroglyph-*-<env>(.fifo) -- so a new
+# table, function or queue needs no bootstrap run and no policy edit here. The
+# policy is already per environment, so the wildcard cannot reach the other
+# environment or the bootstrap resources; petroglyph-terraform-locks stays
+# explicit because its name carries no environment. A new *kind* of resource
+# or a new AWS service still extends this document.
+#
+# LambdaEventSourceMappings scopes to the mapping ARNs, but
+# lambda:CreateEventSourceMapping and lambda:ListEventSourceMappings do not
+# support resource-level permissions, so they need "Resource": "*". Only those
+# two are non-scopable; GetEventSourceMapping and the other mapping actions are
+# scoped. This exception is justified in docs/ops.md.
 #
 # The statements are authored once, then split into two managed policies below
 # because IAM rejects a managed policy document over 6144 characters. The
-# workload statements (DynamoDB tables, Lambda functions, SQS queues and their
-# event-source mappings) move to <name>-workloads; everything else stays on
-# <name>. Keeping every project ARN explicit is the guardrail in docs/ops.md,
-# so the fix is a split, not a wildcard.
+# workload statements move to <name>-workloads; everything else stays on
+# <name>.
 POLICY_DOC_ALL=$(cat << EOF
 {
   "Version": "2012-10-17",
@@ -412,19 +417,9 @@ POLICY_DOC_ALL=$(cat << EOF
         "dynamodb:UpdateTimeToLive"
       ],
       "Resource": [
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-terraform-locks",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-users-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-refresh-tokens-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-sync-profiles-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-file-records-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-delta-tokens-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-sync-jobs-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-event-log-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-staged-records-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-staged-changes-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-token-vaults-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-delta-states-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-graph-subscriptions-${DEPLOY_ENVIRONMENT}"
+        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-*-${DEPLOY_ENVIRONMENT}",
+        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-*-${DEPLOY_ENVIRONMENT}/index/*",
+        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-terraform-locks"
       ]
     },
     {
@@ -456,19 +451,7 @@ POLICY_DOC_ALL=$(cat << EOF
         "lambda:UntagResource",
         "lambda:ListTags"
       ],
-      "Resource": [
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-adapter-catch-up-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-adapter-onedrive-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-api-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-graph-stub-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-ingest-onedrive-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-processor-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-staging-delivery-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-staging-dispatch-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-staging-forwarder-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-sync-relay-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-sync-worker-${DEPLOY_ENVIRONMENT}"
-      ]
+      "Resource": "arn:aws:lambda:eu-west-2:${ACCOUNT_ID}:function:petroglyph-*-${DEPLOY_ENVIRONMENT}"
     },
     {
       "Sid": "LambdaEventSourceMappingUnscopable",
@@ -569,14 +552,8 @@ POLICY_DOC_ALL=$(cat << EOF
         "sqs:ListQueueTags"
       ],
       "Resource": [
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-delta-trigger-dlq-${DEPLOY_ENVIRONMENT}.fifo",
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-delta-trigger-${DEPLOY_ENVIRONMENT}.fifo",
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-ingest-dlq-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-ingest-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-staged-events-dlq-${DEPLOY_ENVIRONMENT}.fifo",
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-staged-events-${DEPLOY_ENVIRONMENT}.fifo",
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-sync-jobs-dlq-${DEPLOY_ENVIRONMENT}",
-        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-sync-jobs-${DEPLOY_ENVIRONMENT}"
+        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-*-${DEPLOY_ENVIRONMENT}",
+        "arn:aws:sqs:eu-west-2:${ACCOUNT_ID}:petroglyph-*-${DEPLOY_ENVIRONMENT}.fifo"
       ]
     },
     {
