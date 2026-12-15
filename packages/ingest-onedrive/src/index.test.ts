@@ -159,7 +159,7 @@ describe("ingest-onedrive handler", () => {
     expect(mockSqsSend).not.toHaveBeenCalled();
 
     const [rejectionMessage, rejectionContext] = consoleErrorSpy.mock.calls[0] ?? [];
-    expect(rejectionMessage).toContain("schema mismatch");
+    expect(rejectionMessage).toMatch(/^ERROR .*schema mismatch/);
     expect(rejectionContext).toMatchObject({
       reason: "schema-mismatch",
       issues: [{ path: "value.0.resourceData.id" }],
@@ -177,7 +177,7 @@ describe("ingest-onedrive handler", () => {
       body: JSON.stringify({ error: "Invalid notification payload" }),
     });
     expect(consoleErrorSpy).toHaveBeenCalledWith(
-      expect.stringContaining("invalid JSON"),
+      expect.stringMatching(/^ERROR .*invalid JSON/),
       expect.objectContaining({ reason: "invalid-json" }),
     );
   });

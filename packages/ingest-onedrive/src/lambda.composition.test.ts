@@ -1,5 +1,5 @@
 import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import type { SyncProfile } from "@petroglyph/core";
+import type { Logger, SyncProfile } from "@petroglyph/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockSsmSend = vi.hoisted(() => vi.fn());
@@ -72,6 +72,18 @@ const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n1 0 obj");
 
 interface DynamoCommand {
   input: { TableName?: string };
+}
+
+function createLoggerStub(): Logger & {
+  info: ReturnType<typeof vi.fn<(message: string) => void>>;
+  warn: ReturnType<typeof vi.fn<(message: string) => void>>;
+  error: ReturnType<typeof vi.fn<(message: string) => void>>;
+} {
+  return {
+    info: vi.fn<(message: string) => void>(),
+    warn: vi.fn<(message: string) => void>(),
+    error: vi.fn<(message: string) => void>(),
+  };
 }
 
 function makeTokenRecord(): {
@@ -313,5 +325,39 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     // cannot race the walk it continues.
     expect(sent.input.MessageGroupId).toBe("user-1:onedrive");
     expect(sent.input.MessageDeduplicationId).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("passes the logger into the composed runner, so a deferred walk logs WARN and no ERROR", async () => {
+    wireDynamo([makeProfile()]);
+    const pages = DEFAULT_PAGE_BUDGET + 1;
+    mockFetch.mockImplementation((url: string) => {
+      if (url.includes("/content")) {
+        return Promise.resolve(new Response(PDF_BYTES, { status: 200 }));
+      }
+      const pageNumber = Number(/token=page-(\d+)/.exec(url)?.[1] ?? "1");
+      const items = [fileItem(`file-${pageNumber}`, "notes")];
+      const body =
+        pageNumber === pages
+          ? { value: items, "@odata.deltaLink": DONE_PAGE }
+          : { value: items, "@odata.nextLink": deltaPageLink(pageNumber + 1) };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    });
+    const log = createLoggerStub();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    try {
+      const result = await buildDeltaRunner({ log })(CONNECTION);
+
+      expect(result).toMatchObject({
+        outcome: "completed",
+        pagesCompleted: DEFAULT_PAGE_BUDGET,
+      });
+      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("delta walk deferred"));
+      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("continuation enqueued"));
+      expect(log.error).not.toHaveBeenCalled();
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

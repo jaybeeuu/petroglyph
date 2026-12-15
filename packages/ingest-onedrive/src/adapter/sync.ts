@@ -1,3 +1,4 @@
+import { consoleLogger, type Logger } from "@petroglyph/core";
 import type { EventLogWriter } from "@petroglyph/events";
 import type { StagedObjectStore } from "@petroglyph/staging-contracts";
 import type { DeltaStateStore } from "../delta/delta-state-store.js";
@@ -8,7 +9,6 @@ import {
   walkDelta,
 } from "../delta/delta-walk.js";
 import type { GraphClient } from "../tokens/graph-client.js";
-import { consoleLogger, type Logger } from "../log.js";
 import { processChange } from "../land/process-change.js";
 
 export interface DeltaSyncResult {

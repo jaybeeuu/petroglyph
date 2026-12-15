@@ -1,6 +1,6 @@
+import { consoleLogger, type Logger } from "@petroglyph/core";
 import type { EventLogWriter } from "@petroglyph/events";
 import { detectType, type StagedObjectStore } from "@petroglyph/staging-contracts";
-import { consoleLogger, type Logger } from "../log.js";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
 import { fetchItemContent } from "./fetch.js";
@@ -43,10 +43,10 @@ export interface ProcessChangeDeps {
  *   "deduped": the write did not happen, so callers must not count it as
  *   landed/deleted.
  *
- * Two of the three lines below report a change that did not land and that the
- * next walk re-evaluates, so they log at WARN: worth counting, not worth paging
- * on. The third is a fault, not an outcome — bytes that match no known type are
- * data the adapter cannot land — so it logs at ERROR.
+ * A change that does not land logs at ERROR, even when a later walk re-evaluates
+ * it: the walk advances its cursor past the item, so a missing name or a content
+ * 404 would otherwise leave no ERROR line for a file that never landed. Healthy
+ * outcomes stay off ERROR: a deferred walk is WARN and a completed walk is INFO.
  */
 export async function processChange(
   change: FileChangeEvent,
@@ -66,7 +66,7 @@ export async function processChange(
   if (name === undefined) {
     // No name, no staging key and no event name — nothing landable this walk.
     // Absence is handled, never substituted (petroglyph-j1gn.24).
-    log.warn(`[land] item ${change.itemId} has no name; skipping`);
+    log.error(`[land] item ${change.itemId} has no name; skipping`);
     return "skipped";
   }
 
@@ -76,7 +76,7 @@ export async function processChange(
 
   const fetched = await fetchItemContent(deps.graph, change.itemId);
   if (fetched.kind === "not-found") {
-    log.warn(`[land] item ${change.itemId} vanished before fetch; next walk re-evaluates`);
+    log.error(`[land] item ${change.itemId} vanished before fetch; next walk re-evaluates`);
     return "fetch-404";
   }
 

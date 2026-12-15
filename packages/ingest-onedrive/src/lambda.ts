@@ -3,7 +3,13 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { OAuthTokenResolver, listProfiles, DynamoDBTokenStore } from "@petroglyph/core";
+import {
+  consoleLogger,
+  DynamoDBTokenStore,
+  listProfiles,
+  OAuthTokenResolver,
+  type Logger,
+} from "@petroglyph/core";
 import { DynamoDBEventLogWriter } from "@petroglyph/events";
 import { S3StagedObjectStore } from "@petroglyph/staging-contracts";
 import {
@@ -14,7 +20,6 @@ import {
 import { OAuthTokenClient } from "./tokens/token-client.js";
 import { MicrosoftGraphClient } from "./tokens/graph-client.js";
 import { DynamoDBDeltaStateStore } from "./delta/delta-state-store-ddb.js";
-import { consoleLogger, type Logger } from "./log.js";
 import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
 
 /**
@@ -152,10 +157,10 @@ function requiredEnv(name: string): string {
 const DEFAULT_DRIVE_ROOT_DELTA_URL =
   "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id,name,eTag,parentReference,file,folder,deleted";
 
-export function buildDeltaRunner(): (connection: {
-  userId: string;
-  provider: string;
-}) => Promise<DeltaSyncResult> {
+export function buildDeltaRunner(
+  deps: { log?: Logger } = {},
+): (connection: { userId: string; provider: string }) => Promise<DeltaSyncResult> {
+  const log = deps.log ?? consoleLogger;
   return async (connection) => {
     const [clientId, clientSecret] = await Promise.all([
       readSsmParameter(
@@ -171,6 +176,7 @@ export function buildDeltaRunner(): (connection: {
       store: new DynamoDBTokenStore({
         client: docClient(),
         tableName: requiredEnv("TOKEN_VAULTS_TABLE"),
+        log,
       }),
       now: () => Math.floor(Date.now() / 1000),
       requestTokens: (refreshToken) => tokenClient.requestTokens(refreshToken),
@@ -203,6 +209,7 @@ export function buildDeltaRunner(): (connection: {
       connection,
       profiles,
       initialUrl: env("GRAPH_DRIVE_ROOT_DELTA_URL", DEFAULT_DRIVE_ROOT_DELTA_URL),
+      log,
       requestContinuation: async (continuation) => {
         await sqsClient().send(
           new SendMessageCommand(

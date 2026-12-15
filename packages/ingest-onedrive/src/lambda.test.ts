@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import type { Logger } from "@petroglyph/core";
 import type { SQSEvent } from "aws-lambda";
 import type { DeltaSyncResult } from "./adapter/sync.js";
-import type { Logger } from "./log.js";
 import { createAdapterHandler } from "./lambda.js";
 
 /** The three levels as separate spies, so a test asserts the level, not just the text. */
@@ -81,7 +81,10 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     // count (none) and what it landed, so a healthy run is one INFO line.
     expect(log.info).toHaveBeenCalledTimes(2);
     expect(log.info).toHaveBeenCalledWith(
-      "[adapter] delta run for u1/onedrive completed: 1 page(s) completed, 0 remaining, 1 landed, 0 deleted, 0 skipped",
+      expect.stringContaining("1 page(s) completed, 0 remaining"),
+    );
+    expect(log.info).toHaveBeenCalledWith(
+      expect.stringContaining("1 landed, 0 deleted, 0 skipped"),
     );
     expect(log.error).not.toHaveBeenCalled();
     expect(log.warn).not.toHaveBeenCalled();
@@ -96,8 +99,12 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
 
     expect(response.batchItemFailures).toEqual([]);
     expect(log.warn).toHaveBeenCalledWith(
-      "[adapter] delta run for u1/onedrive completed: 1 page(s) completed, more remain, 1 landed, 0 deleted, 0 skipped",
+      expect.stringContaining("1 page(s) completed, more remain"),
     );
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.stringContaining("1 landed, 0 deleted, 0 skipped"),
+    );
+    expect(log.info).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
   });
 
@@ -110,7 +117,7 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
 
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
     expect(log.error).toHaveBeenCalledWith(
-      "[adapter] delta run for u1/onedrive failed: 2 page(s) completed, more remain, 0 landed, 0 deleted, 0 skipped",
+      expect.stringContaining("delta run for u1/onedrive failed: 2 page(s) completed"),
     );
     expect(log.info).not.toHaveBeenCalled();
     expect(log.warn).not.toHaveBeenCalled();
@@ -140,7 +147,9 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
     // The loop kept going: the record after the throw was still handed to the run.
     expect(runDelta).toHaveBeenCalledWith({ userId: "u2", provider: "onedrive" });
-    expect(log.error).toHaveBeenCalledWith("[adapter] delta run failed: Error: graph 500");
+    expect(log.error).toHaveBeenCalledWith(
+      expect.stringContaining("delta run failed: Error: graph 500"),
+    );
   });
 
   it("skips a malformed trigger with a loud log and never retries the poison message", async () => {

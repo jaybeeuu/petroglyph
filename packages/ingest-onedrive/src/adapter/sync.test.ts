@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import type { Logger } from "@petroglyph/core";
 import type { CloudEvent, EventLogWriter } from "@petroglyph/events";
 import type { StagedObjectStore, StagedObjectStorePutResult } from "@petroglyph/staging-contracts";
 import type { DeltaStateStore } from "../delta/delta-state-store.js";
-import type { Logger } from "../log.js";
 import type { GraphClient } from "../tokens/graph-client.js";
 import { runDeltaSync, type DeltaContinuation } from "./sync.js";
 
@@ -67,6 +67,7 @@ function makeHarness(deltaItems: unknown[]): {
   deltaState: ReturnType<typeof makeDeltaState>;
   deltaStateStore: DeltaStateStore;
   continuations: DeltaContinuation[];
+  log: ReturnType<typeof createLoggerStub>;
   run(): Promise<Awaited<ReturnType<typeof runDeltaSync>>>;
 } {
   const { client } = scriptedClient(deltaItems);
@@ -96,6 +97,7 @@ function makeHarness(deltaItems: unknown[]): {
   const deltaState = makeDeltaState();
   const deltaStateStore = deltaState as unknown as DeltaStateStore;
   const continuations: DeltaContinuation[] = [];
+  const log = createLoggerStub();
 
   return {
     client,
@@ -107,6 +109,7 @@ function makeHarness(deltaItems: unknown[]): {
     deltaState,
     deltaStateStore,
     continuations,
+    log,
     run() {
       return runDeltaSync({
         client,
@@ -116,6 +119,7 @@ function makeHarness(deltaItems: unknown[]): {
         connection: { userId: "u1", provider: "onedrive" },
         profiles: [profile],
         initialUrl: INITIAL_URL,
+        log,
         requestContinuation: (continuation) => {
           continuations.push(continuation);
           return Promise.resolve();
@@ -176,12 +180,14 @@ describe("runDeltaSync — adapter driver", () => {
       {
         id: "item-1",
         name: "a.pdf",
+        eTag: "etag-1",
         parentReference: { path: "/drive/root:/notes" },
         file: { mimeType: "application/pdf" },
       },
       {
         id: "item-2",
         name: "b.pdf",
+        eTag: "etag-2",
         parentReference: { path: "/drive/root:/notes" },
         file: { mimeType: "application/pdf" },
       },
@@ -208,8 +214,8 @@ describe("runDeltaSync — adapter driver", () => {
     expect(harness.puts).toEqual(["staging/v1/p1/notes/a.pdf", "staging/v1/p1/notes/b.pdf"]);
     // deterministic CE ids: redelivery of the same change dedupes at the event log
     expect(harness.documents.map((document) => document.id)).toEqual([
-      "p1:item-1:file",
-      "p1:item-2:file",
+      "p1:item-1:file:etag-1",
+      "p1:item-2:file:etag-2",
       "p1:item-3:deleted",
     ]);
     // delta token persisted after a successful walk
@@ -220,6 +226,8 @@ describe("runDeltaSync — adapter driver", () => {
     expect(written?.[0]).toBe("u1");
     expect(written?.[1]).toBe("onedrive");
     expect(written?.[2]).toMatchObject({ deltaLink: DELTA_LINK });
+    expect(harness.log.error).not.toHaveBeenCalled();
+    expect(harness.log.warn).not.toHaveBeenCalled();
   });
 
   it("gives two updates to one item distinct emission ids, so both reach the event log", async () => {
@@ -440,6 +448,7 @@ describe("runDeltaSync — adapter driver", () => {
   it("logs a deferred walk at WARN, naming the pages completed and the continuation", async () => {
     const { client } = twoPageClient();
     const log = createLoggerStub();
+    const requestContinuation = vi.fn().mockResolvedValue(undefined);
 
     await runDeltaSync({
       client,
@@ -452,14 +461,18 @@ describe("runDeltaSync — adapter driver", () => {
       profiles: [profile],
       initialUrl: INITIAL_URL,
       pageBudget: 1,
-      requestContinuation: () => Promise.resolve(),
+      requestContinuation,
       log,
     });
 
-    expect(log.warn).toHaveBeenCalledWith(
-      "[adapter] delta walk deferred for u1/onedrive: 1 page(s) completed, more remain — continuation enqueued",
-    );
-    // A healthy deferred walk is not a failure, so it emits no ERROR line.
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("1 page(s) completed"));
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("continuation enqueued"));
+    expect(requestContinuation).toHaveBeenCalledWith({
+      connection: { userId: "u1", provider: "onedrive" },
+      resumeLink: SECOND_PAGE,
+    });
+    // A healthy deferred walk is not a failure, so it emits no ERROR or INFO line.
+    expect(log.info).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
   });
 

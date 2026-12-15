@@ -1,8 +1,8 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
+import type { Logger } from "@petroglyph/core";
 import type { CloudEvent } from "@petroglyph/events";
 import type { StagedObjectStore } from "@petroglyph/staging-contracts";
 import { processChange, type ProcessChangeDeps } from "./process-change.js";
-import type { Logger } from "../log.js";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
 
@@ -168,7 +168,7 @@ describe("processChange", () => {
     expect(harness.putIfAbsent).not.toHaveBeenCalled();
   });
 
-  it("file with no name is skipped before fetch (no staging key can be derived)", async () => {
+  it("file with no name is skipped before fetch and logged at ERROR (no staging key can be derived)", async () => {
     const harness = makeHarness();
     const anonymousFile: FileChangeEvent = {
       kind: "file",
@@ -184,9 +184,10 @@ describe("processChange", () => {
     expect(harness.request).not.toHaveBeenCalled();
     expect(harness.put).not.toHaveBeenCalled();
     expect(harness.putIfAbsent).not.toHaveBeenCalled();
-    // A change that did not land is countable, but it is not a failure.
-    expect(harness.log.warn).toHaveBeenCalledTimes(1);
-    expect(harness.log.error).not.toHaveBeenCalled();
+    // The cursor advances past the item, so this is the only line for a file that
+    // never landed: it has to survive an ERROR filter.
+    expect(harness.log.error).toHaveBeenCalledTimes(1);
+    expect(harness.log.warn).not.toHaveBeenCalled();
   });
 
   it("gate+land: mimeType in the event equals the detected type, never the vendor claim", async () => {
@@ -306,7 +307,7 @@ describe("processChange", () => {
     });
   });
 
-  it("fetch 404: no land, no event, warned (the next walk re-evaluates)", async () => {
+  it("fetch 404: no land, no event, logged at ERROR (the next walk re-evaluates)", async () => {
     const harness = makeHarness(() => bytesResponse(new Uint8Array(0), 404));
 
     const outcome = await harness.run(created);
@@ -314,7 +315,9 @@ describe("processChange", () => {
     expect(outcome).toBe("fetch-404");
     expect(harness.put).not.toHaveBeenCalled();
     expect(harness.putIfAbsent).not.toHaveBeenCalled();
-    expect(harness.log.warn).toHaveBeenCalledTimes(1);
+    // The item never landed and the walk moves past it, so this stays ERROR.
+    expect(harness.log.error).toHaveBeenCalledTimes(1);
+    expect(harness.log.warn).not.toHaveBeenCalled();
   });
 
   it("fetch 5xx surfaces as a failure: no partial event, caller retries the job", async () => {
