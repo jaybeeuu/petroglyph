@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, UpdateCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import {
   getProfile,
   listProfiles,
+  markProfilePurged,
   putProfile,
   softDeleteProfile,
   updateProfile,
@@ -253,6 +254,116 @@ describe("softDeleteProfile", () => {
 
     await expect(
       softDeleteProfile(client, TABLE_NAME, "user-1", "prof-1", DELETED_AT),
+    ).rejects.toThrow("throughput exceeded");
+  });
+});
+
+describe("markProfilePurged", () => {
+  const DELETED_AT = "2024-03-03T00:00:00.000Z";
+  const PURGED_AT = "2024-03-03T01:00:00.000Z";
+
+  it("sets purgedAt on a deleted profile that is not purged yet", async () => {
+    let sentUpdate: UpdateCommand | undefined;
+    const client = makeClient((command) => {
+      if (command instanceof UpdateCommand) {
+        sentUpdate = command;
+        return {};
+      }
+      throw new Error("unexpected command");
+    });
+
+    const outcome = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
+
+    expect(outcome).toBe("purged");
+    expect(sentUpdate?.input).toMatchObject({
+      TableName: TABLE_NAME,
+      Key: { userId: "user-1", profileId: "prof-1" },
+      UpdateExpression: "SET #attribute0 = :value0",
+      ConditionExpression: "attribute_exists(deletedAt) AND attribute_not_exists(purgedAt)",
+      ExpressionAttributeNames: { "#attribute0": "purgedAt" },
+      ExpressionAttributeValues: { ":value0": PURGED_AT },
+    });
+  });
+
+  it("is a no-op on a second purge once purgedAt is set", async () => {
+    let storedPurgedAt: string | undefined;
+    const client = makeClient((command) => {
+      if (command instanceof UpdateCommand) {
+        if (storedPurgedAt !== undefined) {
+          return Promise.reject(
+            Object.assign(new Error("The conditional request failed"), {
+              name: "ConditionalCheckFailedException",
+            }),
+          );
+        }
+        storedPurgedAt = PURGED_AT;
+        return {};
+      }
+      if (command instanceof GetCommand) {
+        return {
+          Item: {
+            ...testProfile,
+            deletedAt: DELETED_AT,
+            ...(storedPurgedAt === undefined ? {} : { purgedAt: storedPurgedAt }),
+          },
+        };
+      }
+      throw new Error("unexpected command");
+    });
+
+    const first = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
+    const second = await markProfilePurged(
+      client,
+      TABLE_NAME,
+      "user-1",
+      "prof-1",
+      "2024-03-03T02:00:00.000Z",
+    );
+
+    expect(first).toBe("purged");
+    expect(second).toBe("already-purged");
+    expect(storedPurgedAt).toBe(PURGED_AT);
+  });
+
+  it("reports a live profile as not-deleted", async () => {
+    const client = makeClient((command) => {
+      if (command instanceof UpdateCommand) {
+        return Promise.reject(
+          Object.assign(new Error("The conditional request failed"), {
+            name: "ConditionalCheckFailedException",
+          }),
+        );
+      }
+      return { Item: testProfile };
+    });
+
+    const outcome = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
+
+    expect(outcome).toBe("not-deleted");
+  });
+
+  it("reports a missing profile as missing", async () => {
+    const client = makeClient((command) => {
+      if (command instanceof UpdateCommand) {
+        return Promise.reject(
+          Object.assign(new Error("The conditional request failed"), {
+            name: "ConditionalCheckFailedException",
+          }),
+        );
+      }
+      return {};
+    });
+
+    const outcome = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
+
+    expect(outcome).toBe("missing");
+  });
+
+  it("rethrows a failure that is not the condition", async () => {
+    const client = makeClient(() => Promise.reject(new Error("throughput exceeded")));
+
+    await expect(
+      markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT),
     ).rejects.toThrow("throughput exceeded");
   });
 });

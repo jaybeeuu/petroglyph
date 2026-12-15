@@ -14,12 +14,23 @@ export interface DispatchDependencies {
   index: StagedIndexStore;
   objectStore: StagedObjectStore;
   /**
+   * Whether the profile row exists and carries no `deletedAt`. A staged write
+   * for a deleted profile is skipped: the delete wins over a walk still in
+   * flight, and the purge must not leave a row written after it finished.
+   */
+  isProfileLive: (profileId: string) => Promise<boolean>;
+  /**
    * Retention applied to newly staged rows, in seconds. Align it with the S3
    * expire-staged-pdfs lifecycle so the index row and its object age out
    * together. Omit to leave the row to the table's own policy.
    */
   ttlSeconds?: number;
   log?: (message: string) => void;
+}
+
+/** The error's name only: an S3 error message can echo the object key. */
+function errorLabel(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown error";
 }
 
 /** Best-effort identity for a message that failed to validate — never applied. */
@@ -61,7 +72,7 @@ export function createDispatchHandler(
         document = JSON.parse(record.body);
       } catch (error) {
         log(
-          `[dispatch] malformed staged_events message messageId=${record.messageId}: ${String(error)}`,
+          `[dispatch] malformed staged_events message messageId=${record.messageId}: ${errorLabel(error)}`,
         );
         batchItemFailures.push({ itemIdentifier: record.messageId });
         continue;
@@ -71,6 +82,12 @@ export function createDispatchHandler(
       if (stagedResult.success) {
         const staged = stagedResult.data as CloudEvent<FileStagedData>;
         try {
+          if (!(await deps.isProfileLive(staged.data.profileId))) {
+            log(
+              `[dispatch] skipped petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
           await applyStaged(deps.index, staged.data, {
             ...(deps.ttlSeconds === undefined ? {} : { ttlSeconds: deps.ttlSeconds }),
           });
@@ -79,7 +96,7 @@ export function createDispatchHandler(
           );
         } catch (error) {
           log(
-            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId} changeType=${staged.data.changeType}): ${String(error)}`,
+            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId} changeType=${staged.data.changeType}): ${errorLabel(error)}`,
           );
           batchItemFailures.push({ itemIdentifier: record.messageId });
         }
@@ -96,7 +113,7 @@ export function createDispatchHandler(
           );
         } catch (error) {
           log(
-            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId} changeType=${deleted.data.changeType}): ${String(error)}`,
+            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId} changeType=${deleted.data.changeType}): ${errorLabel(error)}`,
           );
           batchItemFailures.push({ itemIdentifier: record.messageId });
         }

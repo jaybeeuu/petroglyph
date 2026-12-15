@@ -8,12 +8,14 @@ export {
   putProfile,
   updateProfile,
   softDeleteProfile,
+  markProfilePurged,
   isConditionalCheckFailure,
 } from "./sync-profile-db.js";
 export type {
   ProfileAttributeValue,
   ProfileChanges,
   ProfileSoftDelete,
+  ProfilePurgeCompletion,
 } from "./sync-profile-db.js";
 export { fileRecordSchema, fileRecordStatusEnum } from "./file-record.js";
 export type {
