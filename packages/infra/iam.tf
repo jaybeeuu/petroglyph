@@ -461,6 +461,18 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
         Resource = aws_dynamodb_table.staged_records.arn
       },
       {
+        Sid    = "DynamoDBChangeLogAppend"
+        Effect = "Allow"
+        Action = [
+          # The append increments the profile counter with UpdateItem and
+          # commits both rows as one TransactWriteItems call.
+          "dynamodb:TransactWriteItems",
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+        ]
+        Resource = aws_dynamodb_table.staged_changes.arn
+      },
+      {
         Sid      = "S3DeleteStagedObjects"
         Effect   = "Allow"
         Action   = "s3:DeleteObject"
@@ -655,6 +667,7 @@ resource "aws_iam_role_policy" "petroglyph_staging_delivery_policy" {
         ]
         Resource = [
           aws_dynamodb_table.staged_records.arn,
+          aws_dynamodb_table.staged_changes.arn,
           aws_dynamodb_table.sync_profiles.arn,
         ]
       },

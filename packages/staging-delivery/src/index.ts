@@ -1,5 +1,9 @@
 import { listProfiles } from "@petroglyph/core";
-import { DynamoDBStagedIndexStore, S3StagedObjectStore } from "@petroglyph/staging-contracts";
+import {
+  DynamoDBStagedChangeLog,
+  DynamoDBStagedIndexStore,
+  S3StagedObjectStore,
+} from "@petroglyph/staging-contracts";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { handle } from "hono/aws-lambda";
@@ -7,8 +11,20 @@ import { createFilesRouter } from "./app.js";
 import { authMiddleware } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`${name} env var not set`);
+  }
+  return value;
+}
+
 function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
+}
+
+function stagedChangesTableName(): string {
+  return requiredEnv("STAGED_CHANGES_TABLE");
 }
 
 function syncProfilesTableName(): string {
@@ -46,6 +62,10 @@ export function createApp(): Hono {
       index: new DynamoDBStagedIndexStore({
         client: docClient(),
         tableName: fileRecordsTableName(),
+      }),
+      changeLog: new DynamoDBStagedChangeLog({
+        client: docClient(),
+        tableName: stagedChangesTableName(),
       }),
       objectStore: new S3StagedObjectStore({
         bucket: stagedBucketName(),

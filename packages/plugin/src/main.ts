@@ -475,7 +475,7 @@ export class PetroglyphPlugin extends Plugin {
 
       if (failed > 0) return { ok: false, reason: "files", synced, failed };
 
-      await this.saveFeedCursor(profileId, feed.nextToken ?? undefined);
+      await this.saveFeedCursor(profileId, feed.nextToken ?? cursor);
       if (feed.nextToken === null) return { ok: true, synced, failed };
       cursor = feed.nextToken;
     }

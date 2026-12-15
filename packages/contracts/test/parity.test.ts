@@ -28,7 +28,10 @@ function createFilesRouterSurface(): ReturnType<typeof createFilesRouter> {
       remove: unreachable,
       listUnderPath: unreachable,
       removeUnderPath: unreachable,
-      queryFeed: unreachable,
+    },
+    changeLog: {
+      append: unreachable,
+      read: unreachable,
     },
     objectStore: {
       put: unreachable,
@@ -43,6 +46,7 @@ function createFilesRouterSurface(): ReturnType<typeof createFilesRouter> {
 
 function createStagingDeliverySurface(): ReturnType<typeof createStagingDeliveryApp> {
   process.env["STAGED_PDFS_BUCKET"] ??= "parity-test";
+  process.env["STAGED_CHANGES_TABLE"] ??= "parity-test";
   return createStagingDeliveryApp();
 }
 
