@@ -1,57 +1,48 @@
 # Sync lifecycle
 
-How a file travels from OneDrive into an Obsidian vault, and what may never be true while it does.
-This is the reference a reviewer cites. Where the code does not yet match the design, the section
-carries a `(not yet implemented: <bead>)` marker and a **Today** paragraph naming the code that runs.
+How a file travels from OneDrive into an Obsidian vault, and what may never be true while it does. This is the reference a reviewer cites. It states the settled 2026-11-15 profile-flow design: one profile owns one subscription, there is no reconciler, and the client owns its destination and cursor. Where the code on `origin/main` does not yet match the design, the section carries a `(not yet implemented: id)` marker and a **Today** paragraph naming the code that runs. Terms follow [docs/glossary.md](glossary.md). Components, tables and presigned URLs are owned by [ARCHITECTURE.md](../ARCHITECTURE.md); auth, token rotation, `/status` and lifecycle notifications by [docs/authentication.md](authentication.md); the catch-up sweep, Sync Now, dedupe, adapter log levels and delta budgets by [docs/ops.md](ops.md); test layers and harnesses by [docs/testing.md](testing.md); response envelopes and opaque cursors by [docs/api-conventions.md](api-conventions.md).
 
-The settled design is Option 1 (decided 2026-11-15): a profile owns its staged content, and one
-subscription exists per distinct active profile root. Three seams keep Option 2 reachable: the reconciler
-takes `DesiredRoot[] = { root, ownerProfileId }` and never reads a profile row; one prefix function derives
-staged keys from `profileId` and `subscriptionId`; Graph state lives only in the subscription registry.
+Glossary terms — user, provider, connection, profile, change log, `seq`, sync unit, `connected_no_profile`, subscription registry — keep their glossary meanings. **Token vault**: `token_vaults`, keyed `(userId, provider)`, the only OneDrive grant store. **Subscription**: one Graph subscription for one profile, keyed `(profileId, provider)` in the registry. **Bell**: a delta-trigger queue message that wakes the adapter to walk a profile's folder. **Walk**: the adapter's Graph delta pass over that folder. **Land**: download bytes and write them under the S3 staging prefix. **Stage**: dispatch's write of the staged index row and its change-log `seq`. **Cursor**: the opaque client position `{profileId, seq}`. **Reconciler**: a loop that diffs desired roots against the registry; the settled design has none.
 
 ## Domains
 
 ```mermaid
-graph LR
-  subgraph client
+flowchart LR
+  subgraph ClientSide
     P[Obsidian plugin]
   end
-  subgraph api
-    A[API lambda: profiles, status, onedrive]
-    R[Reconciler: desired roots to subscriptions]
+  subgraph ServerSide
+    A[API lambda] -->|profile row stream| V[Subscription consumer]
+    V -->|subscribe or remove| G[Microsoft Graph]
+    V -->|registry row| R[Subscription registry]
+    E[Hourly renewer] -->|renew| G
+    E -->|expiry index| R
+    G -->|change notification| W[Webhook receiver]
+    W -->|look up subscriptionId| R
+    W -->|one bell per profile| B[Bell queue]
+    B -->|wake| D[Adapter]
+    D -->|walk folder delta| G
+    D -->|land bytes| S
+    D -->|emit events| DP[Dispatch]
+    DP -->|index row and seq| S
+    F[Delivery] -->|change log and index| S
   end
-  subgraph ingest
-    W[Webhook receiver]
-    D[Adapter: delta walk]
-    S[(Staged store: S3, index, change log)]
-    F[Delivery: GET /files]
-  end
-  subgraph graph
-    G[Microsoft Graph]
-  end
-  P -->|create, edit, delete profile| A
-  A -->|desired roots| R
-  R -->|create, renew, delete subscription| G
-  G -->|change notification| W
-  W -->|one bell per subscription root| D
-  D -->|delta walk inside the root| G
-  D -->|stage file, append seq| S
-  F -->|seq greater than cursor| S
-  P <-->|GET /files, presigned GET| F
+  P -->|profiles| A
+  F -->|files with eTag and nextToken| P
 ```
 
 Four facts, four owners. Nothing else may write them:
 
-| Fact                                         | Owner                                               | Never written by      |
-| -------------------------------------------- | --------------------------------------------------- | --------------------- |
-| Tokens, connection status                    | connection (`users`, `token_vaults`)                | profiles, ingest      |
-| Which roots are worth watching               | profile rows                                        | subscriptions, ingest |
-| Graph subscription, folder itemId, deltaLink | subscription registry (not yet implemented: y5bm.2) | profiles, client      |
-| Staged content and its change order          | staging (`seq`; not yet implemented: xgyd)          | client, Graph         |
+| Fact                                                         | Owner                                                                         | Never written by              |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------- | ----------------------------- |
+| Grants and connection status                                 | connection (`OAuthTokenResolver` writes `token_vaults`; `users` holds status) | profiles, staging, client     |
+| Which profiles exist and their source root                   | profile rows (`sync_profiles`)                                                | subscriptions, ingest, client |
+| Graph subscription, folder itemId, deltaLink, secret, expiry | subscription registry (`graph_subscriptions`)                                 | profiles, client              |
+| Staged content and its change order                          | staging (`staged_records`, `staged_changes`)                                  | client, Graph                 |
 
-Today the fourth row's order is the `staged_records` key order on `itemId`, not a `seq`, and the
-third row's `deltaLink` lives per connection in `delta_states`.
-`registerGraphSubscription` discards the `subscriptionId` it receives, so no subscription is stored.
+Destination, delivery cursor and the record of files written are client state in the vault (not yet implemented: petroglyph-n20i.14 (plugin state in the vault)); no server table owns them.
+
+**Today** `OAuthTokenResolver` and `DynamoDBTokenStore` in `packages/core/src/tokens/` are the sole `token_vaults` path; `getStatusEndpoint` in `packages/api/src/status.ts` derives status from `token_vaults` and `users` and reads profiles only for presence. The change log and `seq` are implemented in `DynamoDBStagedChangeLog` (`packages/staging-contracts/src/change-log-ddb.ts`), written by `applyStaged` and `applyDeleted` (`packages/staging-consumer/src/index-apply.ts`). The registry table exists in `packages/infra/dynamodb.tf` with `subscriptionId-index` and `expiry-index`; no adapter code reads or writes it yet (not yet implemented: petroglyph-n20i.3 (the subscription queue and subscribe action), petroglyph-n20i.12 (the hourly renewer)). Delta state still lives per connection in `delta_states` (not yet implemented: petroglyph-n20i.11 (one delta cursor keyed profileId)).
 
 ## 1. Connect authorises; nothing else
 
@@ -59,74 +50,74 @@ third row's `deltaLink` lives per connection in `delta_states`.
 sequenceDiagram
   participant C as Client
   participant A as API
-  participant G as Graph
+  participant G as Microsoft Graph
   C->>A: POST /onedrive/connect
-  A->>G: exchange code
-  G-->>A: tokens
-  A->>A: write vault row, set status connected
-  Note over A: no profile, no subscription, no walk
+  A->>G: exchange code for tokens
+  A->>A: write token_vaults row, delete legacy row, mark users connected
+  Note over A: no profile, no subscription, no bell
   A-->>C: 200 connected
 ```
 
-**Today** this is the target, not the code. `onedrive-connect.ts:269-271` also calls
-`registerGraphSubscription` (drive root, `clientState = userId`, id then dropped) and `upsertSyncProfile`
-(`default` profile, `sourceFolderPath: "/"`, `destinationVaultPath: "handwritten"`). Bead
-`petroglyph-bw3p` removes both and is **in flight**: still in review, not merged.
+**Today** this holds: `connectOnedriveEndpoint` in `packages/api/src/onedrive-connect.ts` writes the vault, deletes the legacy row and calls `markConnected`; it creates no profile and no subscription. Tests: `packages/api/src/onedrive-connect.test.ts` "registers no Graph subscription and reaches no Graph endpoint" and "writes no SyncProfile row for a user who has none"; `packages/api/src/onedrive-connect.integration.test.ts` "writes the connection row into the token vault and leaves no legacy copy". Token storage and refresh belong to [docs/authentication.md](authentication.md#token-lifecycle).
 
-## 2. Create a profile — reconcile, subscribe, backfill
+## 2. Create a profile — write intent, subscribe, enqueue the bell
 
 ```mermaid
 sequenceDiagram
-  participant C as Client
-  participant A as API
-  participant R as Reconciler
-  participant G as Graph
-  participant Q as Bell queue
-  C->>A: POST /profiles with root and destination
-  A->>R: nudge with desired roots
-  R->>R: desired equals DISTINCT active roots
-  R->>G: create subscription for a new root
-  R->>R: write registry row with secret and itemId
-  R->>Q: backfill bell for that root
-  A-->>C: 201 created
-  Q->>G: folder delta with no token
-  G-->>Q: full enumerate of the root
+  participant P as Plugin
+  participant A as API lambda
+  participant T as sync_profiles
+  participant C as Subscribe action
+  participant R as Subscription registry
+  participant B as Bell queue
+  participant D as Adapter
+  participant G as Microsoft Graph
+  P->>A: POST /profiles
+  A->>T: conditional write profile row, subscriptionState pending
+  A-->>P: 201 profile
+  T-->>C: stream record through the profile-subscription queue, one message
+  C->>T: read profile, reject if deletedAt is set
+  C->>R: write pending registry row with root and folder itemId
+  C->>B: bell for this profile before any Graph call
+  B->>D: adapter wakes
+  D->>G: folder delta from deltaLink or no token
+  C->>G: list subscriptions, adopt one carrying this profileId, else create
+  C->>R: conditional write active with the returned subscriptionId, secret, expiry
+  Note over C: three failed Graph attempts write subscriptionState failed and dead-letter the message
 ```
 
-**Today** (not yet implemented: bw3p, y5bm.2, z23z) there is no reconciler, no registry and no backfill bell.
-`profiles.ts:24-46` writes the profile row, answers 201, and makes only the first profile `active`; connect
-creates the only subscription, for the drive root, so the first walk is whatever the next bell triggers.
+**Today** (not yet implemented: petroglyph-n20i.3 (the profile-subscription queue and idempotent subscribe action), petroglyph-n20i.9 (the ordered source-root change action)) `createProfileEndpoint` in `packages/api/src/profiles.ts` writes the row and answers 201, setting `active: isFirst` and storing `destinationVaultPath`; `sync_profiles` has no stream and there is no queue, subscribe action or registry writer. Files appear only when the catch-up sweep or Sync Now bells the connection (owned by [docs/ops.md](ops.md)); the walk reads the drive root and filters by root in `walkDelta` (`packages/ingest-onedrive/src/delta/delta-walk.ts`). Tests: `packages/api/src/profiles.test.ts` "creates a profile with a generated UUID and correct defaults" and "sets active: true when this is the first profile for the user".
 
 ## 3. A change arrives in OneDrive
 
 ```mermaid
 sequenceDiagram
-  participant G as Graph
+  participant G as Microsoft Graph
   participant W as Webhook receiver
-  participant Reg as Registry
+  participant R as Subscription registry
   participant Q as Bell queue
-  G->>W: notification, resourceData may be null
-  W->>Reg: validationToken first, then look up subscriptionId
-  Reg-->>W: secret and root
-  W->>Q: one bell for this root, only if the secret matches
-  W-->>G: 202
-  Q->>G: folder delta since deltaLink
-  Q->>Q: stage, append seq, remove deleted rows
-  opt page budget spent
-    Q->>Q: continuation bell, own resume link
+  participant D as Adapter
+  participant DP as Dispatch
+  participant S as Staged store and change log
+  G->>W: POST /webhooks/onedrive
+  alt validationToken present
+    W-->>G: echo token as plain text, 200
+  else notification
+    W->>R: read subscription by subscriptionId, validate clientState secret
+    W->>Q: one bell for this profile when it matches
+    Note over W: mismatch or unknown answers 4xx and enqueues nothing
   end
+  Q->>D: adapter wakes
+  D->>R: read deltaLink for this profile
+  D->>G: folder delta from deltaLink or no token
+  G-->>D: changed items including deletions
+  D->>DP: land bytes and emit events via event log and forwarder
+  D->>Q: continuation bell before commit when the page budget is spent
+  D->>R: one transaction, page events and new deltaLink
+  DP->>S: upsert index row and append change-log seq
 ```
 
-**Today** the receiver is inert for this path (`ingest-onedrive/src/index.ts:217-249`): it echoes
-`validationToken`, else requires a non-null `resourceData` (answering `400` when Graph sends none), checks
-`clientState` for non-emptiness only, and enqueues a legacy `INGEST_QUEUE_URL` message stamped `"default"`
-— never a delta bell — then answers `200`. Bead `petroglyph-y5bm.2` owns it.
-
-The bell is connection-scoped today — `{ userId, provider }` (`contracts/src/delta-trigger.ts:9-15`) — so
-a walk is not scoped to a root: it enumerates the drive root and filters per profile afterwards
-(`delta-walk.ts:547-561`); bead `petroglyph-z23z` makes it one folder-scoped delta per subscription. The
-continuation bell is real: `adapter/sync.ts:153-157` stores the resume link as its dedupe basis and
-enqueues it.
+**Today** the webhook receiver is the legacy `handler` in `packages/ingest-onedrive/src/index.ts` (not yet implemented: petroglyph-y5bm.3 (the webhook receiver)): it echoes `validationToken`, requires a non-null `resourceData` (so a drive-root notification carrying null answers 400), checks only that `clientState` is non-empty, and enqueues the legacy ingest queue with `profileId: "default"` and `userId: clientState` — it treats the userId as the user selector and never enqueues a delta bell. The settled design authenticates with a per-subscription shared secret in `clientState`, not the userId, and looks the notification up by `subscriptionId` through `subscriptionId-index` (petroglyph-y5bm.3 (the webhook receiver)). The bell body is connection-scoped `{userId, provider}` (`deltaTriggerSchema` in `packages/contracts/src/delta-trigger.ts`); `buildDeltaRunner` (`packages/ingest-onedrive/src/lambda.ts`) reads profiles that are both `enabled` and `active` and `walkDelta` walks the drive root before filtering by root. The atomic page-and-deltaLink transaction is not built: page events are landed first, then `walkDelta` writes the terminal connection-keyed `delta_states` row, or `runDeltaSync` (`packages/ingest-onedrive/src/adapter/sync.ts`) writes the deferred resume link and then enqueues the continuation; `walkDelta` budgets 20 pages or 180 s (`DEFAULT_PAGE_BUDGET`, `DEFAULT_TIME_BUDGET_MS`), not 100 items. Folder-scoped walking has no owner bead aligned with the 1:1 design yet. Not yet implemented: petroglyph-n20i.10 (commit a page and its deltaLink in one conditional transaction), petroglyph-n20i.11 (one delta cursor keyed profileId). Catch-up schedule, dedupe, Sync Now and adapter log levels are owned by [docs/ops.md](ops.md). Tests: `packages/ingest-onedrive/src/index.test.ts` "enqueues file metadata for valid notifications"; `packages/ingest-onedrive/src/adapter/sync.test.ts` "a walk that spends its page budget lands what it fetched, moves the cursor to the resume point and re-enqueues a continuation".
 
 ## 4. The client pulls changes
 
@@ -134,139 +125,125 @@ enqueues it.
 sequenceDiagram
   participant P as Plugin
   participant F as Delivery
-  P->>F: GET /files with nextToken
-  F->>F: change log after the cursor, active profile only
-  F->>F: presign each s3Key
-  F-->>P: files and nextToken
-  P->>P: download, compare bytes, write, keep cursor
-  Note over P,F: a 400 on the cursor restarts at page one
+  participant S as Change log and index
+  P->>F: GET /files with nextToken, or GET /profiles/:id/files with after seq in design
+  Note over F: JWT userId scopes reads to that user's profiles
+  F->>S: change-log rows after cursor, then index records, presign stored s3Key
+  F-->>P: files with eTag and nextToken
+  P->>P: skip when eTag and recorded path match, else write
+  Note over P,F: rejected cursor restarts once at head, 410 stops and never prunes
 ```
 
-**Today** the pull exists, without a change log or a `seq` (not yet implemented: xgyd). The parameter is
-`nextToken`, the schema is `.strict()`, and the cursor is `base64url({ profileId, itemId })`
-(`staging-delivery/src/app.ts:29-41`, `cursor.ts:3-6`). Paging walks `staged_records` in `itemId` key order
-(`index-store-ddb.ts:105-125`), so the feed lists current content, not changes, and a restaged file keeps its
-`itemId`. The body is `{ files, nextToken }`, scoped to the first profile that is both `active` and
-`enabled`.
+**Today** `createFilesRouter` (`packages/staging-delivery/src/app.ts`) reads the change log through `buildFeed` (`packages/staging-delivery/src/feed.ts`), scoped to the caller's `userId` from the JWT and then to the first profile that is both `active` and `enabled` (settled design removes `active`, not yet implemented: petroglyph-n20i.17 (profile-scoped surface and reachable 410)). The cursor is `nextToken`, `{profileId, seq}` encoded by `encodeFeedCursor` and `decodeFeedCursor` (`packages/staging-delivery/src/cursor.ts`); `limit` is capped at 100 and defaults to 25, `.strict()` rejects unknown query params, and a malformed or foreign-profile cursor answers 400. Delete rows advance the cursor and are not served; entries carry `eTag`; the body is `{files, nextToken}`. Tests: `packages/staging-delivery/src/app.test.ts` "serves the change log in seq order with cursor paging (M1, M7 monitor semantics)" and "rejects a cursor bound to a profile the user does not own (auth scoping)"; `packages/staging-delivery/src/feed.test.ts` "advances the cursor past delete rows without serving them".
 
-## 5. Delete a profile
-
-(not yet implemented: petroglyph-shqb.7). The decided shape is a **soft delete**: `DELETE` writes one field
-and returns, and the cleanup is a separate, replayable step.
+## 5. Delete a profile — soft delete, 410, purge
 
 ```mermaid
 sequenceDiagram
-  participant C as Client
-  participant A as API
-  participant S as Profiles stream
-  participant J as Janitor
-  participant R as Reconciler
-  C->>A: DELETE /profiles/:id
-  A->>A: set deletedAt, answer 200
-  Note over A: already unreachable
-  S->>J: deletedAt appeared, not removed
-  J->>J: my staged rows, their objects, change-log rows
-  J->>J: a replay repeats the same keyed deletes
-  R->>R: the profile leaves the desired roots
-  R->>R: an unshared root loses its subscription
+  participant P as Plugin
+  participant A as API lambda
+  participant T as sync_profiles
+  participant J as Purge consumer
+  participant V as Subscription consumer
+  participant R as Subscription registry
+  participant G as Microsoft Graph
+  P->>A: DELETE /profiles/:id
+  A->>T: conditional write deletedAt
+  A-->>P: 200, every profile route answers 410 Gone
+  Note over P: on 410 the plugin stops and prunes nothing, optional vault removal deletes only files this plugin recorded writing
+  T-->>J: stream record, deletedAt added, also delivered to the subscription consumer
+  J->>T: delete change-log rows, staged rows, S3 objects, then set purgedAt last
+  V->>R: read registry row by profileId and provider
+  V->>G: delete subscriptionId or list and match clientState
+  V->>R: delete the registry row
 ```
 
-**Today** (`profiles-crud.ts:159-185`) there is no `deletedAt` and no stream on `sync_profiles`. The
-handler hard-deletes the profile row and the legacy `file_records` rows, promotes the newest remaining
-profile to `active`, and answers 204; `staged_records` rows, S3 objects and change-log rows survive as
-unreachable garbage, with the 90-day S3 lifecycle and the row TTL as the only cleanup. There is no job table, no marker
-table and no `purging` state; the janitor deletes only its own domain's rows and objects, keyed by
-`profileId`, and the subscription is the reconciler's, not the janitor's.
+**Today** `deleteProfileEndpoint` in `packages/api/src/profiles-crud.ts` hard-deletes the profile row, deletes legacy `file_records` (`deleteFileRecordsForProfile`), promotes the newest remaining profile to `active`, and answers 204; there is no `deletedAt` or `purgedAt`, no stream on `sync_profiles`, no purge consumer, and no 410 route. `staged_records` survive until their TTL, S3 objects until the S3 lifecycle, and `staged_changes` with no TTL. Production holds test data only, so purges and table wipes are permitted. Not yet implemented: petroglyph-n20i.6 (soft delete with deletedAt, purgedAt and reader guard), petroglyph-n20i.7 (purge consumer with DLQ, alarm and purgedAt), petroglyph-n20i.8 (stop a walk when its profile is deleted), petroglyph-n20i.17 (profile-scoped routes and reachable 410), petroglyph-n20i.14 (plugin stops on 410 and prunes nothing). A walk in flight must re-read `deletedAt` each page and condition every staged write on it. Tests: `packages/api/src/profiles-crud.test.ts` "deletes the profile and returns 204" and "promotes the most-recently-created other profile to active when deleted profile was active".
 
-## 6. Reconcile — one loop for renewal and repair
+## 6. Maintenance — profile-stream consumer and hourly renewer
 
 ```mermaid
 sequenceDiagram
-  participant E as EventBridge
-  participant R as Reconciler
-  participant G as Graph
-  participant Reg as Registry
-  E->>R: tick
-  R->>Reg: rows expiring within 24 hours
-  R->>G: renew each
-  R->>G: rows Graph no longer knows
-  R->>Reg: delete them
-  R->>Reg: desired roots with no row
-  R->>G: create for a new root
-  R->>Reg: write the row, backfill bell
+  participant T as sync_profiles
+  participant V as Subscription consumer
+  participant R as Subscription registry
+  participant Q as Bell queue
+  participant G as Microsoft Graph
+  participant E as Hourly renewer
+  T-->>V: stream record for INSERT, root change or soft delete
+  alt profile created, no row
+    V->>R: write intent row pending
+    V->>Q: bell before any Graph call
+    V->>G: adopt by clientState else create for root
+    V->>R: conditional write active, subscriptionId, expiry
+  else root changed
+    V->>R: rewrite row pending with new root
+    V->>Q: bell for new root before Graph call
+    V->>G: delete old subscriptionId, adopt by clientState else create
+    V->>R: conditional write active
+  else soft-deleted
+    V->>G: delete subscriptionId
+    V->>R: delete row
+  end
+  loop each expiring row on the hourly tick
+    E->>G: renew, or on 404 adopt by clientState else create and bell before the row write
+    E->>R: conditional write expiry or new subscriptionId, keep deltaLink
+  end
+  Note over E: after stored expiry passes, write subscriptionState failed
 ```
 
-**Today** (not yet implemented: bw3p) there is no reconciler and no renewal loop. What runs is a catch-up
-sweep every 6 hours (`packages/infra/variables.tf:134-137`, `catch-up.ts:62-70`): one bell per healthy
-connection, deduped on a 5-minute bucket, skipping connections awaiting reauthorisation. Renewal happens
-only when Graph sends a `reauthorizationRequired` lifecycle event (`onedrive-lifecycle.ts:292-346`), which
-reauthorises, or deletes and recreates on failure, then marks the connection `reconnect_required` if that
-also fails. A subscription created at connect carries a 4230-minute expiry
-(`onedrive-lifecycle.ts:249-252`) and nothing renews it on a schedule.
+**Today** there is no profile-stream consumer and no hourly renewer; the only schedule is the catch-up sweep, whose schedule, dedupe and Sync Now behaviour are owned by [docs/ops.md](ops.md). `postOnedriveLifecycleEndpoint` in `packages/api/src/onedrive-lifecycle.ts` handles lifecycle notifications: `reauthorizationRequired` forces a grant refresh, calls reauthorize, and falls back to `registerGraphSubscription` after deleting the subscription; `subscriptionRemoved` calls `markReconnectRequired` for the whole user. `registerGraphSubscription` creates `/drives/{driveId}/root` with `clientState: userId` and a 4230-minute expiry, returns a boolean and discards the subscription id; connect creates no subscription, so it is reached only from the reauthorization fallback. Lifecycle semantics are owned by [docs/authentication.md](authentication.md#subscription-lifecycle-notifications). The registry table and both indexes exist on `main`; the registry item schema is pending (not yet implemented: petroglyph-n20i.18 (subscription registry item schema)). Not yet implemented: petroglyph-n20i.3 (the subscription queue and subscribe action), petroglyph-n20i.9 (the ordered source-root change action), petroglyph-n20i.12 (the hourly renewer). Tests: `packages/api/src/onedrive-lifecycle.test.ts` "marks the user as reconnect_required for subscriptionRemoved events" and "falls back to DELETE + recreate and marks connected when Graph reauthorize returns 308"; `packages/infra/src/graph-subscriptions-table.integration.test.ts` "resolves a notification that names only its subscriptionId to the profile".
 
-## Connection status
+## 7. Connection status — OneDriveStatus on main
 
 ```mermaid
 stateDiagram-v2
   [*] --> never_connected
-  never_connected --> connected: consent and vault row
-  connected --> reconnect_required: no keepable subscription, or grant invalid
-  reconnect_required --> connected: re-consent
-  connected --> disconnected: user revokes
-  disconnected --> connected: re-consent
+  never_connected --> connected_no_profile: connect writes the vault and marks the user connected
+  connected_no_profile --> connected: first profile is created
+  connected --> connected_no_profile: last profile is deleted
+  never_connected --> reconnect_required: vault row or user record needs reconnect
+  connected_no_profile --> reconnect_required: grant invalid or lifecycle requires reconnect
+  connected --> reconnect_required: grant invalid or lifecycle requires reconnect
+  reconnect_required --> connected: re-consent, then status follows the profile list
 ```
 
-`/status` is meant to derive this from the connection alone. **Today** it does not: `status.ts:59-108`
-also reads the `default` profile row from `SYNC_PROFILES_TABLE` — no row means `never_connected`, and
-a row with `oneDriveConnected` false means `reconnect_required`. The `disconnected` state exists only
-in the response type and is unreachable: a stored `disconnected` reports as `reconnect_required`.
+**Today** `oneDriveStatusSchema` in `packages/contracts/src/operations/get-status.operation.ts` has `connected`, `connected_no_profile`, `never_connected`, `reconnect_required`; there is no `disconnected` variant. `getStatusEndpoint` in `packages/api/src/status.ts` reads `token_vaults` (through `readConnection`) and `users` (`oneDriveStatus`), and reads profiles through `listProfiles` only when a connection is live, only to choose between `connected` and `connected_no_profile`. `/status` semantics are owned by [docs/authentication.md](authentication.md#get-status--session-status-check). The settled design also derives `reconnect_required` from profile failure rows when every live profile is `failed`; that depends on the registry writers (not yet implemented: petroglyph-n20i.12 (the hourly renewer)). Tests: `packages/api/src/status.test.ts` "reports connected_no_profile for a live connection with no profile", "reports connected for a live connection with a profile in the profile list", "does not read the profiles table when the user is not connected".
 
-## Subscription lifecycle
+## 8. Subscription lifecycle
 
 ```mermaid
 stateDiagram-v2
-  [*] --> active: reconciler creates for a new root
-  active --> active: hourly renew, expiry plus 70.5 hours
-  active --> removed: last profile under the root deleted
-  active --> stale: Graph 410 on the token, or subscriptionRemoved
-  stale --> active: recreate and resync that root
+  [*] --> pending: profile created or source root changed
+  pending --> active: subscription created or adopted by clientState
+  pending --> failed: three attempts failed, profile written failed and message dead-lettered
+  failed --> active: retry accepted or renewer recreates the subscription
+  active --> active: hourly renewal moves the expiry forward
+  active --> active: reauthorizationRequired renews or recreates immediately
+  active --> failed: stored expiry passed without renewal, or subscriptionRemoved for this profile
+  active --> removed: profile soft-deleted
+  pending --> removed: profile soft-deleted
+  failed --> removed: profile soft-deleted
   removed --> [*]
 ```
 
-Not yet implemented (bw3p, y5bm.2). Today a subscription is created once, at connect, for the drive
-root, with `clientState = userId` and no stored `subscriptionId`; `subscriptionRemoved` only sets
-`reconnect_required` (`onedrive-lifecycle.ts:333-337`).
+`pending` means intent is stored before a Graph call. `active` means a subscription exists and the registry row names it. `failed` means creation failed three times, the stored expiry passed without renewal, or Graph sent `subscriptionRemoved` for this one profile — not a broken connection. `removed` means the profile was soft-deleted. A Graph subscription lives at most 4230 minutes (about 70.5 hours); the renewer runs hourly against a 24-hour horizon, so a healthy row costs one Graph call per 70.5 hours. A stale walk token answered `410` is the walk's reset problem, not a subscription transition.
+
+**Today** no code writes a registry row, `pending`, `failed` or `removed` state. A subscription is created only by `registerGraphSubscription` from the reauthorization fallback, with `clientState: userId`, a drive-root resource and no stored id; `processLifecycleNotification` in `onedrive-lifecycle.ts` marks the user `reconnect_required` on `subscriptionRemoved`. Not yet implemented: petroglyph-n20i.3 (the subscription queue and subscribe action), petroglyph-n20i.12 (the hourly renewer), petroglyph-y5bm.3 (the webhook receiver). Tests: `packages/api/src/onedrive-lifecycle.test.ts` "marks the user as reconnect_required for subscriptionRemoved events" and "returns 202 after subscriptionRemoved work finishes".
 
 ## Invariants
 
-The things a reviewer checks. Each one is testable against the code named.
-
-1. **Connect authorises only.** `/onedrive/connect` creates no profile and no subscription. Fails
-   today: `onedrive-connect.ts:269-271` (bw3p).
-2. **One writer per fact** — see the table above. Two writers for one fact produced three recent
-   defects (`by11`, `bw3p`, `0imy`).
-3. **A profile is a mapping** from `sourceFolderPath` to `destinationVaultPath`. It owns staged
-   content under Option 1 and never Graph state. `sourceFolderPath` is canonical (`notes/a`); `/` is
-   the whole drive.
-4. **One subscription per distinct active root**, each with its own deltaLink; two profiles with the
-   same root share it. Not yet implemented: bell and deltaLink are per connection (`delta_states`).
-5. **The bell names the root**, and a walk never reads outside its root. Not yet implemented (z23z):
-   the bell is `{ userId, provider }`; the post-walk filter only discards what it already read.
-6. **`seq` is monotonic per unit and only ever appends**, so a restage is served again while a
-   redelivery is not appended twice. Not yet implemented (xgyd): a restage is an idempotent upsert.
-7. **The client's cursor is ours**, opaque, and unaffected by a server-side resync. Holds: the cursor
-   is `{ profileId, itemId }`, and a rejected cursor restarts at page one rather than wedging.
-8. **A missed notification is a latency bug, never a data-loss bug.** The 6-hourly sweep and the
-   client's 5-minute poll are independent backstops (`catch-up.ts`, `plugin/src/main.ts:679-685`,
-   `startSyncPolling`).
-9. **No covering-set or maximal-root logic exists.** Its absence is deliberate: it is Option 2's job
-   and the seam that keeps the reversal cheap. A PR that adds one under Option 1 is a defect.
-10. **Nothing outside the vault destination is ever written, and no sync deletes inside it.** Holds
-    for the client: `vaultPathsFor` rejects an escaping path, and the plugin writes and overwrites but
-    never deletes (`plugin/src/feed.ts:91-110`). Server-side deletes ARE acted on: `applyDeleted`
-    removes the staged row and the S3 object (`index-apply.ts:53-71`), so the vault keeps a file whose
-    staged copy is gone.
-
-At most one profile per user is `active`: activating one deactivates the others, deactivating the
-active profile is a 409, and deleting it promotes the newest remaining profile
-(`profiles-crud.ts:102-185`); `GET /files` scopes to the first profile that is `active` and `enabled`.
+1. **Connect authorises only.** `POST /onedrive/connect` writes the vault, deletes the legacy row and marks the user connected; it creates no profile and no subscription. **Holds today.** `connectOnedriveEndpoint` in `packages/api/src/onedrive-connect.ts`; tests `packages/api/src/onedrive-connect.test.ts` "registers no Graph subscription and reaches no Graph endpoint" and "writes no SyncProfile row for a user who has none".
+2. **One writer per fact** — see the table. The token vault is the only OneDrive grant store, connection status lives in `users`, profile rows hold desired profile state, the registry holds Graph state, and staging holds staged content and change order. **Holds today** for the token vault, status and change order; registry adapter writers are not built. `OAuthTokenResolver` (`packages/core/src/tokens/token-resolver.ts`), `getStatusEndpoint` (`packages/api/src/status.ts`), `DynamoDBStagedChangeLog` (`packages/staging-contracts/src/change-log-ddb.ts`); tests `packages/api/src/onedrive-lifecycle.test.ts` "writes no rotated token to the legacy refresh_tokens table" and `packages/staging-contracts/src/change-log-ddb.test.ts` "writes the row and its dedupe marker in one transaction, under the padded seq key".
+3. **One subscription per profile, never shared, and no reconciler or sweep.** Two profiles on one root hold two subscriptions and two delta cursors; the profile row is the only desired state. **Not yet implemented:** petroglyph-n20i.3 (the subscription queue and subscribe action), petroglyph-n20i.9 (the ordered source-root change action), petroglyph-n20i.11 (one delta cursor keyed profileId), petroglyph-n20i.12 (the hourly renewer). Today only the reauthorization fallback `registerGraphSubscription` (`packages/api/src/onedrive-lifecycle.ts`) creates a drive-root subscription and stores no id.
+4. **The registry is keyed `(profileId, provider)` and holds all Graph state; the profile row holds none.** **Holds today** for the table and the profile schema; adapter reads and writes are pending petroglyph-n20i.3 (the subscription queue and subscribe action) and petroglyph-n20i.12 (the hourly renewer). `syncProfileSchema` (`packages/core/src/sync-profile.ts`), `packages/infra/dynamodb.tf`; tests `packages/infra/src/graph-subscriptions-table.integration.test.ts` "holds one registry row per profile and provider" and "returns only the subscriptions expiring inside the renewal horizon".
+5. **Destination and delivery cursor are client state in the vault; the server holds neither, and the plugin refuses a destination inside the profile's source root.** **Not yet implemented:** petroglyph-n20i.5 (drop destinationVaultPath from contracts), petroglyph-n20i.14 (plugin holds destination, cursor and written-file record in the vault), petroglyph-n20i.15 (plugin refuses to write inside the profile's own source root). Today `syncProfileSchema` (`packages/core/src/sync-profile.ts`) stores `destinationVaultPath`, `createProfileEndpoint` (`packages/api/src/profiles.ts`) writes it, and `drainFilesFeed` (`packages/plugin/src/main.ts`) reads it.
+6. **There is no server-side active profile; every profile-scoped route names its profile.** **Not yet implemented:** petroglyph-n20i.17 (finish the profile-scoped surface, no active, page by after). Today `createProfileEndpoint` sets `active: isFirst`, `putProfileEndpoint` deactivates siblings, `deleteProfileEndpoint` promotes the newest remaining profile, and `createFilesRouter` (`packages/staging-delivery/src/app.ts`) scopes `/files` to the first profile that is `active` and `enabled`.
+7. **A soft-deleted profile answers flat `410 Gone` `{ "error": "This profile has been deleted." }` on every profile-scoped route; `410` means stop, never prune; a walk in flight stops and staged writes are conditional on `deletedAt` absent.** **Not yet implemented:** petroglyph-n20i.6 (soft delete with deletedAt, purgedAt and reader guard), petroglyph-n20i.17 (profile-scoped routes and reachable 410), petroglyph-n20i.8 (stop a walk when its profile is deleted), petroglyph-n20i.14 (plugin stops on 410 and prunes nothing). Today `deleteProfileEndpoint` hard-deletes and answers 204, no `deletedAt` or 410 exists, and the plugin never deletes vault files.
+8. **The change log is append-only per profile with monotonic `seq`; a redelivery appends nothing and burns its `seq`; a restage appends a new `seq`; the feed serves `seq` order and advances past delete rows without serving them.** **Holds today.** `DynamoDBStagedChangeLog` (`packages/staging-contracts/src/change-log-ddb.ts`), `applyStaged` and `applyDeleted` (`packages/staging-consumer/src/index-apply.ts`), `buildFeed` (`packages/staging-delivery/src/feed.ts`); tests `packages/staging-contracts/src/change-log-ddb.integration.test.ts` "orders by seq, not by itemId, across a page that crosses the single-digit boundary", "a redelivered change appends no second row and burns the allocated seq", "a re-staged item with a new eTag appends a new seq, so a cursor behind it sees it again"; `packages/staging-delivery/src/feed.test.ts` "advances the cursor past delete rows without serving them".
+9. **The client cursor is opaque `{profileId, seq}`; no provider token or `deltaLink` reaches a client; `/files` is scoped to the caller's JWT `userId` and an owned profile.** **Holds today.** `encodeFeedCursor` and `decodeFeedCursor` (`packages/staging-delivery/src/cursor.ts`), `createFilesRouter` (`packages/staging-delivery/src/app.ts`); tests `packages/staging-delivery/src/cursor.test.ts` "round-trips an opaque cursor token carrying the log seq", `packages/staging-delivery/src/app.test.ts` "rejects a cursor bound to a profile the user does not own (auth scoping)", "rejects a cursor from the old itemId-watermark format, so the client resets once"; `packages/staging-delivery/src/delivery.integration.test.ts` "advances past a delete row without serving it or leaking a provider token".
+10. **A page's events and its new `deltaLink` commit in one conditional transaction; page size is capped at 100 items and the continuation bell is enqueued before the commit; a deferred row holds only a terminal `deltaLink`.** **Not yet implemented:** petroglyph-n20i.10 (commit a page and its deltaLink in one conditional transaction), petroglyph-n20i.11 (one delta cursor keyed profileId, retire delta-states). Today `walkDelta` writes the connection-keyed `DynamoDBDeltaStateStore` (`packages/ingest-onedrive/src/delta/delta-state-store-ddb.ts`) after landing page events (terminal `deltaLink` directly, or a deferred resume `nextLink` written by `runDeltaSync` in `packages/ingest-onedrive/src/adapter/sync.ts`), with no transaction across events and token; `walkDelta` budgets 20 pages or 180 s and has no 100-item transaction cap.
+11. **The plugin skips a download only when the entry's `eTag` and the recorded vault path both match and the vault file exists; a feed entry carries `eTag`.** **Holds today.** `writeFeedEntry` (`packages/plugin/src/main.ts`), `FeedEntry` and `buildFeed` (`packages/staging-delivery/src/feed.ts`); tests `packages/plugin/src/main.test.ts` "skips an item whose version and recorded path the vault already holds", "downloads and writes when the recorded path differs from the path the entry resolves to", "downloads and writes when the recorded path matches but the vault file is absent"; `packages/staging-delivery/src/feed.test.ts` "projects the record's version onto the entry".
+12. **A sync drain writes only inside the vault and never deletes a vault file; removing vault files is an explicit opt-in on the deleting device only.** **Holds today** for writes inside the vault and no drain deleting; the opt-in removal is not implemented (petroglyph-n20i.14 (plugin state in the vault)). `vaultPathsFor` and `resolveVaultRoot` (`packages/plugin/src/feed.ts`), `drainFilesFeed` (`packages/plugin/src/main.ts`); tests `packages/plugin/src/feed.test.ts` "rejects a relative path that climbs out of the vault", `packages/plugin/src/main.test.ts` "writes nothing when the destination escapes the vault" and "writes nothing for a feed entry whose relative path escapes the vault".
+13. **The epoch-reset rule: when `firstSeq > cursor + 1`, the log restarted in a new epoch, so the client replays from the beginning and prunes by replay instead of reading a truncated log as every file deleted.** **Not yet implemented; no owner bead.** Today the change log has no epoch and no `firstSeq` read; a source-root change leaves staged rows and change log intact (`putProfileEndpoint` logs a warning only), and the client restarts only after a `400` cursor rejection (`drainFilesFeed` in `packages/plugin/src/main.ts`).
+14. **A missed notification is a latency bug, never a data-loss bug: the catch-up sweep and the plugin poll are independent backstops.** **Holds today.** `createScheduledSweep` (`packages/ingest-onedrive/src/catch-up.ts`), `startSyncPolling` (`packages/plugin/src/main.ts`); tests `packages/ingest-onedrive/src/catch-up.test.ts` "enqueues one bell per healthy connection" and `packages/plugin/src/main.test.ts` "starts sync polling when oneDrive is connected on load". The sweep schedule, Sync Now and dedupe are owned by [docs/ops.md](ops.md).
