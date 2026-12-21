@@ -1,3 +1,7 @@
+> **SUPERSEDED.** This plan records the first design and is kept as history. The current sync lifecycle
+> is [docs/sync-lifecycle.md](../docs/sync-lifecycle.md); `/files/changes`, `/sync/run`, `file_records`
+> and `sync_jobs` here describe the legacy surface that Delivery 3 retires (`petroglyph-m0jc.3`).
+
 # Plan: Petroglyph — Phase 1 PDF Sync
 
 > Source: [ARCHITECTURE.md](../ARCHITECTURE.md), [docs/authentication.md](../docs/authentication.md)
@@ -150,7 +154,7 @@ The plugin settings and command palette expose three reset commands:
 
 ### What to build
 
-Implement the Lifecycle Notification Lambda, reachable via a dedicated `lifecycleNotificationUrl` registered on the Graph subscription. On `reauthorizationRequired`: attempt lazy token refresh and subscription renewal; if that succeeds, no user action is needed; if it fails, mark `oneDriveStatus: "reconnect_required"` with a `reason` in DynamoDB. On `subscriptionRemoved`: mark `reconnect_required` immediately. The plugin's next `/status` poll detects the `reconnect_required` state and surfaces a labelled prompt explaining the reason, with a "Reconnect OneDrive" button that re-initiates the Phase 3 PKCE flow.
+Implement the Lifecycle Notification Lambda, reachable via a dedicated `lifecycleNotificationUrl` registered on the Graph subscription. On `reauthorizationRequired`: attempt a token refresh and subscription renewal; if that succeeds, no user action is needed; if it fails, mark `oneDriveStatus: "reconnect_required"` with a `reason` in DynamoDB. On `subscriptionRemoved`: mark `reconnect_required` immediately. The plugin's next `/status` poll detects the `reconnect_required` state and surfaces a labelled prompt explaining the reason, with a "Reconnect OneDrive" button that re-initiates the Phase 3 PKCE flow.
 
 ### Acceptance criteria
 
