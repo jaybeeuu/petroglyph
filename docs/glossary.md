@@ -39,11 +39,15 @@ For how these terms behave in the flow, see [sync-lifecycle.md](sync-lifecycle.m
 
 Two independent flags decide whether a profile runs and whether its files are served.
 
-- `active` selects the profile: its `sourceFolderPath` is the walk's root and its
-  `destinationVaultPath` is where the plugin writes. `POST /profiles` activates the first profile
-  (`packages/api/src/profiles.ts`) and `PUT /profiles/:id` deactivates the others, so at most one
-  profile is active (`packages/api/src/profiles-crud.ts`); the ingest walk covers the root of every
-  profile that is both `active` and `enabled` (`packages/ingest-onedrive/src/lambda.ts`).
+- `active` marks a profile the server has picked for legacy selection and ingest. Today
+  `POST /profiles` sets the first profile active (`packages/api/src/profiles.ts`),
+  `PUT /profiles/:id` rejects deactivating the active profile and deactivates siblings, and
+  `DELETE /profiles/:id` promotes the newest remaining profile (`packages/api/src/profiles-crud.ts`).
+  The ingest walk runs every profile that is both `active` and `enabled`
+  (`packages/ingest-onedrive/src/lambda.ts`); it walks the drive root and filters by each profile's
+  `sourceFolderPath` (`packages/ingest-onedrive/src/delta/delta-walk.ts`). The settled design
+  removes server-side `active` (not yet implemented: `petroglyph-n20i.17`; see
+  [sync-lifecycle.md](sync-lifecycle.md) invariant 6).
 - `enabled` marks the profile the delivery feed serves. `GET /files` and `GET /files/{itemId}` scope
   to the first profile that is both `active` and `enabled`.
 

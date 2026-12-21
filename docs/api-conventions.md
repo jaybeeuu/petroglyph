@@ -11,8 +11,8 @@ translation wins: the contracts package gives each operation an exact response
 schema, so nesting would relocate the same information.
 
 ```json
-GET  /profiles            [ { "profileId": "default", "active": true } ]
-GET  /profiles/default     { "profileId": "default", "active": true }
+GET  /profiles                                        [ { "profileId": "3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c", "active": true } ]
+GET  /profiles/3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c   { "profileId": "3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c", "active": true }
 GET  /files                { "files": [ … ], "nextToken": "eyJwcm9maWxl…" }
 ```
 

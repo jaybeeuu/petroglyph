@@ -422,7 +422,7 @@ The adapter's per-connection Graph delta state (Delivery 1), superseding the per
 | `destinationVaultPath`   | String      | Vault folder that replaces the `handwritten` root; blank keeps it; an escape is rejected          |
 | `pollingIntervalMinutes` | Number      | How often to poll for changes (default: `5`)                                                      |
 | `enabled`                | Boolean     | Whether the profile participates in sync runs (default: `true`)                                   |
-| `active`                 | Boolean     | `true` once OneDrive is connected and the profile is live                                         |
+| `active`                 | Boolean     | Legacy server-side selection flag — see [Profile selection](glossary.md#profile-selection)        |
 | `createdAt`              | String      | ISO 8601                                                                                          |
 | `updatedAt`              | String      | ISO 8601                                                                                          |
 
