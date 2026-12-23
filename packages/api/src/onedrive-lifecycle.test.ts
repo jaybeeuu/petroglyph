@@ -124,7 +124,8 @@ describe("POST /onedrive/lifecycle", () => {
     expect(await response.text()).toBe("handshake-token");
   });
 
-  it("writes no connection status when a subscription is removed", async () => {
+  it("logs the removal and writes no connection status when a subscription is removed", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const response = await app.request("/onedrive/lifecycle", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -140,6 +141,9 @@ describe("POST /onedrive/lifecycle", () => {
     });
 
     expect(response.status).toBe(202);
+    expect(warnSpy).toHaveBeenCalledWith("[onedrive-lifecycle] subscription removed", {
+      subscriptionId: "sub-123",
+    });
     expect(usersStatusUpdate()).toBeUndefined();
   });
 
@@ -183,21 +187,15 @@ describe("POST /onedrive/lifecycle", () => {
 
     expect(response.status).toBe(202);
 
-    await vi.waitFor(() => {
-      const call = mockFetch.mock.calls.find(
-        ([url]) => url === "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-      );
-      expect(call).toBeDefined();
-      return call;
-    });
+    const tokenCall = mockFetch.mock.calls.find(
+      ([url]) => url === "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    );
+    expect(tokenCall).toBeDefined();
 
-    const renewCall = await vi.waitFor(() => {
-      const call = mockFetch.mock.calls.find(
-        ([url]) => url === "https://graph.microsoft.com/v1.0/subscriptions/sub-123/reauthorize",
-      );
-      expect(call).toBeDefined();
-      return call;
-    });
+    const renewCall = mockFetch.mock.calls.find(
+      ([url]) => url === "https://graph.microsoft.com/v1.0/subscriptions/sub-123/reauthorize",
+    );
+    expect(renewCall).toBeDefined();
 
     const [, renewOptions] = renewCall as [string, RequestInit];
     expect(renewOptions.method).toBe("POST");
@@ -205,9 +203,7 @@ describe("POST /onedrive/lifecycle", () => {
       "Bearer new-access-token",
     );
 
-    await vi.waitFor(() => {
-      expect(updateCalls()).toHaveLength(2);
-    });
+    expect(updateCalls()).toHaveLength(2);
 
     const updateCommands = updateCalls().map(([command]) => command as { input: unknown });
     const tokenUpdate = updateCommands.find(
@@ -301,14 +297,12 @@ describe("POST /onedrive/lifecycle", () => {
 
     expect(response.status).toBe(202);
 
-    await vi.waitFor(() => {
-      const statusUpdate = usersStatusUpdate();
-      expect(statusUpdate).toBeDefined();
-      expect(
-        (statusUpdate?.input as { ExpressionAttributeValues: { [key: string]: unknown } })
-          .ExpressionAttributeValues[":status"],
-      ).toBe("connected");
-    });
+    const statusUpdate = usersStatusUpdate();
+    expect(statusUpdate).toBeDefined();
+    expect(
+      (statusUpdate?.input as { ExpressionAttributeValues: { [key: string]: unknown } })
+        .ExpressionAttributeValues[":status"],
+    ).toBe("connected");
 
     const deleteCall = mockFetch.mock.calls.find(
       ([url]) => url === "https://graph.microsoft.com/v1.0/subscriptions/sub-123",
@@ -359,14 +353,12 @@ describe("POST /onedrive/lifecycle", () => {
 
     expect(response.status).toBe(202);
 
-    await vi.waitFor(() => {
-      const statusUpdate = usersStatusUpdate();
-      expect(statusUpdate).toBeDefined();
-      expect(
-        (statusUpdate?.input as { ExpressionAttributeValues: { [key: string]: unknown } })
-          .ExpressionAttributeValues[":status"],
-      ).toBe("connected");
-    });
+    const statusUpdate = usersStatusUpdate();
+    expect(statusUpdate).toBeDefined();
+    expect(
+      (statusUpdate?.input as { ExpressionAttributeValues: { [key: string]: unknown } })
+        .ExpressionAttributeValues[":status"],
+    ).toBe("connected");
 
     const deleteCall = mockFetch.mock.calls.find(
       ([url]) => url === "https://graph.microsoft.com/v1.0/subscriptions/sub-124",
@@ -412,67 +404,5 @@ describe("POST /onedrive/lifecycle", () => {
     expect(attemptedUrls).toContain("https://graph.microsoft.com/v1.0/subscriptions/sub-456");
     expect(attemptedUrls).toContain("https://graph.microsoft.com/v1.0/subscriptions");
     expect(usersStatusUpdate()).toBeUndefined();
-  });
-
-  it("returns 202 after reauthorization work finishes", async () => {
-    setupDbMock([
-      { command: GetCommand, response: { Item: { refreshToken: "existing-refresh-token" } } },
-    ]);
-    mockFetch.mockImplementation((url: string) => {
-      if (url === "https://login.microsoftonline.com/common/oauth2/v2.0/token") {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              access_token: "new-access-token",
-              refresh_token: "new-refresh-token",
-              expires_in: 3600,
-            }),
-        } as Response);
-      }
-      if (url === "https://graph.microsoft.com/v1.0/subscriptions/sub-123/reauthorize") {
-        return Promise.resolve({
-          ok: true,
-        } as Response);
-      }
-      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
-    });
-
-    const response = await app.request("/onedrive/lifecycle", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        value: [
-          {
-            lifecycleEvent: "reauthorizationRequired",
-            clientState: "user-123",
-            subscriptionId: "sub-123",
-          },
-        ],
-      }),
-    });
-
-    expect(response.status).toBe(202);
-    await vi.waitFor(() => {
-      expect(usersStatusUpdate()?.input.ExpressionAttributeValues[":status"]).toBe("connected");
-    });
-    expect(updateCalls()).toHaveLength(2);
-  });
-
-  it("returns 202 after lifecycle processing succeeds", async () => {
-    const response = await app.request("/onedrive/lifecycle", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        value: [
-          {
-            lifecycleEvent: "subscriptionRemoved",
-            clientState: "user-789",
-          },
-        ],
-      }),
-    });
-
-    expect(response.status).toBe(202);
   });
 });

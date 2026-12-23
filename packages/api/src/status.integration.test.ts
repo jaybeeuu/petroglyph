@@ -113,6 +113,87 @@ describe("GET /status against LocalStack DynamoDB", () => {
     expect(status).toMatchObject({ oneDriveStatus: "never_connected" });
   }, 60_000);
 
+  it("answers 200 and never_connected when the legacy default profile is soft-deleted", async () => {
+    const userId = "user-deleted-default";
+    await putProfile(userId, {
+      profileId: `default:${userId}`,
+      oneDriveConnected: true,
+      deletedAt: "2024-06-01T00:00:00.000Z",
+    });
+
+    const status = await getStatus(userId);
+
+    expect(status).toMatchObject({
+      oneDrive: { connected: false },
+      oneDriveStatus: "never_connected",
+    });
+  }, 60_000);
+
+  it("does not report reconnect_required for a live profile with no registry row", async () => {
+    const userId = "user-missing-row";
+    await putProfile(userId, { profileId: "profile-no-row" });
+
+    const status = await getStatus(userId);
+
+    expect(status).toMatchObject({
+      oneDrive: { connected: false },
+      oneDriveStatus: "never_connected",
+    });
+  }, 60_000);
+
+  it("does not report reconnect_required when a failed row sits beside a profile with no row", async () => {
+    const userId = "user-failed-and-missing-row";
+    await putProfile(userId, { profileId: "profile-failed" });
+    await putProfile(userId, { profileId: "profile-no-row" });
+    await putSubscription("profile-failed", "failed");
+
+    const status = await getStatus(userId);
+
+    expect(status).toMatchObject({
+      oneDrive: { connected: false },
+      oneDriveStatus: "never_connected",
+    });
+  }, 60_000);
+
+  it("falls back to the legacy marker when a live profile is pending beside a failed one", async () => {
+    const userId = "user-pending-and-failed";
+    await putProfile(userId, {
+      profileId: `default:${userId}`,
+      oneDriveConnected: true,
+    });
+    await putProfile(userId, { profileId: "profile-failed" });
+    await putProfile(userId, { profileId: "profile-pending" });
+    await putSubscription("profile-failed", "failed");
+    await putSubscription("profile-pending", "pending");
+
+    const status = await getStatus(userId);
+
+    expect(status).toMatchObject({ oneDrive: { connected: true }, oneDriveStatus: "connected" });
+  }, 60_000);
+
+  it("treats a malformed registry row as invalid rather than failed", async () => {
+    const userId = "user-malformed-row";
+    await putProfile(userId, { profileId: "profile-malformed" });
+    await dynamo.send(
+      new PutCommand({
+        TableName: GRAPH_SUBSCRIPTIONS_TABLE,
+        Item: {
+          profileId: "profile-malformed",
+          provider: "onedrive",
+          root: "/drives/drive-1/root",
+          subscriptionState: "failed",
+        },
+      }),
+    );
+
+    const status = await getStatus(userId);
+
+    expect(status).toMatchObject({
+      oneDrive: { connected: false },
+      oneDriveStatus: "never_connected",
+    });
+  }, 60_000);
+
   async function getStatus(
     userId: string,
   ): Promise<{ oneDrive: { connected: boolean }; oneDriveStatus: string }> {
@@ -131,7 +212,7 @@ describe("GET /status against LocalStack DynamoDB", () => {
   /** Writes a stored profile row, with the schema fields a reader needs. */
   async function putProfile(
     userId: string,
-    overrides: { profileId: string; deletedAt?: string },
+    overrides: { profileId: string; deletedAt?: string; oneDriveConnected?: boolean },
   ): Promise<void> {
     await dynamo.send(
       new PutCommand({
@@ -140,7 +221,6 @@ describe("GET /status against LocalStack DynamoDB", () => {
           userId,
           name: "A profile",
           sourceFolderPath: "Notes",
-          destinationVaultPath: "vault",
           pollingIntervalMinutes: 5,
           enabled: true,
           active: true,
