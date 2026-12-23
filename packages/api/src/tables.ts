@@ -6,3 +6,10 @@
 export function syncProfilesTableName(): string {
   return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
 }
+
+/**
+ * The subscription registry's table name. Same rules as above.
+ */
+export function graphSubscriptionsTableName(): string {
+  return process.env["GRAPH_SUBSCRIPTIONS_TABLE"] ?? "petroglyph-graph-subscriptions-default";
+}

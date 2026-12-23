@@ -1,9 +1,11 @@
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { getStatus } from "@petroglyph/contracts/operations";
-import { defaultProfileIdForUser } from "@petroglyph/core";
+import { defaultProfileIdForUser, isDeletedProfile, listProfiles } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
+import { readSubscription, type SubscriptionReadResult } from "./subscriptions.js";
+import { syncProfilesTableName } from "./tables.js";
 
 export type OneDriveStatus =
   | "connected"
@@ -17,38 +19,21 @@ export interface StatusResponse {
   oneDriveStatus: OneDriveStatus;
 }
 
-function syncProfilesTable(): string {
-  return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
-}
-
-function usersTable(): string {
-  return process.env["USERS_TABLE"] ?? "petroglyph-users-default";
-}
-
-interface UserStatusRecord {
-  oneDriveStatus?: string;
-}
-
 /**
- * What a SyncProfile read says about the profile: a live row, a row carrying
- * `deletedAt`, or no row at all. The three are separate answers, so the caller
- * matches on `kind` instead of reading a pair of booleans that conflates them.
+ * What a SyncProfile read says about the profile: a live row, or no usable row
+ * (absent or carrying `deletedAt`). A soft-deleted profile is not a live marker,
+ * so `/status` does not read its `oneDriveConnected`.
  */
-type SyncProfileStatus =
-  | { kind: "live"; oneDriveConnected: boolean }
-  | { kind: "deleted" }
-  | { kind: "missing" };
+type SyncProfileStatus = { kind: "live"; oneDriveConnected: boolean } | { kind: "missing" };
 
-function parseUserStatus(item: unknown): UserStatusRecord {
-  if (typeof item !== "object" || item === null || Array.isArray(item)) {
-    return {};
-  }
-
-  const value = item as { [key: string]: unknown };
-  return typeof value["oneDriveStatus"] === "string"
-    ? { oneDriveStatus: value["oneDriveStatus"] }
-    : {};
+/** What the connection's registry rows say, counted over its live profiles. */
+interface SubscriptionSummary {
+  liveProfiles: number;
+  failedProfiles: number;
+  activeProfiles: number;
 }
+
+type LiveProfilesResult = { kind: "profiles"; profileIds: string[] } | { kind: "error" };
 
 function parseSyncProfileStatus(item: unknown): SyncProfileStatus {
   if (typeof item !== "object" || item === null || Array.isArray(item)) {
@@ -57,7 +42,7 @@ function parseSyncProfileStatus(item: unknown): SyncProfileStatus {
 
   const value = item as { [key: string]: unknown };
   if (typeof value["deletedAt"] === "string") {
-    return { kind: "deleted" };
+    return { kind: "missing" };
   }
 
   return { kind: "live", oneDriveConnected: value["oneDriveConnected"] === true };
@@ -67,7 +52,7 @@ async function fetchSyncProfileStatus(userId: string): Promise<SyncProfileStatus
   try {
     const result = await docClient().send(
       new GetCommand({
-        TableName: syncProfilesTable(),
+        TableName: syncProfilesTableName(),
         Key: { userId, profileId: defaultProfileIdForUser(userId) },
       }),
     );
@@ -78,56 +63,91 @@ async function fetchSyncProfileStatus(userId: string): Promise<SyncProfileStatus
   }
 }
 
-async function fetchStoredReconnectRequired(userId: string): Promise<boolean> {
+/**
+ * The profiles a connection still serves. A profile carrying `deletedAt` is
+ * gone, so its subscription says nothing about the connection and it is not
+ * counted in the live set.
+ */
+async function fetchLiveProfileIds(userId: string): Promise<LiveProfilesResult> {
   try {
-    const result = await docClient().send(
-      new GetCommand({
-        TableName: usersTable(),
-        Key: { userId },
-      }),
-    );
-    const { oneDriveStatus } = parseUserStatus(result.Item);
-
-    if (oneDriveStatus === "reconnect_required" || oneDriveStatus === "disconnected") {
-      return true;
-    }
-    return false;
+    const profiles = await listProfiles(docClient(), syncProfilesTableName(), userId);
+    return {
+      kind: "profiles",
+      profileIds: profiles
+        .filter((profile) => !isDeletedProfile(profile))
+        .map((profile) => profile.profileId),
+    };
   } catch (err) {
-    console.error("[status] Failed to fetch user record from DynamoDB", err);
-    return false;
+    console.error("[status] Failed to list SyncProfiles from DynamoDB", err);
+    return { kind: "error" };
   }
+}
+
+async function summariseSubscriptions(profileIds: string[]): Promise<SubscriptionSummary> {
+  const results = await Promise.allSettled(
+    profileIds.map((profileId) => readSubscription(profileId)),
+  );
+  const reads = results.map((result): SubscriptionReadResult => {
+    if (result.status === "fulfilled") {
+      return result.value;
+    }
+    console.error("[status] Failed to read a profile's subscription state", result.reason);
+    return { kind: "error" };
+  });
+
+  return {
+    liveProfiles: profileIds.length,
+    failedProfiles: reads.filter((read) => read.kind === "state" && read.state === "failed").length,
+    activeProfiles: reads.filter((read) => read.kind === "state" && read.state === "active").length,
+  };
+}
+
+/**
+ * `reconnect_required` is derived, never stored: a connection needs reconnect
+ * only when there is at least one live profile and every live profile's
+ * registry row is `failed`, and one `active` row clears it. Any other answer —
+ * pending, missing, invalid, errored, zero live profiles, or a failed profile
+ * list — stops the rule, and the legacy connection marker answers as it did
+ * before the registry is populated.
+ */
+function deriveOneDriveStatus(options: {
+  summary: SubscriptionSummary;
+  syncProfileStatus: SyncProfileStatus;
+}): OneDriveStatus {
+  const { summary, syncProfileStatus } = options;
+
+  if (summary.liveProfiles > 0 && summary.failedProfiles === summary.liveProfiles) {
+    return "reconnect_required";
+  }
+  if (summary.activeProfiles > 0) {
+    return "connected";
+  }
+  if (syncProfileStatus.kind === "live") {
+    return syncProfileStatus.oneDriveConnected ? "connected" : "reconnect_required";
+  }
+  return "never_connected";
 }
 
 export const getStatusEndpoint = defineEndpoint(getStatus, async (_input, c: AppContext) => {
   const username = c.get("username");
   const userId = c.get("userId");
 
-  const [syncProfileStatus, storedReconnectRequired] = await Promise.all([
+  const [syncProfileStatus, liveProfiles] = await Promise.all([
     fetchSyncProfileStatus(userId),
-    fetchStoredReconnectRequired(userId),
+    fetchLiveProfileIds(userId),
   ]);
 
-  // Every profile-scoped route answers 410 once `deletedAt` is set, status
-  // included, so the client stops asking. The body carries no status: a plugin
-  // that read a soft-deleted profile as "every file vanished" would empty the
-  // vault, which is the one thing deletion must never do.
-  if (syncProfileStatus.kind === "deleted") {
-    return c.json({ error: "This profile has been deleted." }, 410);
-  }
-
-  const oneDriveConnected =
-    syncProfileStatus.kind === "live" && syncProfileStatus.oneDriveConnected;
-  const oneDriveStatus = storedReconnectRequired
-    ? "reconnect_required"
-    : oneDriveConnected
-      ? "connected"
-      : syncProfileStatus.kind === "live"
-        ? "reconnect_required"
-        : "never_connected";
+  // Without the profile list the live set is unknown, so no registry row can
+  // count and the legacy marker answers, as for every other unknown.
+  const summary =
+    liveProfiles.kind === "error"
+      ? { liveProfiles: 0, failedProfiles: 0, activeProfiles: 0 }
+      : await summariseSubscriptions(liveProfiles.profileIds);
+  const oneDriveStatus = deriveOneDriveStatus({ summary, syncProfileStatus });
 
   const body: StatusResponse = {
     github: { connected: true, username },
-    oneDrive: { connected: oneDriveStatus === "connected" && oneDriveConnected },
+    oneDrive: { connected: oneDriveStatus === "connected" },
     oneDriveStatus,
   };
 
