@@ -368,6 +368,9 @@ importers:
       '@aws-sdk/client-dynamodb':
         specifier: ^3.1024.0
         version: 3.1024.0
+      '@aws-sdk/client-dynamodb-streams':
+        specifier: 3.1024.0
+        version: 3.1024.0
       '@types/jszip':
         specifier: ^3.4.1
         version: 3.4.1
@@ -649,6 +652,9 @@ importers:
       esbuild:
         specifier: ^0.28.0
         version: 0.28.0
+      testcontainers:
+        specifier: ^10.17.0
+        version: 10.28.0(supports-color@10.2.2)
       vitest:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@25.5.2)(supports-color@10.2.2)(tsx@4.21.0)(yaml@2.8.3)

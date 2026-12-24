@@ -11,11 +11,15 @@ export const syncProfileResponseSchema = z.object({
   userId: z.string().min(1),
   name: z.string().min(1),
   sourceFolderPath: z.string().min(1),
-  destinationVaultPath: z.string().min(1),
   pollingIntervalMinutes: z.number().int().positive(),
   enabled: z.boolean(),
   active: z.boolean(),
   initialSyncEnabled: z.boolean(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
+  /**
+   * Set once the profile is soft-deleted. It reaches the client on a read by id,
+   * which still answers `200`; the profile-scoped routes answer `410` instead.
+   */
+  deletedAt: z.string().min(1).optional(),
 });

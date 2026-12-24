@@ -21,8 +21,16 @@ function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
 }
 
-function deltaTokensTableName(): string {
-  return process.env["DELTA_TOKENS_TABLE"] ?? "petroglyph-delta-tokens-default";
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+function deltaCursorTableName(): string {
+  return requiredEnv("DELTA_CURSOR_TABLE");
 }
 
 function syncProfilesTableName(): string {
@@ -100,7 +108,7 @@ async function deleteDeltaToken(profileId: string): Promise<void> {
   try {
     await docClient().send(
       new DeleteCommand({
-        TableName: deltaTokensTableName(),
+        TableName: deltaCursorTableName(),
         Key: { profileId },
       }),
     );

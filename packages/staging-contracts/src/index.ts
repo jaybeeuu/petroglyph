@@ -6,7 +6,12 @@ export {
 } from "./events.js";
 export type { FileStagedData, FileDeletedData } from "./events.js";
 export { eTagSchema } from "./e-tag.js";
-export { deriveStagingKey, stagingPrefix, STAGING_LAYOUT_VERSION } from "./keys.js";
+export {
+  deriveStagingKey,
+  deriveStagingPrefix,
+  stagingPrefix,
+  STAGING_LAYOUT_VERSION,
+} from "./keys.js";
 export { detectType } from "./type.js";
 export type { MimeType } from "./type.js";
 export { stage } from "./stage.js";

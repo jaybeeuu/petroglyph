@@ -15,4 +15,12 @@ export interface StagedIndexStore {
    */
   listUnderPath(profileId: string, path: string): Promise<StagedRecord[]>;
   removeUnderPath(profileId: string, path: string): Promise<void>;
+  /**
+   * One page of a profile's staged records, ordered by itemId, for the profile
+   * purge. `cursor` is the last itemId of the previous page.
+   */
+  listByProfile(
+    profileId: string,
+    options?: { limit?: number; cursor?: string },
+  ): Promise<{ records: StagedRecord[]; nextCursor?: string }>;
 }

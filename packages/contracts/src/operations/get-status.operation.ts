@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { defineOperation } from "../operation.js";
+import { flatErrorSchema } from "../responses/error.js";
 
 /**
  * `username` is optional because the handler copies it from the JWT, and an
@@ -18,6 +19,10 @@ import { defineOperation } from "../operation.js";
  * - `never_connected`: no live connection on the vault row or the user record.
  * - `reconnect_required`: the stored grant or the user record says the
  *   connection died.
+ *
+ * `410` is the profile's state, not a failure of the request: once `deletedAt`
+ * is set every profile-scoped route answers it, so status carries the legacy
+ * flat deleted-profile body instead of a status body.
  */
 export const oneDriveStatusSchema = z.enum([
   "connected",
@@ -40,5 +45,5 @@ export const getStatus = defineOperation({
   path: "/status",
   summary: "Report the user's sync status",
   tags: ["status"],
-  responses: { 200: statusResponseSchema },
+  responses: { 200: statusResponseSchema, 410: flatErrorSchema },
 });

@@ -146,6 +146,7 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
       index,
       objectStore,
       changeLog,
+      isProfileLive: () => Promise.resolve(true),
       log: () => undefined,
     };
     handler = createDispatchHandler(dependencies);

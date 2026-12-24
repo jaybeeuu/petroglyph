@@ -29,6 +29,16 @@ export function stagingPrefix(scope: { profileId: string }): string {
 }
 
 /**
+ * staging/v1/<profileId>/ — everything one profile owns under the staging
+ * layout, with a trailing slash so it is a segment boundary and never matches
+ * a longer profile id (`p1` cannot match `p10`). The purge deletes only
+ * objects and rows under this prefix.
+ */
+export function deriveStagingPrefix(input: { profileId: string }): string {
+  return `${stagingPrefix({ profileId: input.profileId })}/`;
+}
+
+/**
  * staging/v1/<profileId>/<relativePath>/<name> — the layout version lives in
  * the key so layout changes are additive (never a coordinated deploy).
  * `name` is kept verbatim; no extension surgery.
@@ -41,5 +51,5 @@ export function deriveStagingKey(input: {
   assertSafeSegment(input.relativePath, "relativePath");
   assertSafeSegment(input.name, "name");
 
-  return `${stagingPrefix({ profileId: input.profileId })}/${input.relativePath}/${input.name}`;
+  return `${deriveStagingPrefix({ profileId: input.profileId })}${input.relativePath}/${input.name}`;
 }

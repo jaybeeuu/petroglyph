@@ -263,7 +263,7 @@ A single writer is a correctness constraint: Microsoft invalidates a refresh tok
 - A dead grant (`invalid_grant`) persists `reconnectRequired: true` only when the row still holds the presented refresh token and the conditional write applied — subsequent resolves fast-fail until `POST /onedrive/connect` rewrites the record.
 - **No record for the connection ⇒ reconnect required** (treated the same as a dead grant).
 
-The legacy `refresh_tokens` table is no longer a copy of the OneDrive grant. It survives for the GitHub credential (`tokenHash=sha256(refreshToken)`) and for the one-time OAuth state records, and a OneDrive rotation never writes to it. The adapter's Graph delta link is a connection-keyed row in `delta_states`, superseding the per-profile `delta_tokens` table used by the legacy sync path.
+The legacy `refresh_tokens` table is no longer a copy of the OneDrive grant. It survives for the GitHub credential (`tokenHash=sha256(refreshToken)`) and for the one-time OAuth state records, and a OneDrive rotation never writes to it. The legacy components' `refresh_tokens` storage is **DEPRECATED** (kept for rollback, not deleted) and dies with the api at 6.6.5. The adapter's Graph delta link is not connection-keyed: a cursor is the read position of the walk that advanced it, so it is one row per `profileId` in `delta_tokens` (schema in §4). One `(userId, provider)` row cannot hold a read position per profile, because every profile on a connection walks the same drive and one shared cursor would move past another profile's changes.
 
 ### Reconnection
 
@@ -316,35 +316,38 @@ In every `reconnect_required` case the plugin surfaces a **"Reconnect OneDrive"*
 
 ## 3. Sync Profiles
 
-A **Sync Profile** binds a source (an OneDrive folder) to a destination (an Obsidian vault path) with associated settings. Profiles are stored server-side in DynamoDB so they are available across all plugin instances (e.g. home laptop and work laptop).
+A **Sync Profile** binds a source (an OneDrive folder) to a destination (an Obsidian vault path) with associated settings. The server stores the profile in DynamoDB so its definition reaches every plugin instance (e.g. home laptop and work laptop). The destination is not part of that definition — see [Destination](#destination).
 
 ### Profile Shape
 
 ```typescript
 interface SyncProfile {
-  profileId: string; // UUID
+  profileId: string; // UUID; the default profile uses "default"
   userId: string; // GitHub user ID
   name: string; // e.g. "Work Notes"
-  source: {
-    provider: "onedrive";
-    folderPath: string; // e.g. "OnyxBoox/Work/"
-    folderId: string; // Microsoft Graph item ID (stable across renames)
-  };
-  destination: {
-    vaultPath: string; // e.g. "handwritten/work/"
-  };
-  settings: {
-    conflictMode: "overwrite"; // OneDrive always wins (Phase 1)
-    deletionMode: "sync" | "retain"; // configurable
-  };
+  sourceFolderPath: string; // e.g. "OnyxBoox/Work", canonical form
+  pollingIntervalMinutes: number; // default 5
+  enabled: boolean; // participates in the delivery feed
+  active: boolean; // walked by the legacy catch-up sweep
+  initialSyncEnabled: boolean;
   createdAt: string; // ISO 8601
   updatedAt: string;
 }
 ```
 
+There is no destination field: the server neither accepts nor returns one.
+
+### Destination
+
+The vault folder a profile syncs into is plugin state, held in the plugin's data file as `profileDestinations`, keyed by `profileId`. `createProfile` and `editProfile` write an entry once the server confirms the profile, and `deleteProfile` removes one once the server confirms the delete.
+
+No profile list read writes the map. A `GET /profiles` answer that omits a row — an eventually consistent read, or a failed request — used to erase the destination, so the map is written only by the three profile mutations. A list that omits a profile leaves its destination in place, and the profile gets it back when a list returns it again.
+
+Only a delete this device confirms removes an entry. A profile deleted on another device therefore leaves one string behind, and the cost is only that string: the plugin reads the map for a profile a list returned, so nothing can reach the entry.
+
 ### Plugin UI
 
-Profiles can be created, edited, and deleted from the plugin's Obsidian settings panel. Each operation calls the corresponding API endpoint (`POST /profiles`, `PATCH /profiles/:id`, `DELETE /profiles/:id`) and then refreshes the local state via `loadProfiles()`.
+Profiles can be created, edited, and deleted from the plugin's Obsidian settings panel. Each operation calls the corresponding API endpoint (`POST /profiles`, `PUT /profiles/:id`, `DELETE /profiles/:id`) and then refreshes the local state via `loadProfiles()`.
 
 A connected user with no profile is a normal state, because connect establishes the connection only. The settings panel and a manual sync both show `No profiles yet - create one to start syncing`, and the plugin syncs nothing until the user creates a profile.
 
@@ -354,8 +357,8 @@ On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is c
 
 - Each plugin instance selects **one active profile** from the user's profile list (Phase 1).
 - The active profile ID is persisted in plugin-local settings but the API is the authoritative source. On every `loadProfiles()` call, if any profile carries `active: true` from the server, that value overwrites the locally-stored ID. The local value is used only as a fallback when the API returns no active profile.
-- Profile _definitions_ (source, destination, settings) are always read from the cloud API, ensuring changes propagate across devices without manual reconfiguration.
-- `loadProfiles()` also cleans up any locally-stored changeTokens whose profile IDs no longer appear in the API response — a profile that has been deleted server-side will have its sync checkpoint removed locally on the next load.
+- Profile _definitions_ (source and settings) are always read from the cloud API, ensuring changes propagate across devices without manual reconfiguration. The destination is the exception: it stays on the device that set it, so two devices can write into different vault folders.
+- `loadProfiles()` also cleans up any locally-stored changeTokens whose profile IDs no longer appear in the API response — a profile that has been deleted server-side will have its sync checkpoint removed locally on the next load. Destinations do not take part in this cleanup; see [Destination](#destination).
 - Future phases may allow multiple active profiles per vault.
 
 ---
@@ -400,16 +403,20 @@ The connection-keyed token vault, and the only store any reader or writer uses f
 | `updatedAt`         | String      | ISO 8601; part of the CAS write condition                           |
 | `reconnectRequired` | Boolean     | `true` once the grant is invalid, until `/connect` rewrites the row |
 
-### `delta_states`
+### `delta_tokens`
 
-The adapter's per-connection Graph delta state (Delivery 1), superseding the per-profile `delta_tokens` table used by the legacy sync path (deprecated, kept for rollback).
+The adapter's per-profile Graph delta cursor: one row per profile, holding the terminal delta link of that profile's last finished walk. The connection-keyed `delta_states` table is retired — its `(userId, provider)` key could not keep two profiles on one connection apart.
 
-| Attribute   | Type        | Description                                   |
-| ----------- | ----------- | --------------------------------------------- |
-| `userId`    | String (PK) | Connection owner                              |
-| `provider`  | String (SK) | `onedrive`                                    |
-| `deltaLink` | String      | The Graph delta link the adapter resumes from |
-| `updatedAt` | String      | ISO 8601                                      |
+| Attribute    | Type        | Description                                                                                       |
+| ------------ | ----------- | ------------------------------------------------------------------------------------------------- |
+| `profileId`  | String (PK) | The profile the walk reads for                                                                    |
+| `deltaLink`  | String?     | The terminal `@odata.deltaLink` the profile's last finished walk ended on; absent on a legacy row |
+| `deltaToken` | String?     | The legacy sync worker's token; not a cursor                                                      |
+| `updatedAt`  | String      | ISO 8601                                                                                          |
+
+**Two writers share this row, and neither may replace it.** The adapter writes `deltaLink` and `updatedAt`; the legacy sync worker writes `deltaToken` and `updatedAt`, until it retires. The write domains are disjoint: the adapter owns `deltaLink` and the legacy worker owns `deltaToken`; `updatedAt` is shared and moved by either writer. Each write sets only its own cursor attribute, because a whole-item put from either side replaces the row and drops the other's cursor — a `/sync/run` that put the item would erase the adapter's `deltaLink`, and the next walk would re-enumerate the whole drive. That constraint is not cosmetic: it is what lets the two sync paths share one row while the legacy worker is still live. A conditional commit on this row must compare the exact `deltaLink` it read, never `updatedAt`, because a legacy `/sync/run` write moves `updatedAt` without touching the cursor (`petroglyph-n20i.10` owns the conditional commit).
+
+The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A stored cursor always names a finished walk: the adapter writes only the terminal `@odata.deltaLink`, after every page has been handed to the event log, and a deferred walk leaves the cursor row untouched. The continuation bell carries the walk's resume `@odata.nextLink` for the one profile it names, so the row never holds a transient pagination position. If a continuation message is lost, the next nudge restarts from the last terminal cursor and re-walks pages already landed; the event log dedupes the repeats, so nothing is lost.
 
 ### `sync_profiles`
 
@@ -419,14 +426,13 @@ The adapter's per-connection Graph delta state (Delivery 1), superseding the per
 | `profileId`              | String (SK) | Profile identifier. Always a `randomUUID` from `POST /profiles`; no other path creates a profile. |
 | `name`                   | String      | Human-readable profile name                                                                       |
 | `sourceFolderPath`       | String      | OneDrive folder path to watch, in canonical form — see [glossary](glossary.md#terms)              |
-| `destinationVaultPath`   | String      | Vault folder that replaces the `handwritten` root; blank keeps it; an escape is rejected          |
 | `pollingIntervalMinutes` | Number      | How often to poll for changes (default: `5`)                                                      |
 | `enabled`                | Boolean     | Whether the profile participates in sync runs (default: `true`)                                   |
 | `active`                 | Boolean     | Legacy server-side selection flag — see [Profile selection](glossary.md#profile-selection)        |
 | `createdAt`              | String      | ISO 8601                                                                                          |
 | `updatedAt`              | String      | ISO 8601                                                                                          |
 
-`userId` as partition key means all profiles for a user are co-located, making list-by-user the primary key query rather than a GSI scan. Source and destination are stored as flat string fields rather than nested maps — the current single-provider design doesn't require the extra indirection.
+`userId` as partition key means all profiles for a user are co-located, making list-by-user the primary key query rather than a GSI scan. Source is stored as a flat string field rather than a nested map — the current single-provider design doesn't require the extra indirection. The destination is not stored here at all; it is plugin state, see [Destination](#destination).
 
 ---
 

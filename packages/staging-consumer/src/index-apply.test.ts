@@ -47,6 +47,22 @@ function createIndexStore(): StagedIndexStore & { records: StagedRecord[] } {
         ),
       );
     },
+    listByProfile(profileId: string, listOptions: { limit?: number; cursor?: string } = {}) {
+      const ordered = records
+        .filter((record) => record.profileId === profileId)
+        .sort((left, right) => left.itemId.localeCompare(right.itemId));
+      const after =
+        listOptions.cursor === undefined
+          ? ordered
+          : ordered.filter((record) => record.itemId > (listOptions.cursor ?? ""));
+      const limit = listOptions.limit ?? 1000;
+      const page = after.slice(0, limit);
+      const nextCursor = after.length > page.length ? page[page.length - 1]?.itemId : undefined;
+      return Promise.resolve({
+        records: page,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+      });
+    },
     removeUnderPath(profileId, path) {
       const doomed = records.filter(
         (r) =>

@@ -2,14 +2,21 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 /**
- * The per-connection delta bell. Every producer — the scheduled catch-up sweep,
- * the adapter's own page-continuation and a user's Sync Now — publishes this
- * same body, and the adapter consumes it. One definition, in the contracts
- * package, so a producer cannot drift from the consumer.
+ * The delta bell. A connection bell carries `{userId, provider}` and covers
+ * every eligible profile on the connection. A continuation bell adds
+ * `profileId`, so its invocation walks only that profile; a deferred walk's
+ * continuation also carries the `@odata.nextLink` it resumes from in
+ * `resumeLink`, while the cursor row stays at the last terminal deltaLink.
+ * Every producer — the scheduled catch-up sweep, the adapter's own
+ * continuations and a user's Sync Now — publishes this body, and the adapter
+ * consumes it. One definition, in the contracts package, so a producer cannot
+ * drift from the consumer.
  */
 export const deltaTriggerSchema = z.object({
   userId: z.string().min(1),
   provider: z.string().min(1),
+  profileId: z.string().min(1).optional(),
+  resumeLink: z.string().min(1).optional(),
 });
 
 export type DeltaTrigger = z.infer<typeof deltaTriggerSchema>;

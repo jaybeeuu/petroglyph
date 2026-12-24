@@ -8,20 +8,18 @@ import {
 import type { EndpointInput } from "@petroglyph/contracts";
 import {
   getProfile,
+  isConditionalCheckFailure,
   isValidSourceFolderPath,
   listProfiles,
   normalizeSourceFolderPath,
-  updateProfile,
-  deleteProfile,
+  softDeleteProfile,
   SOURCE_FOLDER_REQUIRED_MESSAGE,
+  updateProfile,
 } from "@petroglyph/core";
 import type { SyncProfile } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
-
-function syncProfilesTableName(): string {
-  return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
-}
+import { syncProfilesTableName } from "./tables.js";
 
 function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
@@ -41,7 +39,6 @@ type ProfileUpdate = Partial<
     SyncProfile,
     | "name"
     | "sourceFolderPath"
-    | "destinationVaultPath"
     | "pollingIntervalMinutes"
     | "enabled"
     | "initialSyncEnabled"
@@ -80,9 +77,6 @@ function profileUpdateFrom(body: PutProfileBody, updatedAt: string): ProfileUpda
     ...(body.name !== undefined && { name: body.name }),
     ...(body.sourceFolderPath !== undefined && {
       sourceFolderPath: normalizeSourceFolderPath(body.sourceFolderPath),
-    }),
-    ...(body.destinationVaultPath !== undefined && {
-      destinationVaultPath: body.destinationVaultPath,
     }),
     ...(body.pollingIntervalMinutes !== undefined && {
       pollingIntervalMinutes: body.pollingIntervalMinutes,
@@ -141,7 +135,16 @@ export const putProfileEndpoint = defineEndpoint(
       normalizeSourceFolderPath(updates.sourceFolderPath) !==
         normalizeSourceFolderPath(existing.sourceFolderPath);
     const update = profileUpdateFrom(updates, new Date().toISOString());
-    await updateProfile(docClient(), syncProfilesTableName(), userId, profileId, update);
+    try {
+      await updateProfile(docClient(), syncProfilesTableName(), userId, profileId, update);
+    } catch (error) {
+      // A deleted profile is read only. The read above can only catch a profile
+      // that was already deleted; the write's condition catches the race.
+      if (!isConditionalCheckFailure(error)) {
+        throw error;
+      }
+      return c.json({ error: "This profile has been deleted." }, 410);
+    }
     const updated = mergeProfile(existing, update);
     const deactivatedProfileIds: string[] = [];
     if (updates.active === true) {
@@ -173,7 +176,21 @@ export const deleteProfileEndpoint = defineEndpoint(
     if (existing === null || existing.userId !== userId) {
       return c.json({ error: "Profile not found" }, 404);
     }
-    await deleteProfile(docClient(), syncProfilesTableName(), userId, profileId);
+    // A repeat delete asks for a state the row is already in, so it succeeds and
+    // writes nothing: the first deletedAt stays.
+    const outcome = await softDeleteProfile(
+      docClient(),
+      syncProfilesTableName(),
+      userId,
+      profileId,
+      new Date().toISOString(),
+    );
+    if (outcome === "missing") {
+      return c.json({ error: "Profile not found" }, 404);
+    }
+    if (outcome === "already-deleted") {
+      return new Response(null, { status: 200 });
+    }
     await deleteFileRecordsForProfile(profileId);
     const remaining = await listProfiles(docClient(), syncProfilesTableName(), userId);
     const others = remaining.filter((p) => p.profileId !== profileId);
@@ -186,6 +203,6 @@ export const deleteProfileEndpoint = defineEndpoint(
         updatedAt: new Date().toISOString(),
       });
     }
-    return new Response(null, { status: 204 });
+    return new Response(null, { status: 200 });
   },
 );

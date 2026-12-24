@@ -2,7 +2,7 @@ import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { getStatus, type OneDriveStatus } from "@petroglyph/contracts/operations";
-import { listProfiles, type TokenRecord } from "@petroglyph/core";
+import { listProfiles, type SyncProfile, type TokenRecord } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 import { ONEDRIVE_PROVIDER, readConnection } from "./token-vault.js";
@@ -60,18 +60,27 @@ async function fetchUserStatus(userId: string): Promise<UserStatusRecord> {
 }
 
 /**
- * Whether the caller has at least one profile, read from the profile store.
- * Called only when a connection is established, so a disconnected user never
- * pays for the read. A failed read reports presence, because an unknown state
- * must not prompt a user to create a profile they may already have.
+ * What the caller's profile rows say: at least one live profile, only
+ * soft-deleted profiles, or nothing live. Called only when a connection is
+ * established, so a disconnected user never pays for the read. A failed read
+ * reports presence, because an unknown state must not prompt a user to create a
+ * profile they may already have.
  */
-async function fetchHasProfile(userId: string): Promise<boolean> {
+type ProfilePresence = { kind: "live"; hasProfile: boolean } | { kind: "deleted" };
+
+async function fetchProfilePresence(userId: string): Promise<ProfilePresence> {
   try {
-    const profiles = await listProfiles(docClient(), syncProfilesTableName(), userId);
-    return profiles.length > 0;
+    const profiles = await listProfiles(docClient(), syncProfilesTableName(), userId, {
+      includeDeleted: true,
+    });
+    const live = profiles.some((candidate: SyncProfile) => candidate.deletedAt === undefined);
+    if (!live && profiles.some((candidate: SyncProfile) => candidate.deletedAt !== undefined)) {
+      return { kind: "deleted" };
+    }
+    return { kind: "live", hasProfile: live };
   } catch (err) {
     console.error("[status] Failed to fetch profiles from DynamoDB", err);
-    return true;
+    return { kind: "live", hasProfile: true };
   }
 }
 
@@ -93,13 +102,21 @@ export const getStatusEndpoint = defineEndpoint(getStatus, async (_input, c: App
     connection?.reconnectRequired === true || userStatus.oneDriveStatus === "reconnect_required";
   const hasConnection = connection !== null || userStatus.oneDriveStatus === "connected";
 
-  const oneDriveStatus: OneDriveStatus = reconnectRequired
-    ? "reconnect_required"
-    : !hasConnection
-      ? "never_connected"
-      : (await fetchHasProfile(userId))
-        ? "connected"
-        : "connected_no_profile";
+  let oneDriveStatus: OneDriveStatus;
+  if (reconnectRequired) {
+    oneDriveStatus = "reconnect_required";
+  } else if (!hasConnection) {
+    oneDriveStatus = "never_connected";
+  } else {
+    const presence = await fetchProfilePresence(userId);
+    // A soft-deleted profile is gone, not absent: status carries the same flat
+    // 410 as the other profile-scoped routes so a plugin stops instead of
+    // reading the deleted profile as "every file vanished".
+    if (presence.kind === "deleted") {
+      return c.json({ error: "This profile has been deleted." }, 410);
+    }
+    oneDriveStatus = presence.hasProfile ? "connected" : "connected_no_profile";
+  }
 
   const body: StatusResponse = {
     github: { connected: true, username },
