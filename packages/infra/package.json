@@ -19,5 +19,8 @@
     "jszip": "^3.10.1",
     "testcontainers": "^10.17.0",
     "yaml": "2.8.3"
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
   }
 }
