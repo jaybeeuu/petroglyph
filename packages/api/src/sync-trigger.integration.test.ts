@@ -33,8 +33,9 @@ interface ErrorEnvelope {
   error: { code: string; message: string };
 }
 
-/** The profile row a request names. Only the id and the deletion marker matter here. */
-type ProfileRow = Pick<SyncProfile, "userId" | "profileId" | "deletedAt">;
+/** The profile row a request names. The fields that decide eligibility and deletion matter here. */
+type ProfileRow = Pick<SyncProfile, "userId" | "profileId"> &
+  Partial<Pick<SyncProfile, "deletedAt" | "enabled" | "active">>;
 
 describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQS", () => {
   let container: StartedTestContainer;
@@ -173,8 +174,8 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
       name: "Main",
       sourceFolderPath: "notes",
       pollingIntervalMinutes: 5,
-      enabled: true,
-      active: true,
+      enabled: row.enabled ?? true,
+      active: row.active ?? true,
       initialSyncEnabled: true,
       createdAt: "2026-09-01T00:00:00.000Z",
       updatedAt: "2026-09-01T00:00:00.000Z",
@@ -215,7 +216,7 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
     }
   }
 
-  it("answers 202 and enqueues one bell addressed to the connection's FIFO group", async () => {
+  it("answers 202 and enqueues one bell addressed to the named profile", async () => {
     await storeProfile({ userId: "user-42", profileId: "profile-1" });
     await storeConnection({ userId: "user-42", reconnectRequired: false });
 
@@ -225,13 +226,13 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
     expect(await response.json()).toStrictEqual({ status: "queued" });
     expect(await drainBells()).toStrictEqual([
       {
-        bell: { userId: "user-42", provider: "onedrive" },
+        bell: { userId: "user-42", provider: "onedrive", profileId: "profile-1" },
         messageGroupId: "user-42:onedrive",
       },
     ]);
   }, 60_000);
 
-  it("collapses a second Sync Now inside the dedupe window into the bell already queued", async () => {
+  it("collapses a second Sync Now for the same profile inside the dedupe window", async () => {
     await storeProfile({ userId: "user-double-click", profileId: "profile-1" });
     await storeConnection({ userId: "user-double-click", reconnectRequired: false });
 
@@ -241,11 +242,61 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
     expect([first.status, second.status]).toStrictEqual([202, 202]);
     expect(await drainBells()).toStrictEqual([
       {
-        bell: { userId: "user-double-click", provider: "onedrive" },
+        bell: { userId: "user-double-click", provider: "onedrive", profileId: "profile-1" },
         messageGroupId: "user-double-click:onedrive",
       },
     ]);
   }, 60_000);
+
+  it("keeps one delivery per profile so two profiles' triggers do not collapse", async () => {
+    await storeProfile({ userId: "user-two-profiles", profileId: "profile-1" });
+    await storeProfile({ userId: "user-two-profiles", profileId: "profile-2" });
+    await storeConnection({ userId: "user-two-profiles", reconnectRequired: false });
+
+    const first = await post("user-two-profiles", "profile-1");
+    const repeat = await post("user-two-profiles", "profile-1");
+    const second = await post("user-two-profiles", "profile-2");
+
+    expect([first.status, repeat.status, second.status]).toStrictEqual([202, 202, 202]);
+    const bells = await drainBells();
+    expect(bells).toHaveLength(2);
+    expect(bells.map((queued) => queued.bell)).toEqual(
+      expect.arrayContaining([
+        { userId: "user-two-profiles", provider: "onedrive", profileId: "profile-1" },
+        { userId: "user-two-profiles", provider: "onedrive", profileId: "profile-2" },
+      ]),
+    );
+  }, 60_000);
+
+  it.each([
+    { name: "inactive", enabled: true, active: false },
+    { name: "disabled", enabled: false, active: true },
+  ])(
+    "rejects an $name profile with profile_inactive and walks no other profile",
+    async ({ enabled, active }) => {
+      await storeProfile({
+        userId: "user-ineligible",
+        profileId: "profile-ineligible",
+        enabled,
+        active,
+      });
+      await storeProfile({
+        userId: "user-ineligible",
+        profileId: "profile-eligible",
+        enabled: true,
+        active: true,
+      });
+      await storeConnection({ userId: "user-ineligible", reconnectRequired: false });
+
+      const response = await post("user-ineligible", "profile-ineligible");
+      const body = (await response.json()) as ErrorEnvelope;
+
+      expect(response.status).toBe(409);
+      expect(body.error.code).toBe("profile_inactive");
+      expect(await drainBells()).toStrictEqual([]);
+    },
+    60_000,
+  );
 
   it("answers 410 with profile_deleted and enqueues nothing once the profile is soft-deleted", async () => {
     await storeProfile({

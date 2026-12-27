@@ -33,15 +33,16 @@ function error(code: string, message: string): { error: { code: string; message:
 }
 
 /**
- * Sync Now for one profile: enqueue one delta bell for the caller's OneDrive
- * connection and answer 202. The walk belongs to the adapter, so this handler
+ * Sync Now for one profile: enqueue one delta bell addressed to the named
+ * profile and answer 202. The walk belongs to the adapter, so this handler
  * never resolves an access token and never calls Graph — it reads the named
  * profile and the connection state, then hands the bell to the queue.
  *
  * The profile is named in the path, never resolved from a server-side active
- * flag: an unknown profile answers `404`, and a soft-deleted one answers `410`
- * from the moment `deletedAt` is written, so no deleted profile can still be
- * walked.
+ * flag: an unknown profile answers `404`, a soft-deleted one answers `410`
+ * from the moment `deletedAt` is written, and a disabled or inactive profile
+ * answers `409`, so no deleted or unwalkable profile can still be walked and
+ * no bell can fall back to another profile on the connection.
  */
 export function createSyncTriggerEndpoint(
   deps: SyncTriggerDeps,
@@ -56,6 +57,15 @@ export function createSyncTriggerEndpoint(
       return c.json(
         error("profile_deleted", "This profile has been deleted. Stop syncing it."),
         410,
+      );
+    }
+    if (!profile.enabled || !profile.active) {
+      return c.json(
+        error(
+          "profile_inactive",
+          "This profile is disabled or inactive. Enable and activate it before syncing.",
+        ),
+        409,
       );
     }
 
@@ -78,7 +88,11 @@ export function createSyncTriggerEndpoint(
         409,
       );
     }
-    await deps.enqueueDeltaTrigger({ userId, provider: ONEDRIVE_PROVIDER });
+    await deps.enqueueDeltaTrigger({
+      userId,
+      provider: ONEDRIVE_PROVIDER,
+      profileId: profile.profileId,
+    });
     return c.json({ status: "queued" }, 202);
   });
 }
@@ -106,9 +120,10 @@ export function createSyncTriggerEnqueuer(
         createDeltaTriggerSend({
           queueUrl: resolveQueueUrl(),
           bell,
-          // A connection's Sync Now is one delivery: a double click inside SQS's
-          // five-minute window collapses instead of walking the drive twice.
-          dedupeIdentity: `${bell.userId}:${bell.provider}`,
+          // A profile's Sync Now is one delivery: a double click inside SQS's
+          // five-minute window collapses instead of walking the profile twice,
+          // while two profiles on one connection stay distinct deliveries.
+          dedupeIdentity: `${bell.userId}:${bell.provider}:${bell.profileId ?? "all"}`,
         }),
       ),
     );

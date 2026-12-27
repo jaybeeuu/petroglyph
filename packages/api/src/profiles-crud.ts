@@ -9,6 +9,7 @@ import type { EndpointInput } from "@petroglyph/contracts";
 import {
   getProfile,
   isConditionalCheckFailure,
+  isDeletedProfile,
   isValidSourceFolderPath,
   listProfiles,
   normalizeSourceFolderPath,
@@ -114,13 +115,18 @@ export const putProfileEndpoint = defineEndpoint(
     const userId = c.get("userId");
     const profileId = input.params.id;
     const updates = input.body;
+    const existing = await getProfile(docClient(), syncProfilesTableName(), userId, profileId);
+    // A deleted profile is read only: answer the flat 410 before any body
+    // validation or active-profile 409, so no PUT body can mutate or mask it.
+    if (existing !== null && existing.userId === userId && isDeletedProfile(existing)) {
+      return c.json({ error: "This profile has been deleted." }, 410);
+    }
     if (
       updates.sourceFolderPath !== undefined &&
       !isValidSourceFolderPath(updates.sourceFolderPath)
     ) {
       return c.json({ error: SOURCE_FOLDER_REQUIRED_MESSAGE }, 400);
     }
-    const existing = await getProfile(docClient(), syncProfilesTableName(), userId, profileId);
     if (existing === null || existing.userId !== userId) {
       return c.json({ error: "Profile not found" }, 404);
     }
@@ -177,7 +183,8 @@ export const deleteProfileEndpoint = defineEndpoint(
       return c.json({ error: "Profile not found" }, 404);
     }
     // A repeat delete asks for a state the row is already in, so it succeeds and
-    // writes nothing: the first deletedAt stays.
+    // writes nothing: the first deletedAt stays. Cleanup and promotion still run
+    // below so a retry after a partial failure converges idempotently.
     const outcome = await softDeleteProfile(
       docClient(),
       syncProfilesTableName(),
@@ -188,20 +195,20 @@ export const deleteProfileEndpoint = defineEndpoint(
     if (outcome === "missing") {
       return c.json({ error: "Profile not found" }, 404);
     }
-    if (outcome === "already-deleted") {
-      return new Response(null, { status: 200 });
-    }
     await deleteFileRecordsForProfile(profileId);
-    const remaining = await listProfiles(docClient(), syncProfilesTableName(), userId);
-    const others = remaining.filter((p) => p.profileId !== profileId);
-    if (existing.active && others.length > 0) {
-      const newest = others.reduce((best: SyncProfile, p: SyncProfile) =>
-        p.createdAt > best.createdAt ? p : best,
-      );
-      await updateProfile(docClient(), syncProfilesTableName(), userId, newest.profileId, {
-        active: true,
-        updatedAt: new Date().toISOString(),
-      });
+    if (existing.active) {
+      const remaining = await listProfiles(docClient(), syncProfilesTableName(), userId);
+      const others = remaining.filter((p) => p.profileId !== profileId);
+      const hasActiveOther = others.some((p) => p.active);
+      if (!hasActiveOther && others.length > 0) {
+        const newest = others.reduce((best: SyncProfile, p: SyncProfile) =>
+          p.createdAt > best.createdAt ? p : best,
+        );
+        await updateProfile(docClient(), syncProfilesTableName(), userId, newest.profileId, {
+          active: true,
+          updatedAt: new Date().toISOString(),
+        });
+      }
     }
     return new Response(null, { status: 200 });
   },
