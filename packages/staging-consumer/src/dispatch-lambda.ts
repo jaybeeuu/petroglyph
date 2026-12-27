@@ -1,6 +1,7 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
+import { SYNC_PROFILE_ID_INDEX_NAME } from "@petroglyph/core";
 import {
   DynamoDBStagedChangeLog,
   DynamoDBStagedIndexStore,
@@ -33,8 +34,6 @@ function stagedRetentionSeconds(): number | undefined {
   const seconds = Number.parseInt(raw, 10);
   return Number.isNaN(seconds) ? undefined : seconds;
 }
-
-const profileIdIndexName = "profileId-index";
 
 /** The projected profile attributes the liveness lookup trusts, validated at the edge. */
 const profileRowSchema = z.object({
@@ -91,7 +90,7 @@ export class LiveProfileLookup {
       const result = await this.#client.send(
         new QueryCommand({
           TableName: this.#tableName,
-          IndexName: profileIdIndexName,
+          IndexName: SYNC_PROFILE_ID_INDEX_NAME,
           KeyConditionExpression: "profileId = :profileId",
           ProjectionExpression: "userId, profileId, deletedAt",
           ExpressionAttributeValues: { ":profileId": profileId },
