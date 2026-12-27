@@ -5,6 +5,7 @@ import {
   fileStagedEvent,
   type FileDeletedData,
   type FileStagedData,
+  type LiveProfileGuard,
   type StagedChangeLog,
   type StagedIndexStore,
   type StagedObjectStore,
@@ -17,11 +18,13 @@ export interface DispatchDependencies {
   changeLog: StagedChangeLog;
   objectStore: StagedObjectStore;
   /**
-   * Whether the profile row exists and carries no `deletedAt`. A staged write
-   * for a deleted profile is skipped: the delete wins over a walk still in
-   * flight, and the purge must not leave a row written after it finished.
+   * The guard of a live profile, or null when the row is missing or carries
+   * `deletedAt`. A staged or deleted event is skipped for a deleted profile:
+   * the delete wins over a walk still in flight, and the purge must not leave
+   * a row written after it finished. The returned guard also conditions the
+   * writes themselves, so a delete that commits mid-apply rejects them.
    */
-  isProfileLive: (profileId: string) => Promise<boolean>;
+  findLiveProfile: (profileId: string) => Promise<LiveProfileGuard | null>;
   /**
    * Retention applied to newly staged rows, in seconds. Align it with the S3
    * expire-staged-pdfs lifecycle so the index row and its object age out
@@ -85,19 +88,27 @@ export function createDispatchHandler(
       if (stagedResult.success) {
         const staged = stagedResult.data as CloudEvent<FileStagedData>;
         try {
-          if (!(await deps.isProfileLive(staged.data.profileId))) {
+          const guard = await deps.findLiveProfile(staged.data.profileId);
+          if (guard === null) {
             log(
               `[dispatch] skipped petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId}: profile is deleted`,
             );
             continue;
           }
-          await applyStaged({
+          const outcome = await applyStaged({
             index: deps.index,
             changeLog: deps.changeLog,
             changeId: staged.id,
             data: staged.data,
+            guard,
             ...(deps.ttlSeconds === undefined ? {} : { ttlSeconds: deps.ttlSeconds }),
           });
+          if (outcome.status === "profile-deleted") {
+            log(
+              `[dispatch] skipped petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
           log(
             `[dispatch] applied petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId} changeType=${staged.data.changeType}`,
           );
@@ -114,13 +125,27 @@ export function createDispatchHandler(
       if (deletedResult.success) {
         const deleted = deletedResult.data as CloudEvent<FileDeletedData>;
         try {
-          await applyDeleted({
+          const guard = await deps.findLiveProfile(deleted.data.profileId);
+          if (guard === null) {
+            log(
+              `[dispatch] skipped petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
+          const outcome = await applyDeleted({
             index: deps.index,
             objectStore: deps.objectStore,
             changeLog: deps.changeLog,
             changeId: deleted.id,
             data: deleted.data,
+            guard,
           });
+          if (outcome.status === "profile-deleted") {
+            log(
+              `[dispatch] skipped petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
           log(
             `[dispatch] applied petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId} changeType=${deleted.data.changeType}`,
           );

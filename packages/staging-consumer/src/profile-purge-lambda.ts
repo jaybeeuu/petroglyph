@@ -1,10 +1,21 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import type { DynamoDBBatchResponse, DynamoDBRecord, DynamoDBStreamEvent } from "aws-lambda";
 import { markProfilePurged, type ProfilePurgeCompletion } from "@petroglyph/core";
-import { DynamoDBStagedIndexStore, S3StagedObjectStore } from "@petroglyph/staging-contracts";
+import {
+  DynamoDBStagedChangeLog,
+  DynamoDBStagedIndexStore,
+  S3StagedObjectStore,
+} from "@petroglyph/staging-contracts";
 import { z } from "zod";
-import { purgeStagedStorageForProfile, type PurgeOutcome } from "./profile-purge.js";
+import {
+  PURGE_PAGE_SIZE,
+  PURGE_ROW_BUDGET,
+  purgeStagedStorageForProfile,
+  type DeltaCursorPurgeStore,
+  type EventLogPurgeStore,
+  type PurgeOutcome,
+} from "./profile-purge.js";
 
 /**
  * The parts of a profiles-stream image the janitor reads. A stream record is
@@ -20,6 +31,11 @@ const deletedProfileImageSchema = z.looseObject({
   userId: z.object({ S: z.string().min(1) }),
   profileId: z.object({ S: z.string().min(1) }),
   deletedAt: z.object({ S: z.string().min(1) }),
+});
+
+/** The event-log key attributes the purge reads before deleting a row. */
+const eventLogRowSchema = z.object({
+  id: z.string().min(1),
 });
 
 /** The profile key a stream record carries. */
@@ -70,13 +86,14 @@ function errorLabel(error: unknown): string {
 
 /**
  * The profile-purge lambda: the profiles stream's deletion records in, the
- * profile's staged storage out, then `purgedAt` on the profile row.
+ * profile's change log, event log, delta cursor and staged storage out, then
+ * `purgedAt` on the profile row.
  *
- * A record that did not finish — a failed step or an exhausted object budget —
- * is reported as a batch item failure, so DynamoDB Streams delivers it again and
- * the purge converges from any point. A record that is not a deletion is skipped
- * silently: the event source mapping filters on the same transition, and this
- * check keeps the handler correct without it.
+ * A record that did not finish — a failed step or an exhausted budget — is
+ * reported as a batch item failure, so DynamoDB Streams delivers it again and
+ * the purge converges from any point. A record that is not a deletion is
+ * skipped silently: the event source mapping filters on the same transition,
+ * and this check keeps the handler correct without it.
  */
 export function createProfilePurgeHandler(
   deps: ProfilePurgeHandlerDeps,
@@ -134,6 +151,78 @@ function requiredEnv(name: string): string {
 }
 
 /**
+ * Deletes a profile's event-log rows by source partition. Each pass reads from
+ * the start of the partition, deletes up to the limit, and reports exhausted
+ * while a row remains, so the next delivery resumes on what is left.
+ */
+export class DynamoDBEventLogPurger implements EventLogPurgeStore {
+  readonly #client: DynamoDBDocumentClient;
+  readonly #tableName: string;
+
+  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+    this.#client = options.client;
+    this.#tableName = options.tableName;
+  }
+
+  async deleteBySource(source: string, options: { limit?: number } = {}): Promise<PurgeOutcome> {
+    const limit = options.limit ?? PURGE_ROW_BUDGET;
+    let deleted = 0;
+
+    for (;;) {
+      const remaining = limit - deleted;
+      const pageLimit = remaining <= 0 ? 1 : Math.min(remaining, PURGE_PAGE_SIZE);
+      const result = await this.#client.send(
+        new QueryCommand({
+          TableName: this.#tableName,
+          KeyConditionExpression: "#source = :source",
+          ExpressionAttributeValues: { ":source": source },
+          ProjectionExpression: "#source, #id",
+          ExpressionAttributeNames: { "#source": "source", "#id": "id" },
+          Limit: pageLimit,
+        }),
+      );
+      const items = result.Items ?? [];
+      if (items.length === 0) {
+        return { status: "complete" };
+      }
+      if (remaining <= 0) {
+        return { status: "exhausted" };
+      }
+      for (const item of items) {
+        const { id } = eventLogRowSchema.parse(item);
+        await this.#client.send(
+          new DeleteCommand({
+            TableName: this.#tableName,
+            Key: { source, id },
+          }),
+        );
+        deleted += 1;
+      }
+    }
+  }
+}
+
+/** Deletes the profile's single delta-cursor row; a missing row is success. */
+export class DynamoDBDeltaCursorPurger implements DeltaCursorPurgeStore {
+  readonly #client: DynamoDBDocumentClient;
+  readonly #tableName: string;
+
+  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+    this.#client = options.client;
+    this.#tableName = options.tableName;
+  }
+
+  async delete(profileId: string): Promise<void> {
+    await this.#client.send(
+      new DeleteCommand({
+        TableName: this.#tableName,
+        Key: { profileId },
+      }),
+    );
+  }
+}
+
+/**
  * Binds the purge to its runtime config. Built once per invocation, so the
  * stores and client serve every record in the batch and missing configuration
  * fails fast at cold start instead of at import.
@@ -150,9 +239,25 @@ function createPurgeDependencies(): Pick<ProfilePurgeHandlerDeps, "purge" | "mar
     bucket: requiredEnv("STAGED_PDFS_BUCKET"),
     region: process.env["AWS_REGION"] ?? "eu-west-2",
   });
+  const stagedChanges = new DynamoDBStagedChangeLog({
+    client,
+    tableName: requiredEnv("STAGED_CHANGES_TABLE"),
+  });
+  const eventLog = new DynamoDBEventLogPurger({
+    client,
+    tableName: requiredEnv("EVENT_LOG_TABLE"),
+  });
+  const deltaCursors = new DynamoDBDeltaCursorPurger({
+    client,
+    tableName: requiredEnv("DELTA_CURSOR_TABLE"),
+  });
 
   return {
-    purge: (profile) => purgeStagedStorageForProfile({ index, objectStore }, profile.profileId),
+    purge: (profile) =>
+      purgeStagedStorageForProfile(
+        { index, objectStore, stagedChanges, eventLog, deltaCursors },
+        profile.profileId,
+      ),
     markPurged: (profile) =>
       markProfilePurged(
         client,

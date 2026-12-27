@@ -15,6 +15,29 @@ function readInfraFile(name: string): string {
   return readFileSync(resolve(infraDirectory, name), "utf8");
 }
 
+/** Returns the `resource "<type>" "<name>" { … }` body, brace-matched. */
+function readResourceBlock(terraform: string, resourceType: string, name: string): string {
+  const header = `resource "${resourceType}" "${name}" {`;
+  const start = terraform.indexOf(header);
+  if (start === -1) {
+    throw new Error(`terraform declares no ${resourceType} ${name}`);
+  }
+  let depth = 0;
+  for (let index = start + header.length - 1; index < terraform.length; index += 1) {
+    const character = terraform[index];
+    if (character === "{") {
+      depth += 1;
+    }
+    if (character === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return terraform.slice(start, index + 1);
+      }
+    }
+  }
+  throw new Error(`the ${resourceType} ${name} block is never closed`);
+}
+
 interface DeployPolicyStatement {
   Sid?: string | undefined;
   Resource?: string | readonly string[] | undefined;
@@ -200,6 +223,79 @@ describe("infra script workflow split", () => {
     it("scopes the plan role's SSM read to the namespaced production parameter", () => {
       const script = readScript("bootstrap.sh");
       expect(script).toMatch(/parameter\/petroglyph\/production\/onedrive\/client-id/);
+    });
+  });
+
+  describe("staging tables and roles", () => {
+    it("declares the profileId-index GSI so dispatch can query a profile by profileId", () => {
+      const syncProfiles = readResourceBlock(
+        readInfraFile("dynamodb.tf"),
+        "aws_dynamodb_table",
+        "sync_profiles",
+      );
+      const gsi = /global_secondary_index\s*\{([\s\S]*?)\}/.exec(syncProfiles)?.[1];
+      expect(gsi).toBeDefined();
+      expect(gsi ?? "").toMatch(/name\s*=\s*"profileId-index"/);
+      expect(gsi ?? "").toMatch(/hash_key\s*=\s*"profileId"/);
+    });
+
+    it("caps the profile purge stream retries high enough for profiles past 3x the object budget", () => {
+      const mapping = readResourceBlock(
+        readInfraFile("lambda_staging.tf"),
+        "aws_lambda_event_source_mapping",
+        "profile_purge_profiles_stream",
+      );
+      const attempts = /maximum_retry_attempts\s*=\s*(\d+)/.exec(mapping)?.[1];
+      expect(attempts).toBeDefined();
+      expect(Number(attempts)).toBeGreaterThanOrEqual(1000);
+    });
+
+    it("gives the profile purge lambda the tables it cleans", () => {
+      const purgeFunction = readResourceBlock(
+        readInfraFile("lambda_staging.tf"),
+        "aws_lambda_function",
+        "petroglyph_profile_purge",
+      );
+      expect(purgeFunction).toMatch(
+        /DELTA_CURSOR_TABLE\s*=\s*aws_dynamodb_table\.delta_tokens\.name/,
+      );
+      expect(purgeFunction).toMatch(/EVENT_LOG_TABLE\s*=\s*aws_dynamodb_table\.event_log\.name/);
+      expect(purgeFunction).toMatch(
+        /STAGED_CHANGES_TABLE\s*=\s*aws_dynamodb_table\.staged_changes\.name/,
+      );
+    });
+
+    it("gives the dispatch role the profileId index query and live-profile condition", () => {
+      const dispatchPolicy = readResourceBlock(
+        readInfraFile("iam.tf"),
+        "aws_iam_role_policy",
+        "petroglyph_staging_dispatch_policy",
+      );
+      expect(dispatchPolicy).toContain(
+        "${aws_dynamodb_table.sync_profiles.arn}/index/profileId-index",
+      );
+      expect(dispatchPolicy).toContain("dynamodb:ConditionCheckItem");
+      expect(dispatchPolicy).toMatch(/Action\s*=\s*\["dynamodb:Query"\][\s\S]*sync_profiles/);
+    });
+
+    it("gives the purge role the changed tables and the profile GetItem", () => {
+      const purgePolicy = readResourceBlock(
+        readInfraFile("iam.tf"),
+        "aws_iam_role_policy",
+        "petroglyph_profile_purge_policy",
+      );
+      expect(purgePolicy).toMatch(
+        /Sid\s*=\s*"DynamoDBDeleteDeltaCursor"[\s\S]*?"dynamodb:DeleteItem"[\s\S]*?aws_dynamodb_table\.delta_tokens\.arn/,
+      );
+      expect(purgePolicy).toMatch(
+        /Sid\s*=\s*"DynamoDBDeleteEventLog"[\s\S]*?"dynamodb:Query",\s*"dynamodb:DeleteItem"[\s\S]*?aws_dynamodb_table\.event_log\.arn/,
+      );
+      expect(purgePolicy).toMatch(
+        /Sid\s*=\s*"DynamoDBDeleteStagedChanges"[\s\S]*?"dynamodb:Query",\s*"dynamodb:DeleteItem"[\s\S]*?aws_dynamodb_table\.staged_changes\.arn/,
+      );
+      expect(purgePolicy).toMatch(
+        /Sid\s*=\s*"DynamoDBWriteProfilePurgedAt"[\s\S]*?"dynamodb:UpdateItem",\s*"dynamodb:GetItem"[\s\S]*?aws_dynamodb_table\.sync_profiles\.arn/,
+      );
     });
   });
 

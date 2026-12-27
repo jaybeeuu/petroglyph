@@ -1,11 +1,13 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import {
   DynamoDBStagedChangeLog,
   DynamoDBStagedIndexStore,
   S3StagedObjectStore,
+  type LiveProfileGuard,
 } from "@petroglyph/staging-contracts";
+import { z } from "zod";
 import { createDispatchHandler, type DispatchDependencies } from "./dispatch.js";
 
 let cachedDocClient: DynamoDBDocumentClient | undefined;
@@ -32,29 +34,64 @@ function stagedRetentionSeconds(): number | undefined {
   return Number.isNaN(seconds) ? undefined : seconds;
 }
 
+const profileIdIndexName = "profileId-index";
+
+/** The projected profile attributes the liveness lookup trusts, validated at the edge. */
+const profileRowSchema = z.object({
+  userId: z.string().min(1),
+  profileId: z.string().min(1),
+  deletedAt: z.string().min(1).optional(),
+});
+
+/** The narrow slice of the document client the profile lookup uses. */
+export interface ProfileLookupClient {
+  send(command: QueryCommand): Promise<{
+    Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
+  }>;
+}
+
 /**
- * A live-profile lookup for one invocation. The profile table is keyed
+ * A live-profile lookup for one invocation. The table is keyed
  * `(userId, profileId)` and a staged event carries only `profileId`, so this
- * scans with a projection until the table gains a profileId index. Results are
- * cached per profileId for the invocation, so one batch touching the same
- * profile checks once.
+ * queries `profileId-index`, following `LastEvaluatedKey` until the profile's
+ * rows are exhausted. Every item is validated before its `deletedAt` decides
+ * liveness. Results are cached per profileId for the invocation, so one batch
+ * touching the same profile checks once.
  */
-function createIsProfileLive(
-  client: DynamoDBDocumentClient,
+export function createFindLiveProfile(
+  client: ProfileLookupClient,
   tableName: string,
-): (profileId: string) => Promise<boolean> {
-  const cache = new Map<string, Promise<boolean>>();
-  const lookup = async (profileId: string): Promise<boolean> => {
-    const result = await client.send(
-      new ScanCommand({
-        TableName: tableName,
-        FilterExpression: "profileId = :profileId",
-        ProjectionExpression: "profileId, deletedAt",
-        ExpressionAttributeValues: { ":profileId": profileId },
-      }),
-    );
-    const items = result.Items ?? [];
-    return items.length > 0 && items.every((item) => item["deletedAt"] === undefined);
+): (profileId: string) => Promise<LiveProfileGuard | null> {
+  const cache = new Map<string, Promise<LiveProfileGuard | null>>();
+  const lookup = async (profileId: string): Promise<LiveProfileGuard | null> => {
+    const items: z.infer<typeof profileRowSchema>[] = [];
+    let exclusiveStartKey: { [key: string]: unknown } | undefined;
+    do {
+      const result = await client.send(
+        new QueryCommand({
+          TableName: tableName,
+          IndexName: profileIdIndexName,
+          KeyConditionExpression: "profileId = :profileId",
+          ProjectionExpression: "userId, profileId, deletedAt",
+          ExpressionAttributeValues: { ":profileId": profileId },
+          ...(exclusiveStartKey === undefined ? {} : { ExclusiveStartKey: exclusiveStartKey }),
+        }),
+      );
+      for (const item of result.Items ?? []) {
+        items.push(profileRowSchema.parse(item));
+      }
+      exclusiveStartKey = result.LastEvaluatedKey;
+    } while (exclusiveStartKey !== undefined);
+
+    if (items.length === 0 || items.some((item) => item.deletedAt !== undefined)) {
+      return null;
+    }
+    const live = items[0];
+    if (live === undefined) {
+      return null;
+    }
+    return { tableName, userId: live.userId, profileId: live.profileId };
   };
   return (profileId) => {
     const cached = cache.get(profileId);
@@ -83,7 +120,7 @@ function createDependencies(): DispatchDependencies {
       bucket: requiredEnv("STAGED_PDFS_BUCKET"),
       region: process.env["AWS_REGION"] ?? "eu-west-2",
     }),
-    isProfileLive: createIsProfileLive(client, requiredEnv("SYNC_PROFILES_TABLE")),
+    findLiveProfile: createFindLiveProfile(client, requiredEnv("SYNC_PROFILES_TABLE")),
     ...(ttlSeconds === undefined ? {} : { ttlSeconds }),
   };
 }

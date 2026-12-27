@@ -1,4 +1,9 @@
-import { QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DeleteCommand,
+  QueryCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import type { CancellationReason } from "@aws-sdk/client-dynamodb";
 import {
   stagedChangeSchema,
@@ -7,6 +12,12 @@ import {
   type StagedChangeInput,
   type StagedChangeLog,
 } from "./change-log.js";
+
+import {
+  LIVE_PROFILE_CONDITION,
+  transactionCancellationCode,
+  type LiveProfileGuard,
+} from "./profile-guard.js";
 
 /**
  * Seq keys are zero-padded fixed-width decimals, so the table's lexicographic
@@ -32,11 +43,16 @@ const DEFAULT_PAGE_SIZE = 100;
 
 /** The narrow slice of DynamoDBDocumentClient the change log uses. */
 export interface ChangeLogDocumentClient {
-  send(command: QueryCommand | TransactWriteCommand | UpdateCommand): Promise<{
+  send(command: QueryCommand | TransactWriteCommand | UpdateCommand | DeleteCommand): Promise<{
     Items?: { [key: string]: unknown }[];
     Attributes?: { [key: string]: unknown };
   }>;
 }
+
+/** The outcome of one budgeted pass over a profile's partition. */
+export type PartitionPurgeOutcome =
+  | { readonly status: "complete" }
+  | { readonly status: "exhausted" };
 
 export function seqKeyFor(seq: number): string {
   if (seq <= 0 || seq >= SEQ_LIMIT) {
@@ -111,13 +127,32 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
     this.#tableName = options.tableName;
   }
 
-  async append(change: StagedChangeInput): Promise<AppendOutcome> {
-    const seq = await this.#nextSeq(change.profileId);
+  async append(change: StagedChangeInput, guard?: LiveProfileGuard): Promise<AppendOutcome> {
+    const seq =
+      guard === undefined
+        ? await this.#nextSeq(change.profileId)
+        : await this.#nextGuardedSeq(change.profileId, guard);
+    if (seq === "profile-deleted") {
+      return { status: "profile-deleted" };
+    }
+    const guardItems =
+      guard === undefined
+        ? []
+        : [
+            {
+              ConditionCheck: {
+                TableName: guard.tableName,
+                Key: { userId: guard.userId, profileId: guard.profileId },
+                ConditionExpression: LIVE_PROFILE_CONDITION,
+              },
+            },
+          ];
 
     try {
       await this.#client.send(
         new TransactWriteCommand({
           TransactItems: [
+            ...guardItems,
             {
               Put: {
                 TableName: this.#tableName,
@@ -142,6 +177,12 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
       );
       return { status: "appended" };
     } catch (error) {
+      if (
+        guard !== undefined &&
+        transactionCancellationCode(error, 0) === CONDITIONAL_CHECK_FAILED
+      ) {
+        return { status: "profile-deleted" };
+      }
       if (isDuplicateCancellation(error)) {
         return { status: "duplicate" };
       }
@@ -172,6 +213,53 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
   }
 
   /**
+   * Deletes up to `limit` rows from a profile's whole partition — change rows,
+   * the `!seq` counter and the `~change#` markers — and reports whether rows
+   * remain. Each pass reads from the start of the partition, so deletes already
+   * made are never repeated and a later delivery resumes on what is left.
+   */
+  async purgeProfile(
+    profileId: string,
+    options: { limit?: number } = {},
+  ): Promise<PartitionPurgeOutcome> {
+    const limit = options.limit ?? DEFAULT_PAGE_SIZE;
+    let deleted = 0;
+
+    for (;;) {
+      const remaining = limit - deleted;
+      const pageLimit = remaining <= 0 ? 1 : Math.min(remaining, DEFAULT_PAGE_SIZE);
+      const result = await this.#client.send(
+        new QueryCommand({
+          TableName: this.#tableName,
+          KeyConditionExpression: "profileId = :profileId",
+          ExpressionAttributeValues: { ":profileId": profileId },
+          Limit: pageLimit,
+        }),
+      );
+      const items = result.Items ?? [];
+      if (items.length === 0) {
+        return { status: "complete" };
+      }
+      if (remaining <= 0) {
+        return { status: "exhausted" };
+      }
+      for (const item of items) {
+        const seq = item["seq"];
+        if (typeof seq !== "string") {
+          throw new Error(`Staged change row for profile ${profileId} has no string seq`);
+        }
+        await this.#client.send(
+          new DeleteCommand({
+            TableName: this.#tableName,
+            Key: { profileId, seq },
+          }),
+        );
+        deleted += 1;
+      }
+    }
+  }
+
+  /**
    * Allocates the next seq from the profile's counter. This relies on a
    * single-writer-per-profile invariant: two concurrent appenders for one
    * profile can allocate 9 and 10, commit 10 first, and let a reader pass
@@ -191,6 +279,62 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
       }),
     );
     const seq = Number(result.Attributes?.["count"] ?? Number.NaN);
+    if (!Number.isInteger(seq) || seq <= 0) {
+      throw new Error(`Change log counter for profile ${profileId} returned no count`);
+    }
+    return seq;
+  }
+
+  /**
+   * Allocates a seq only while the profile row is live, so a soft delete that
+   * beats dispatch writes no counter row after the purge. A delete that lands
+   * between allocation and the log transaction still triggers the purge, which
+   * removes the counter the allocation wrote.
+   */
+  async #nextGuardedSeq(
+    profileId: string,
+    guard: LiveProfileGuard,
+  ): Promise<number | "profile-deleted"> {
+    try {
+      await this.#client.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              ConditionCheck: {
+                TableName: guard.tableName,
+                Key: { userId: guard.userId, profileId: guard.profileId },
+                ConditionExpression: LIVE_PROFILE_CONDITION,
+              },
+            },
+            {
+              Update: {
+                TableName: this.#tableName,
+                Key: { profileId, seq: COUNTER_KEY },
+                UpdateExpression: "ADD #count :one",
+                ExpressionAttributeNames: { "#count": "count" },
+                ExpressionAttributeValues: { ":one": 1 },
+              },
+            },
+          ],
+        }),
+      );
+    } catch (error) {
+      if (transactionCancellationCode(error, 0) === CONDITIONAL_CHECK_FAILED) {
+        return "profile-deleted";
+      }
+      throw error;
+    }
+
+    const counter = await this.#client.send(
+      new QueryCommand({
+        TableName: this.#tableName,
+        KeyConditionExpression: "profileId = :profileId AND #seq = :counter",
+        ExpressionAttributeNames: { "#seq": "seq" },
+        ExpressionAttributeValues: { ":profileId": profileId, ":counter": COUNTER_KEY },
+        Limit: 1,
+      }),
+    );
+    const seq = Number(counter.Items?.[0]?.["count"] ?? Number.NaN);
     if (!Number.isInteger(seq) || seq <= 0) {
       throw new Error(`Change log counter for profile ${profileId} returned no count`);
     }

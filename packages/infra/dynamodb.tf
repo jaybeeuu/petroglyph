@@ -76,6 +76,15 @@ resource "aws_dynamodb_table" "sync_profiles" {
     type = "S"
   }
 
+  # Dispatch holds only a profileId and must find the row to check liveness
+  # before it applies a staged event. The GSI answers that lookup without a
+  # table scan.
+  global_secondary_index {
+    name            = "profileId-index"
+    hash_key        = "profileId"
+    projection_type = "ALL"
+  }
+
   # The profile row is the only desired state (decision 5), so its stream record
   # is the trigger: an INSERT publishes the need for a subscription, and a
   # MODIFY on a soft delete publishes the need to remove it and purge what it

@@ -25,6 +25,8 @@ export type {
 } from "./object-store.js";
 export { stagedRecordSchema } from "./record.js";
 export type { StagedRecord } from "./record.js";
+export { LIVE_PROFILE_CONDITION, transactionCancellationCode } from "./profile-guard.js";
+export type { LiveProfileGuard } from "./profile-guard.js";
 export { DynamoDBStagedIndexStore } from "./index-store-ddb.js";
 export type { StagedIndexStore } from "./index-store.js";
 export { stagedChangeSchema, stagedChangeKindSchema, subscriptionIdOf } from "./change-log.js";

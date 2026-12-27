@@ -1,3 +1,4 @@
+import type { LiveProfileGuard } from "./profile-guard.js";
 import type { StagedRecord } from "./record.js";
 
 /**
@@ -6,7 +7,11 @@ import type { StagedRecord } from "./record.js";
  * when the record is absent.
  */
 export interface StagedIndexStore {
-  upsert(record: StagedRecord): Promise<void>;
+  /**
+   * Blind write under {profileId, itemId}. With a guard, the write commits only
+   * while that profile row is still live and is a no-op after a soft delete.
+   */
+  upsert(record: StagedRecord, guard?: LiveProfileGuard): Promise<void>;
   get(profileId: string, itemId: string): Promise<StagedRecord | null>;
   remove(profileId: string, itemId: string): Promise<void>;
   /**

@@ -465,6 +465,7 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
           "dynamodb:DeleteItem",
           "dynamodb:Query",
           "dynamodb:Scan",
+          "dynamodb:TransactWriteItems",
         ]
         Resource = aws_dynamodb_table.staged_records.arn
       },
@@ -473,17 +474,31 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
         Effect = "Allow"
         Action = [
           # The append increments the profile counter with UpdateItem and
-          # commits both rows as one TransactWriteItems call.
+          # commits both rows as one TransactWriteItems call. The guarded
+          # append allocates the counter through a transaction and reads it
+          # with Query, so the role needs both actions.
           "dynamodb:TransactWriteItems",
           "dynamodb:PutItem",
           "dynamodb:UpdateItem",
+          "dynamodb:Query",
         ]
         Resource = aws_dynamodb_table.staged_changes.arn
       },
       {
-        Sid      = "DynamoDBReadProfiles"
+        Sid    = "DynamoDBReadProfiles"
+        Effect = "Allow"
+        Action = ["dynamodb:Query"]
+        Resource = [
+          aws_dynamodb_table.sync_profiles.arn,
+          "${aws_dynamodb_table.sync_profiles.arn}/index/profileId-index",
+        ]
+      },
+      {
+        # Guarded index and change-log writes atomically check the profile is
+        # still live, so a soft delete that wins the race rejects them.
+        Sid      = "DynamoDBGuardProfileWrites"
         Effect   = "Allow"
-        Action   = ["dynamodb:Scan"]
+        Action   = ["dynamodb:ConditionCheckItem", "dynamodb:TransactWriteItems"]
         Resource = aws_dynamodb_table.sync_profiles.arn
       },
       {
@@ -506,9 +521,10 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
 }
 
 # ---------------------------------------------------------------------------
-# Profile purge role: sync_profiles stream read → staged_records delete →
-# staged object delete under the staging prefix. The profile domain keeps the
-# row (soft delete); this role deletes only storage the staging domain owns.
+# Profile purge role: sync_profiles stream read → staged rows, change log,
+# delta cursor and event log cleanup → staged object delete under the staging
+# prefix, then purgedAt. The profile domain keeps the row (soft delete); this
+# role deletes only storage the staging domain owns.
 # ---------------------------------------------------------------------------
 
 resource "aws_iam_role" "petroglyph_profile_purge_role" {
@@ -547,9 +563,27 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
         Resource = aws_dynamodb_table.staged_records.arn
       },
       {
+        Sid      = "DynamoDBDeleteStagedChanges"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.staged_changes.arn
+      },
+      {
+        Sid      = "DynamoDBDeleteDeltaCursor"
+        Effect   = "Allow"
+        Action   = ["dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.delta_tokens.arn
+      },
+      {
+        Sid      = "DynamoDBDeleteEventLog"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.event_log.arn
+      },
+      {
         Sid      = "DynamoDBWriteProfilePurgedAt"
         Effect   = "Allow"
-        Action   = ["dynamodb:UpdateItem"]
+        Action   = ["dynamodb:UpdateItem", "dynamodb:GetItem"]
         Resource = aws_dynamodb_table.sync_profiles.arn
       },
       {

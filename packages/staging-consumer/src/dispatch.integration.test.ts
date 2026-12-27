@@ -2,7 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { CreateBucketCommand, S3Client } from "@aws-sdk/client-s3";
 import { CreateTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  PutCommand,
+  QueryCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import type { SQSEvent, SQSRecord } from "aws-lambda";
 import type { CloudEvent } from "@petroglyph/events";
 import {
@@ -18,6 +23,7 @@ const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
 const STAGED_RECORDS_TABLE = "staged-records-int";
 const STAGED_CHANGES_TABLE = "staged-changes-int";
+const SYNC_PROFILES_TABLE = "sync-profiles-int";
 const STAGED_PDFS_BUCKET = "petroglyph-staged-pdfs-int";
 const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n%%EOF");
 
@@ -74,6 +80,7 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
   let index: DynamoDBStagedIndexStore;
   let changeLog: DynamoDBStagedChangeLog;
   let objectStore: S3StagedObjectStore;
+  let docClient: DynamoDBDocumentClient;
   let handler: ReturnType<typeof createDispatchHandler>;
 
   beforeAll(async () => {
@@ -121,6 +128,28 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
       }),
     );
 
+    await dynamo.send(
+      new CreateTableCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        KeySchema: [
+          { AttributeName: "userId", KeyType: "HASH" },
+          { AttributeName: "profileId", KeyType: "RANGE" },
+        ],
+        AttributeDefinitions: [
+          { AttributeName: "userId", AttributeType: "S" },
+          { AttributeName: "profileId", AttributeType: "S" },
+        ],
+        GlobalSecondaryIndexes: [
+          {
+            IndexName: "profileId-index",
+            KeySchema: [{ AttributeName: "profileId", KeyType: "HASH" }],
+            Projection: { ProjectionType: "ALL" },
+          },
+        ],
+        BillingMode: "PAY_PER_REQUEST",
+      }),
+    );
+
     const s3 = new S3Client({
       region: REGION,
       endpoint,
@@ -129,8 +158,9 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
     });
     await s3.send(new CreateBucketCommand({ Bucket: STAGED_PDFS_BUCKET }));
 
+    docClient = DynamoDBDocumentClient.from(dynamo);
     index = new DynamoDBStagedIndexStore({
-      client: DynamoDBDocumentClient.from(dynamo),
+      client: docClient,
       tableName: STAGED_RECORDS_TABLE,
     });
     objectStore = new S3StagedObjectStore({
@@ -139,14 +169,31 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
       client: s3,
     });
     changeLog = new DynamoDBStagedChangeLog({
-      client: DynamoDBDocumentClient.from(dynamo),
+      client: docClient,
       tableName: STAGED_CHANGES_TABLE,
     });
+    await docClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: { userId: "user-1", profileId: "profile-1" },
+      }),
+    );
+    await docClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: { userId: "user-1", profileId: "profile-2" },
+      }),
+    );
     const dependencies: DispatchDependencies = {
       index,
       objectStore,
       changeLog,
-      isProfileLive: () => Promise.resolve(true),
+      findLiveProfile: (profileId) =>
+        Promise.resolve({
+          tableName: SYNC_PROFILES_TABLE,
+          userId: "user-1",
+          profileId,
+        }),
       log: () => undefined,
     };
     handler = createDispatchHandler(dependencies);
@@ -279,5 +326,116 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
     expect(response.batchItemFailures).toEqual([]);
     expect(await objectStore.get(s3Key)).toBeNull();
     expect(await index.get("profile-1", "item-2")).toBeNull();
+  }, 60_000);
+
+  it("writes no staged row or change-log row when the profile is deleted between lookup and apply", async () => {
+    const userId = "user-race-stage";
+    const profileId = "profile-race-stage";
+    await docClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: { userId, profileId },
+      }),
+    );
+    const raceHandler = createDispatchHandler({
+      index,
+      objectStore,
+      changeLog,
+      findLiveProfile: async () => {
+        await docClient.send(
+          new UpdateCommand({
+            TableName: SYNC_PROFILES_TABLE,
+            Key: { userId, profileId },
+            UpdateExpression: "SET deletedAt = :deletedAt",
+            ExpressionAttributeValues: { ":deletedAt": "2026-09-02T00:00:00.000Z" },
+          }),
+        );
+        return { tableName: SYNC_PROFILES_TABLE, userId, profileId };
+      },
+      log: () => undefined,
+    });
+
+    const response = await raceHandler({
+      Records: [
+        createSqsRecord(
+          createStagedEvent({
+            profileId,
+            source: "onedrive",
+            changeType: "created",
+            itemId: "item-race-stage",
+            name: "race.pdf",
+            relativePath: "notes",
+            s3Key: "staging/v1/profile-race-stage/notes/race.pdf",
+            mimeType: "application/pdf",
+          }),
+          "message-race-stage",
+        ),
+      ],
+    } satisfies SQSEvent);
+
+    expect(response.batchItemFailures).toEqual([]);
+    expect(await index.get(profileId, "item-race-stage")).toBeNull();
+    const partition = await docClient.send(
+      new QueryCommand({
+        TableName: STAGED_CHANGES_TABLE,
+        KeyConditionExpression: "profileId = :profileId",
+        ExpressionAttributeValues: { ":profileId": profileId },
+      }),
+    );
+    expect(partition.Items ?? []).toEqual([]);
+  }, 60_000);
+
+  it("writes no change-log row when a deleted event races a profile deletion", async () => {
+    const userId = "user-race-delete";
+    const profileId = "profile-race-delete";
+    await docClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: { userId, profileId },
+      }),
+    );
+    const raceHandler = createDispatchHandler({
+      index,
+      objectStore,
+      changeLog,
+      findLiveProfile: async () => {
+        await docClient.send(
+          new UpdateCommand({
+            TableName: SYNC_PROFILES_TABLE,
+            Key: { userId, profileId },
+            UpdateExpression: "SET deletedAt = :deletedAt",
+            ExpressionAttributeValues: { ":deletedAt": "2026-09-02T00:00:00.000Z" },
+          }),
+        );
+        return { tableName: SYNC_PROFILES_TABLE, userId, profileId };
+      },
+      log: () => undefined,
+    });
+
+    const response = await raceHandler({
+      Records: [
+        createSqsRecord(
+          createDeletedEvent({
+            profileId,
+            source: "onedrive",
+            changeType: "deleted",
+            itemId: "item-race-delete",
+            relativePath: "notes/race.pdf",
+            s3Key: "staging/v1/profile-race-delete/notes/race.pdf",
+          }),
+          "message-race-delete",
+        ),
+      ],
+    } satisfies SQSEvent);
+
+    expect(response.batchItemFailures).toEqual([]);
+    const partition = await docClient.send(
+      new QueryCommand({
+        TableName: STAGED_CHANGES_TABLE,
+        KeyConditionExpression: "profileId = :profileId",
+        ExpressionAttributeValues: { ":profileId": profileId },
+      }),
+    );
+    expect(partition.Items ?? []).toEqual([]);
   }, 60_000);
 });

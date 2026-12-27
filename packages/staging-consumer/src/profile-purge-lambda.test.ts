@@ -199,6 +199,26 @@ describe("profile purge handler", () => {
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "43" }]);
   });
 
+  it("treats an already-purged profile as a completed purge without reporting a failure", async () => {
+    const purge = vi.fn().mockResolvedValue({ status: "complete" });
+    const markPurged = vi.fn().mockResolvedValue("already-purged");
+    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
+        createStreamRecord({
+          eventName: "MODIFY",
+          sequenceNumber: "45",
+          oldImage: profileImage(),
+          newImage: profileImage("2024-05-05T00:00:00.000Z"),
+        }),
+      ]),
+    );
+
+    expect(markPurged).toHaveBeenCalledWith(PROFILE);
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
   it("hands a failed purgedAt write back to the stream", async () => {
     const purge = vi.fn().mockResolvedValue({ status: "complete" });
     const markPurged = vi.fn().mockRejectedValue(new Error("DynamoDB unavailable"));

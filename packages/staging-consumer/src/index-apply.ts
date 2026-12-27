@@ -2,12 +2,16 @@ import {
   subscriptionIdOf,
   type FileDeletedData,
   type FileStagedData,
+  type LiveProfileGuard,
   type StagedChangeInput,
   type StagedChangeLog,
   type StagedIndexStore,
   type StagedObjectStore,
   type StagedRecord,
 } from "@petroglyph/staging-contracts";
+
+/** Whether the event applied, or was skipped because the profile is no longer live. */
+export type ApplyOutcome = { readonly status: "applied" } | { readonly status: "profile-deleted" };
 
 export interface ApplyStagedOptions {
   index: StagedIndexStore;
@@ -18,9 +22,11 @@ export interface ApplyStagedOptions {
   createdAt?: string;
   /** Retention in seconds — the row's TTL aligns with S3 expire-staged-pdfs. */
   ttlSeconds?: number;
+  /** When present, writes commit only while the profile row is still live. */
+  guard?: LiveProfileGuard;
 }
 
-export async function applyStaged(options: ApplyStagedOptions): Promise<void> {
+export async function applyStaged(options: ApplyStagedOptions): Promise<ApplyOutcome> {
   const { data } = options;
   const createdAt = options.createdAt ?? new Date().toISOString();
   const subscriptionId = subscriptionIdOf(data);
@@ -41,23 +47,29 @@ export async function applyStaged(options: ApplyStagedOptions): Promise<void> {
       : { expiresAt: Math.floor(Date.parse(createdAt) / 1000) + options.ttlSeconds }),
   };
   // Idempotent blind write: same {profileId, itemId} → same record, never a dup.
-  await options.index.upsert(record);
+  await options.index.upsert(record, options.guard);
 
   // The record is the read model; the log row is the change the client is told
   // about, and a re-stage of the same item with a new eTag appends a new seq.
-  await options.changeLog.append({
-    profileId: data.profileId,
-    subscriptionId,
-    changeId: options.changeId,
-    itemId: data.itemId,
-    kind: "stage",
-    relativePath: data.relativePath,
-    name: data.name,
-    mimeType: data.mimeType,
-    s3Key: data.s3Key,
-    ...(data.eTag === undefined ? {} : { eTag: data.eTag }),
-    recordedAt: createdAt,
-  });
+  const outcome = await options.changeLog.append(
+    {
+      profileId: data.profileId,
+      subscriptionId,
+      changeId: options.changeId,
+      itemId: data.itemId,
+      kind: "stage",
+      relativePath: data.relativePath,
+      name: data.name,
+      mimeType: data.mimeType,
+      s3Key: data.s3Key,
+      ...(data.eTag === undefined ? {} : { eTag: data.eTag }),
+      recordedAt: createdAt,
+    },
+    options.guard,
+  );
+  return outcome.status === "profile-deleted"
+    ? { status: "profile-deleted" }
+    : { status: "applied" };
 }
 
 export interface ApplyDeletedOptions {
@@ -68,6 +80,8 @@ export interface ApplyDeletedOptions {
   changeId: string;
   data: FileDeletedData;
   createdAt?: string;
+  /** When present, log writes commit only while the profile row is still live. */
+  guard?: LiveProfileGuard;
 }
 
 /**
@@ -91,7 +105,7 @@ export interface ApplyDeletedOptions {
  * `s3Key`, and every record under that path loses its object and its row.
  * A path-less deletion carries no hint, so nothing is swept.
  */
-export async function applyDeleted(options: ApplyDeletedOptions): Promise<void> {
+export async function applyDeleted(options: ApplyDeletedOptions): Promise<ApplyOutcome> {
   const { data } = options;
   const recordedAt = options.createdAt ?? new Date().toISOString();
   const subscriptionId = subscriptionIdOf(data);
@@ -100,7 +114,7 @@ export async function applyDeleted(options: ApplyDeletedOptions): Promise<void> 
     await options.objectStore.delete(existing.s3Key);
   }
   await options.index.remove(data.profileId, data.itemId);
-  await options.changeLog.append(
+  const itemOutcome = await options.changeLog.append(
     deleteChange({
       profileId: data.profileId,
       subscriptionId,
@@ -110,7 +124,11 @@ export async function applyDeleted(options: ApplyDeletedOptions): Promise<void> 
       ...(existing === null ? {} : { name: existing.name }),
       recordedAt,
     }),
+    options.guard,
   );
+  if (itemOutcome.status === "profile-deleted") {
+    return { status: "profile-deleted" };
+  }
 
   if (data.relativePath !== undefined && (data.s3Key === undefined || data.s3Key === null)) {
     const under = await options.index.listUnderPath(data.profileId, data.relativePath);
@@ -118,7 +136,7 @@ export async function applyDeleted(options: ApplyDeletedOptions): Promise<void> 
       await options.objectStore.delete(record.s3Key);
     }
     for (const record of under) {
-      await options.changeLog.append(
+      const outcome = await options.changeLog.append(
         deleteChange({
           profileId: record.profileId,
           subscriptionId: record.subscriptionId,
@@ -128,10 +146,15 @@ export async function applyDeleted(options: ApplyDeletedOptions): Promise<void> 
           name: record.name,
           recordedAt,
         }),
+        options.guard,
       );
+      if (outcome.status === "profile-deleted") {
+        return { status: "profile-deleted" };
+      }
     }
     await options.index.removeUnderPath(data.profileId, data.relativePath);
   }
+  return { status: "applied" };
 }
 
 function deleteChange(change: {

@@ -4,6 +4,7 @@ import type { CloudEvent } from "@petroglyph/events";
 import type {
   FileDeletedData,
   FileStagedData,
+  LiveProfileGuard,
   StagedChange,
   StagedChangeInput,
   StagedChangeLog,
@@ -191,6 +192,10 @@ function createSqsRecord(body: string, messageId: string): SQSRecord {
   };
 }
 
+function createLiveProfileGuard(profileId: string): LiveProfileGuard {
+  return { tableName: "sync-profiles", userId: "user-1", profileId };
+}
+
 function createSqsEvent(records: SQSRecord[]): SQSEvent {
   return { Records: records };
 }
@@ -204,7 +209,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
-      isProfileLive: () => Promise.resolve(true),
+      findLiveProfile: (profileId) => Promise.resolve(createLiveProfileGuard(profileId)),
       log: () => undefined,
     });
 
@@ -252,7 +257,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
-      isProfileLive: () => Promise.resolve(true),
+      findLiveProfile: (profileId) => Promise.resolve(createLiveProfileGuard(profileId)),
       log: () => undefined,
     });
 
@@ -274,7 +279,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
-      isProfileLive: () => Promise.resolve(true),
+      findLiveProfile: (profileId) => Promise.resolve(createLiveProfileGuard(profileId)),
       log,
     });
 
@@ -310,7 +315,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
-      isProfileLive: () => Promise.resolve(true),
+      findLiveProfile: (profileId) => Promise.resolve(createLiveProfileGuard(profileId)),
       log,
     });
 
@@ -343,7 +348,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
-      isProfileLive: () => Promise.resolve(false),
+      findLiveProfile: () => Promise.resolve(null),
       log: () => undefined,
     });
 
@@ -376,7 +381,7 @@ describe("createDispatchHandler", () => {
       index: store,
       objectStore,
       changeLog,
-      isProfileLive: () => Promise.resolve(true),
+      findLiveProfile: (profileId) => Promise.resolve(createLiveProfileGuard(profileId)),
       log,
     });
 
@@ -402,5 +407,141 @@ describe("createDispatchHandler", () => {
     expect(log).toHaveBeenCalledWith(
       expect.stringContaining("profileId=p1 itemId=item-2 changeType=deleted"),
     );
+  });
+
+  it("skips a staged event whose profile is deleted between the liveness check and the write", async () => {
+    let live = true;
+    const store = createMemIndexStore();
+    const { objectStore } = createObjectStoreSpy();
+    const log = vi.fn();
+    const baseLog = createChangeLog();
+    const changeLog: StagedChangeLog = {
+      append(change, guard) {
+        if (guard !== undefined && !live) {
+          return Promise.resolve({ status: "profile-deleted" as const });
+        }
+        return baseLog.append(change);
+      },
+      read(options) {
+        return baseLog.read(options);
+      },
+    };
+    const guardedIndex: MemIndexStore = {
+      ...store,
+      upsert(record, guard) {
+        if (guard !== undefined && !live) {
+          return Promise.resolve();
+        }
+        return store.upsert(record);
+      },
+    };
+    const handler = createDispatchHandler({
+      index: guardedIndex,
+      objectStore,
+      changeLog,
+      findLiveProfile: (profileId) => {
+        const guard = createLiveProfileGuard(profileId);
+        live = false;
+        return Promise.resolve(guard);
+      },
+      log,
+    });
+
+    const response = await handler(
+      createSqsEvent([createSqsRecord(JSON.stringify(createStagedDocument()), "message-1")]),
+    );
+
+    expect(response.batchItemFailures).toEqual([]);
+    expect(store.records).toEqual([]);
+    expect(baseLog.changes).toEqual([]);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("skipped petroglyph.file.staged profileId=p1 itemId=item-1"),
+    );
+  });
+
+  it("skips a deleted event whose profile is deleted between the liveness check and the write", async () => {
+    let live = true;
+    const store = createMemIndexStore();
+    store.records.push({
+      profileId: "p1",
+      subscriptionId: "p1",
+      itemId: "item-1",
+      s3Key: "staging/v1/p1/notes/a.pdf",
+      relativePath: "notes",
+      name: "a.pdf",
+      source: "onedrive",
+      mimeType: "application/pdf",
+      status: "staged",
+      createdAt: "2026-09-01T00:00:00.000Z",
+    });
+    const { objectStore } = createObjectStoreSpy();
+    const log = vi.fn();
+    const baseLog = createChangeLog();
+    const changeLog: StagedChangeLog = {
+      append(change, guard) {
+        if (guard !== undefined && !live) {
+          return Promise.resolve({ status: "profile-deleted" as const });
+        }
+        return baseLog.append(change);
+      },
+      read(options) {
+        return baseLog.read(options);
+      },
+    };
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      changeLog,
+      findLiveProfile: (profileId) => {
+        const guard = createLiveProfileGuard(profileId);
+        live = false;
+        return Promise.resolve(guard);
+      },
+      log,
+    });
+
+    const response = await handler(
+      createSqsEvent([createSqsRecord(JSON.stringify(createDeletedDocument()), "message-1")]),
+    );
+
+    expect(response.batchItemFailures).toEqual([]);
+    expect(baseLog.changes).toEqual([]);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("skipped petroglyph.file.deleted profileId=p1 itemId=item-1"),
+    );
+  });
+
+  it("does not apply a deleted event when the profile is already deleted", async () => {
+    const store = createMemIndexStore();
+    store.records.push({
+      profileId: "p1",
+      subscriptionId: "p1",
+      itemId: "item-1",
+      s3Key: "staging/v1/p1/notes/a.pdf",
+      relativePath: "notes",
+      name: "a.pdf",
+      source: "onedrive",
+      mimeType: "application/pdf",
+      status: "staged",
+      createdAt: "2026-09-01T00:00:00.000Z",
+    });
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
+    const changeLog = createChangeLog();
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      changeLog,
+      findLiveProfile: () => Promise.resolve(null),
+      log: () => undefined,
+    });
+
+    const response = await handler(
+      createSqsEvent([createSqsRecord(JSON.stringify(createDeletedDocument()), "message-1")]),
+    );
+
+    expect(response.batchItemFailures).toEqual([]);
+    expect(store.records.map((record) => record.itemId)).toEqual(["item-1"]);
+    expect(deletedKeys).toEqual([]);
+    expect(changeLog.changes).toEqual([]);
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
+import { DeleteCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { DynamoDBStagedChangeLog, type ChangeLogDocumentClient } from "./change-log-ddb.js";
 import type { StagedChangeInput } from "./change-log.js";
 
@@ -198,5 +199,77 @@ describe("DynamoDBStagedChangeLog.read", () => {
     const changes = await createStore(send).read({ profileId: "p1" });
 
     expect(changes[0]).toMatchObject({ seq: 11, kind: "delete", itemId: "item-1" });
+  });
+});
+
+describe("DynamoDBStagedChangeLog.purgeProfile", () => {
+  it("deletes every row in the profile partition, including the counter and markers", async () => {
+    const deletedKeys: unknown[] = [];
+    const send = vi.fn((command: unknown) => {
+      if (command instanceof QueryCommand) {
+        const limit = command.input.Limit ?? 100;
+        const items =
+          deletedKeys.length === 0
+            ? [
+                { profileId: "p1", seq: "!seq" },
+                { profileId: "p1", seq: "~change#change-1" },
+                { profileId: "p1", seq: "00000000000000000001" },
+              ]
+            : [];
+        return Promise.resolve({ Items: items.slice(0, limit) });
+      }
+      if (command instanceof DeleteCommand) {
+        deletedKeys.push(command.input.Key);
+        return Promise.resolve({});
+      }
+      return Promise.reject(new Error("unexpected command"));
+    });
+
+    const outcome = await createStore(send).purgeProfile("p1");
+
+    expect(outcome).toEqual({ status: "complete" });
+    expect(deletedKeys).toEqual([
+      { profileId: "p1", seq: "!seq" },
+      { profileId: "p1", seq: "~change#change-1" },
+      { profileId: "p1", seq: "00000000000000000001" },
+    ]);
+  });
+
+  it("stops at the limit, reports exhausted, and the next pass finishes only that profile", async () => {
+    const storedRows = new Map<string, string[]>([
+      ["p1", ["!seq", "~change#change-1", "00000000000000000001"]],
+      ["p2", ["!seq"]],
+    ]);
+    const send = vi.fn((command: unknown) => {
+      if (command instanceof QueryCommand) {
+        const profileId = String(command.input.ExpressionAttributeValues?.[":profileId"]);
+        const limit = command.input.Limit ?? 100;
+        const seqs = (storedRows.get(profileId) ?? []).slice(0, limit);
+        return Promise.resolve({ Items: seqs.map((seq) => ({ profileId, seq })) });
+      }
+      if (command instanceof DeleteCommand) {
+        const key = command.input.Key;
+        const profileId = String(key?.["profileId"]);
+        const seq = String(key?.["seq"]);
+        storedRows.set(
+          profileId,
+          (storedRows.get(profileId) ?? []).filter((value) => value !== seq),
+        );
+        return Promise.resolve({});
+      }
+      return Promise.reject(new Error("unexpected command"));
+    });
+
+    const store = createStore(send);
+    const firstPass = await store.purgeProfile("p1", { limit: 2 });
+
+    expect(firstPass).toEqual({ status: "exhausted" });
+    expect(storedRows.get("p1")).toEqual(["00000000000000000001"]);
+
+    const secondPass = await store.purgeProfile("p1", { limit: 2 });
+
+    expect(secondPass).toEqual({ status: "complete" });
+    expect(storedRows.get("p1")).toEqual([]);
+    expect(storedRows.get("p2")).toEqual(["!seq"]);
   });
 });

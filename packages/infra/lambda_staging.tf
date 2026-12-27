@@ -168,7 +168,8 @@ resource "aws_cloudwatch_log_group" "lambda_staging_dispatch" {
 }
 
 # ---------------------------------------------------------------------------
-# Profile purge Lambda: sync_profiles stream → staged rows + staged objects
+# Profile purge Lambda: sync_profiles stream → staged rows, change-log rows,
+# delta cursor, event-log rows and staged objects
 # A deleted profile is a soft delete (deletedAt on the row); this janitor owns
 # the cleanup of what the staging domain stores for it. Reuses the
 # staging-consumer artifact (same zip as the forwarder and dispatch).
@@ -198,9 +199,12 @@ resource "aws_lambda_function" "petroglyph_profile_purge" {
 
   environment {
     variables = {
-      FILE_RECORDS_TABLE  = aws_dynamodb_table.staged_records.name
-      STAGED_PDFS_BUCKET  = aws_s3_bucket.staged_pdfs.id
-      SYNC_PROFILES_TABLE = aws_dynamodb_table.sync_profiles.name
+      FILE_RECORDS_TABLE   = aws_dynamodb_table.staged_records.name
+      STAGED_CHANGES_TABLE = aws_dynamodb_table.staged_changes.name
+      DELTA_CURSOR_TABLE   = aws_dynamodb_table.delta_tokens.name
+      EVENT_LOG_TABLE      = aws_dynamodb_table.event_log.name
+      STAGED_PDFS_BUCKET   = aws_s3_bucket.staged_pdfs.id
+      SYNC_PROFILES_TABLE  = aws_dynamodb_table.sync_profiles.name
     }
   }
 
@@ -212,9 +216,11 @@ resource "aws_lambda_function" "petroglyph_profile_purge" {
 # OldImage does not — so a rename, an edit or a later change to an
 # already-deleted profile never invokes the function. The handler repeats the
 # check, so it stays correct if the filter is ever removed. TRIM_HORIZON reads
-# the stream from the beginning, three attempts then the DLQ catches a record
-# that never converges, and a purge that hits its object budget reports a batch
-# item failure so the stream redelivers it.
+# the stream from the beginning. The retry cap is 1000, not 3, so a large
+# profile — more than 3 × PURGE_OBJECT_BUDGET objects — can hand back through
+# its many redeliveries before the DLQ catches a record that never converges; a
+# purge that hits its object budget reports a batch item failure so the stream
+# redelivers it.
 resource "aws_lambda_event_source_mapping" "profile_purge_profiles_stream" {
   count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
 
@@ -222,7 +228,7 @@ resource "aws_lambda_event_source_mapping" "profile_purge_profiles_stream" {
   function_name           = aws_lambda_function.petroglyph_profile_purge[0].arn
   batch_size              = 10
   starting_position       = "TRIM_HORIZON"
-  maximum_retry_attempts  = 3
+  maximum_retry_attempts  = 1000
   function_response_types = ["ReportBatchItemFailures"]
 
   destination_config {

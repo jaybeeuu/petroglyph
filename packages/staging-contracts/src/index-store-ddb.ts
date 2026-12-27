@@ -4,7 +4,13 @@ import {
   PutCommand,
   QueryCommand,
   ScanCommand,
+  TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
+import {
+  LIVE_PROFILE_CONDITION,
+  transactionCancellationCode,
+  type LiveProfileGuard,
+} from "./profile-guard.js";
 import { stagedRecordSchema, type StagedRecord } from "./record.js";
 import type { StagedIndexStore } from "./index-store.js";
 
@@ -20,7 +26,15 @@ import type { StagedIndexStore } from "./index-store.js";
  */
 /** The narrow slice of DynamoDBDocumentClient the index store uses. */
 export interface StagedIndexDocumentClient {
-  send(command: GetCommand | PutCommand | DeleteCommand | QueryCommand | ScanCommand): Promise<{
+  send(
+    command:
+      | GetCommand
+      | PutCommand
+      | DeleteCommand
+      | QueryCommand
+      | ScanCommand
+      | TransactWriteCommand,
+  ): Promise<{
     Item?: { [key: string]: unknown };
     Items?: { [key: string]: unknown }[];
     LastEvaluatedKey?: { [key: string]: unknown };
@@ -36,13 +50,42 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
     this.#tableName = options.tableName;
   }
 
-  async upsert(record: StagedRecord): Promise<void> {
-    await this.#client.send(
-      new PutCommand({
-        TableName: this.#tableName,
-        Item: record,
-      }),
-    );
+  async upsert(record: StagedRecord, guard?: LiveProfileGuard): Promise<void> {
+    if (guard === undefined) {
+      await this.#client.send(
+        new PutCommand({
+          TableName: this.#tableName,
+          Item: record,
+        }),
+      );
+      return;
+    }
+    try {
+      await this.#client.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              ConditionCheck: {
+                TableName: guard.tableName,
+                Key: { userId: guard.userId, profileId: guard.profileId },
+                ConditionExpression: LIVE_PROFILE_CONDITION,
+              },
+            },
+            {
+              Put: {
+                TableName: this.#tableName,
+                Item: record,
+              },
+            },
+          ],
+        }),
+      );
+    } catch (error) {
+      if (transactionCancellationCode(error, 0) === "ConditionalCheckFailed") {
+        return;
+      }
+      throw error;
+    }
   }
 
   async get(profileId: string, itemId: string): Promise<StagedRecord | null> {

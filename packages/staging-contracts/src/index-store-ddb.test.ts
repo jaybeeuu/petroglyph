@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { DynamoDBStagedIndexStore, type StagedIndexDocumentClient } from "./index-store-ddb.js";
 import type { StagedRecord } from "./record.js";
@@ -65,6 +66,59 @@ describe("DynamoDBStagedIndexStore", () => {
       s3Key: "staging/v1/p1/notes/a.pdf",
       status: "staged",
     });
+  });
+
+  it("commits a guarded upsert only while the profile row is live", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const store = new DynamoDBStagedIndexStore({
+      ...options,
+      client: { send } as unknown as DynamoDBDocumentClient,
+    });
+
+    await store.upsert(createRecord(), {
+      tableName: "sync-profiles",
+      userId: "user-1",
+      profileId: "p1",
+    });
+
+    const input = commandCall(send, 0).input as { TransactItems: unknown[] };
+    expect(input.TransactItems).toMatchObject([
+      {
+        ConditionCheck: {
+          TableName: "sync-profiles",
+          Key: { userId: "user-1", profileId: "p1" },
+          ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+        },
+      },
+      {
+        Put: {
+          TableName: "petroglyph-file-records",
+          Item: { profileId: "p1", itemId: "item-1" },
+        },
+      },
+    ]);
+  });
+
+  it("writes nothing for a guarded upsert when the profile was deleted first", async () => {
+    const send = vi.fn().mockRejectedValueOnce(
+      new TransactionCanceledException({
+        message: "Transaction cancelled",
+        $metadata: {},
+        CancellationReasons: [{ Code: "ConditionalCheckFailed" }],
+      }),
+    );
+    const store = new DynamoDBStagedIndexStore({
+      ...options,
+      client: { send } as unknown as DynamoDBDocumentClient,
+    });
+
+    await expect(
+      store.upsert(createRecord(), {
+        tableName: "sync-profiles",
+        userId: "user-1",
+        profileId: "p1",
+      }),
+    ).resolves.toBeUndefined();
   });
 
   it("reads a record back keyed by profileId+itemId, null when absent", async () => {
