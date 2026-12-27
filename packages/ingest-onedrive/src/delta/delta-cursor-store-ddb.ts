@@ -1,5 +1,9 @@
-import { GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  LIVE_PROFILE_CONDITION,
+  transactionCancellationCode,
+  type LiveProfileGuard,
+} from "@petroglyph/staging-contracts";
 import { z } from "zod";
 import type { DeltaCursor, DeltaCursorStore } from "./delta-cursor-store.js";
 
@@ -8,11 +12,18 @@ const deltaCursorSchema = z.object({
   updatedAt: z.string().min(1),
 });
 
+/** The narrow slice of the document client the cursor store uses. */
+export interface DeltaCursorDocumentClient {
+  send(command: GetCommand | UpdateCommand | TransactWriteCommand): Promise<{
+    Item?: { [key: string]: unknown };
+  }>;
+}
+
 export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
-  readonly #client: DynamoDBDocumentClient;
+  readonly #client: DeltaCursorDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+  constructor(options: { client: DeltaCursorDocumentClient; tableName: string }) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }
@@ -39,18 +50,41 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
     return deltaCursorSchema.parse(item);
   }
 
-  async write(profileId: string, cursor: DeltaCursor): Promise<void> {
-    await this.#client.send(
-      new UpdateCommand({
-        TableName: this.#tableName,
-        Key: { profileId },
-        UpdateExpression: "SET deltaLink = :deltaLink, updatedAt = :updatedAt",
-        ExpressionAttributeValues: {
-          ":deltaLink": cursor.deltaLink,
-          ":updatedAt": cursor.updatedAt,
-        },
-      }),
-    );
+  async write(profileId: string, cursor: DeltaCursor, guard?: LiveProfileGuard): Promise<void> {
+    const update = {
+      TableName: this.#tableName,
+      Key: { profileId },
+      UpdateExpression: "SET deltaLink = :deltaLink, updatedAt = :updatedAt",
+      ExpressionAttributeValues: {
+        ":deltaLink": cursor.deltaLink,
+        ":updatedAt": cursor.updatedAt,
+      },
+    };
+    if (guard === undefined) {
+      await this.#client.send(new UpdateCommand(update));
+      return;
+    }
+    try {
+      await this.#client.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              ConditionCheck: {
+                TableName: guard.tableName,
+                Key: { userId: guard.userId, profileId: guard.profileId },
+                ConditionExpression: LIVE_PROFILE_CONDITION,
+              },
+            },
+            { Update: update },
+          ],
+        }),
+      );
+    } catch (error) {
+      if (transactionCancellationCode(error, 0) === "ConditionalCheckFailed") {
+        return;
+      }
+      throw error;
+    }
   }
 
   async clear(profileId: string): Promise<void> {

@@ -8,6 +8,7 @@ import { DynamoDBDeltaCursorStore } from "./delta-cursor-store-ddb.js";
 import type { DeltaCursorStore } from "./delta-cursor-store.js";
 
 const TABLE_NAME = "delta-tokens-int";
+const SYNC_PROFILES_TABLE = "sync-profiles-int";
 
 describe("delta cursor store against LocalStack DDB", () => {
   let container: StartedTestContainer;
@@ -37,6 +38,20 @@ describe("delta cursor store against LocalStack DDB", () => {
         TableName: TABLE_NAME,
         KeySchema: [{ AttributeName: "profileId", KeyType: "HASH" }],
         AttributeDefinitions: [{ AttributeName: "profileId", AttributeType: "S" }],
+        BillingMode: "PAY_PER_REQUEST",
+      }),
+    );
+    await dynamoClient.send(
+      new CreateTableCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        KeySchema: [
+          { AttributeName: "userId", KeyType: "HASH" },
+          { AttributeName: "profileId", KeyType: "RANGE" },
+        ],
+        AttributeDefinitions: [
+          { AttributeName: "userId", AttributeType: "S" },
+          { AttributeName: "profileId", AttributeType: "S" },
+        ],
         BillingMode: "PAY_PER_REQUEST",
       }),
     );
@@ -127,6 +142,42 @@ describe("delta cursor store against LocalStack DDB", () => {
     expect(row.Item).toMatchObject({ deltaToken: "legacy-opaque-token" });
     expect(row.Item).not.toHaveProperty("deltaLink");
     await expect(store.read("profile-shared-reset")).resolves.toBeNull();
+  }, 30_000);
+
+  it("writes no cursor for a deleted profile when the write is guarded", async () => {
+    await client.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: { userId: "user-guard", profileId: "profile-live" },
+      }),
+    );
+    await client.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: {
+          userId: "user-guard",
+          profileId: "profile-deleted",
+          deletedAt: "2026-09-02T00:00:00.000Z",
+        },
+      }),
+    );
+    const guardFor = (
+      profileId: string,
+    ): { tableName: string; userId: string; profileId: string } => ({
+      tableName: SYNC_PROFILES_TABLE,
+      userId: "user-guard",
+      profileId,
+    });
+    const cursor = {
+      deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=guarded",
+      updatedAt: "2026-09-01T00:00:06.000Z",
+    };
+
+    await store.write("profile-live", cursor, guardFor("profile-live"));
+    await store.write("profile-deleted", cursor, guardFor("profile-deleted"));
+
+    await expect(store.read("profile-live")).resolves.toEqual(cursor);
+    await expect(store.read("profile-deleted")).resolves.toBeNull();
   }, 30_000);
 
   it("a malformed stored cursor is rejected by the schema on read", async () => {

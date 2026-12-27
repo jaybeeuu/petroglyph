@@ -174,7 +174,7 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
 
     const response = await handler(
       sqsEvent([
-        "not-json",
+        '{"userId":"u1","resumeLink":"https://graph.microsoft.com/v1.0/me/drive/root/delta?token=secret-json',
         JSON.stringify({ userId: "u1" }),
         JSON.stringify({ ...trigger, profileId: "" }),
         JSON.stringify({
@@ -195,5 +195,11 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
       entry.includes("invalid delta trigger"),
     );
     expect(poison).toHaveLength(4);
+    // Neither an invalid JSON body nor a schema failure may echo the body: the
+    // resumeLink carries a Graph delta token that must never reach the logs.
+    const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
+    expect(logged).not.toContain("token=resume");
+    expect(logged).not.toContain("token=secret-json");
+    expect(logged).not.toContain("resumeLink");
   });
 });

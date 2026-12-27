@@ -3,7 +3,11 @@ import { GenericContainer, Wait, type StartedTestContainer } from "testcontainer
 import { CreateBucketCommand, HeadObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { DynamoDBClient, CreateTableCommand, ScanCommand } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { DynamoDBEventLogWriter, type EventLogWriter } from "@petroglyph/events";
+import {
+  DynamoDBEventLogWriter,
+  type EventLogWriteResult,
+  type EventLogWriter,
+} from "@petroglyph/events";
 import {
   S3StagedObjectStore,
   detectType,
@@ -29,9 +33,9 @@ const change: FileChangeEvent = {
 /** A capturing wrapper: remembers each doc and the outcome the log returned. */
 function capturingEventLog(
   inner: EventLogWriter,
-): EventLogWriter & { docs: unknown[]; writes: boolean[] } {
+): EventLogWriter & { docs: unknown[]; writes: EventLogWriteResult[] } {
   const docs: unknown[] = [];
-  const writes: boolean[] = [];
+  const writes: EventLogWriteResult[] = [];
   return {
     docs,
     writes,

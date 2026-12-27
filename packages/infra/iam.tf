@@ -656,25 +656,37 @@ resource "aws_iam_role_policy" "petroglyph_adapter_onedrive_policy" {
           "dynamodb:GetItem",
           "dynamodb:UpdateItem",
           "dynamodb:DeleteItem",
+          "dynamodb:TransactWriteItems",
         ]
         Resource = aws_dynamodb_table.delta_tokens.arn
       },
       {
-        Sid      = "DynamoDBEventLogAppend"
-        Effect   = "Allow"
-        Action   = "dynamodb:PutItem"
+        Sid    = "DynamoDBEventLogAppend"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:PutItem",
+          "dynamodb:TransactWriteItems",
+        ]
         Resource = aws_dynamodb_table.event_log.arn
       },
       {
-        Sid      = "DynamoDBSyncProfilesRead"
-        Effect   = "Allow"
-        Action   = "dynamodb:Query"
+        Sid    = "DynamoDBSyncProfilesLiveness"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:Query",
+          "dynamodb:ConditionCheckItem",
+          "dynamodb:TransactWriteItems",
+        ]
         Resource = aws_dynamodb_table.sync_profiles.arn
       },
       {
-        Sid      = "S3PutStagedObjects"
-        Effect   = "Allow"
-        Action   = "s3:PutObject"
+        Sid    = "S3PutStagedObjects"
+        Effect = "Allow"
+        Action = [
+          "s3:PutObject",
+          "s3:DeleteObject",
+        ]
         Resource = "${local.staged_bucket_arn}/*"
       },
       {

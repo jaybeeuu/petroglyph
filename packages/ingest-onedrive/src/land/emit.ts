@@ -1,5 +1,9 @@
-import { parseCloudEvent, type EventLogWriter } from "@petroglyph/events";
-import { fileDeletedEvent, fileStagedEvent } from "@petroglyph/staging-contracts";
+import { parseCloudEvent, type EventLogWriteResult, type EventLogWriter } from "@petroglyph/events";
+import {
+  fileDeletedEvent,
+  fileStagedEvent,
+  type LiveProfileGuard,
+} from "@petroglyph/staging-contracts";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
 
 type StagedChange = Extract<FileChangeEvent, { kind: "file" }>;
@@ -19,8 +23,9 @@ export function emitFileStaged(
     s3Key: string;
     mimeType: string;
     emissionId: string;
+    guard?: LiveProfileGuard;
   },
-): Promise<boolean> {
+): Promise<EventLogWriteResult> {
   // changeType is a permanent "created" only until petroglyph-j1gn.17 derives
   // the created-vs-updated distinction from real state.
   const document = parseCloudEvent(
@@ -49,7 +54,7 @@ export function emitFileStaged(
     },
     fileStagedEvent,
   );
-  return eventLog.putIfAbsent(document);
+  return eventLog.putIfAbsent(document, options.guard);
 }
 
 export function emitFileDeleted(
@@ -61,8 +66,9 @@ export function emitFileDeleted(
       isFolder: boolean;
     };
     emissionId: string;
+    guard?: LiveProfileGuard;
   },
-): Promise<boolean> {
+): Promise<EventLogWriteResult> {
   // Only a folder whose parent path AND name both survived on the wire has a
   // path the adapter can honestly name. Everything else is carried by itemId:
   // Unit 2 resolves the object from its own record, so no key is guessed here.
@@ -87,7 +93,7 @@ export function emitFileDeleted(
     },
     fileDeletedEvent,
   );
-  return eventLog.putIfAbsent(document);
+  return eventLog.putIfAbsent(document, options.guard);
 }
 
 /**

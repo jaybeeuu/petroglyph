@@ -5,6 +5,7 @@ import { getStatus, type OneDriveStatus } from "@petroglyph/contracts/operations
 import { listProfiles, type SyncProfile, type TokenRecord } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
+import { syncProfilesTableName } from "./tables.js";
 import { ONEDRIVE_PROVIDER, readConnection } from "./token-vault.js";
 import { usersTableName } from "./user-record.js";
 
@@ -21,10 +22,6 @@ const userStatusRecordSchema = z.object({
 });
 
 type UserStatusRecord = z.infer<typeof userStatusRecordSchema>;
-
-function syncProfilesTableName(): string {
-  return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
-}
 
 function parseUserStatus(item: unknown): UserStatusRecord {
   const parsed = userStatusRecordSchema.safeParse(item);

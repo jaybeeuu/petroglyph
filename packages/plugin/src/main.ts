@@ -971,7 +971,9 @@ export class PetroglyphPlugin extends Plugin {
     const profileId = this.resolveProfileId();
     if (profileId === undefined) return;
     const drain = await this.drainFilesFeed(profileId);
-    if (!drain.ok && drain.reason === "destination") {
+    if (!drain.ok && drain.reason === "deleted") {
+      await this.handleDeletedProfile(profileId);
+    } else if (!drain.ok && drain.reason === "destination") {
       // A poll must not repeat the notice every interval, and setting a
       // destination clears the flag so a later removal can notify again.
       if (!this._noticedMissingDestination.has(profileId)) {
@@ -982,6 +984,30 @@ export class PetroglyphPlugin extends Plugin {
       this._noticedMissingDestination.delete(profileId);
     }
     await this._log.flush();
+  }
+
+  /**
+   * A drain answered 410 for the active profile. Stop polling that profile,
+   * reload the server's profile list so a promoted live profile becomes the
+   * active target, and restart polling only when a live profile remains. The
+   * deleted profile is cleared before the reload so a failed list request cannot
+   * leave the next poll hammering its 410 route.
+   */
+  private async handleDeletedProfile(profileId: string): Promise<void> {
+    this.stopSyncPolling();
+    this._noticedMissingDestination.delete(profileId);
+    if (this._data.activeProfileId === profileId) {
+      const data = { ...this._data };
+      delete data.activeProfileId;
+      this._data = data;
+    }
+    await this.loadProfiles();
+    if (this.resolveProfileId() !== undefined && !this.loadedNoProfiles()) {
+      this.startSyncPolling();
+      return;
+    }
+    await this.savePluginData();
+    this.refreshSettingsUi();
   }
 
   override async onload(): Promise<void> {

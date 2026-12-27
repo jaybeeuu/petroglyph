@@ -72,8 +72,14 @@ const deltaPageLink = (pageNumber: number): string =>
   `https://graph.microsoft.com/v1.0/me/drive/root/delta?token=page-${pageNumber}`;
 const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n1 0 obj");
 
+interface DynamoTransactionItem {
+  ConditionCheck?: { TableName?: string };
+  Put?: { TableName?: string };
+  Update?: { TableName?: string };
+}
+
 interface DynamoCommand {
-  input: { TableName?: string };
+  input: { TableName?: string; TransactItems?: DynamoTransactionItem[] };
 }
 
 function createLoggerStub(): Logger & {
@@ -149,6 +155,14 @@ function wireDynamo(profiles: SyncProfile[] = [], cursor?: DeltaCursor): void {
       if (command.input.TableName === TABLES.refreshTokens) {
         return Promise.resolve({ Item: makeTokenRecord() });
       }
+      if (command.input.TableName === TABLES.syncProfiles) {
+        const key: { userId?: string; profileId?: string } = command.input.Key ?? {};
+        return Promise.resolve({
+          Item: profiles.find(
+            (profile) => profile.userId === key.userId && profile.profileId === key.profileId,
+          ),
+        });
+      }
       if (command.input.TableName === TABLES.deltaTokens && cursor !== undefined) {
         return Promise.resolve({ Item: cursor });
       }
@@ -170,7 +184,17 @@ function wireGraph(items: { [key: string]: unknown }[]): void {
 }
 
 function sentTableNames(): (string | undefined)[] {
-  return mockDocSend.mock.calls.map((call) => (call[0] as DynamoCommand).input.TableName);
+  return mockDocSend.mock.calls.flatMap((call) => {
+    const input = (call[0] as DynamoCommand).input;
+    if (input.TransactItems !== undefined) {
+      return input.TransactItems.flatMap((item) => [
+        item.ConditionCheck?.TableName,
+        item.Put?.TableName,
+        item.Update?.TableName,
+      ]);
+    }
+    return [input.TableName];
+  });
 }
 
 function landedS3Keys(): string[] {

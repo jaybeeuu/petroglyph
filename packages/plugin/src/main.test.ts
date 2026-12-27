@@ -1967,6 +1967,75 @@ describe("feed sync", () => {
     expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
   });
 
+  it("stops polling a deleted profile on a deleted drain and adopts the promoted live profile while /status stays 200", async () => {
+    const setIntervalMock = vi.fn().mockReturnValue(101);
+    const clearIntervalMock = vi.fn();
+    vi.stubGlobal("window", {
+      ...makeWindowStub(),
+      setInterval: setIntervalMock,
+      clearInterval: clearIntervalMock,
+    });
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      profiles: [
+        {
+          profileId: "profile-1",
+          name: "Deleted",
+          sourceFolderPath: "old",
+          destinationVaultPath: "old",
+          active: true,
+        },
+        {
+          profileId: "profile-2",
+          name: "Live",
+          sourceFolderPath: "live",
+          destinationVaultPath: "live",
+          active: false,
+        },
+      ],
+      profileDestinations: { "profile-1": "old", "profile-2": "live" },
+    });
+    const feedRequests: string[] = [];
+    global.fetch = vi.fn((url: string) => {
+      if (url.endsWith("/status")) {
+        return Promise.resolve(
+          statusResponse(200, { oneDrive: { connected: true }, oneDriveStatus: "connected" }),
+        );
+      }
+      if (url.endsWith("/profiles")) {
+        return Promise.resolve(
+          jsonResponse([
+            { profileId: "profile-2", name: "Live", sourceFolderPath: "live", active: true },
+          ]),
+        );
+      }
+      if (url.includes("/profiles/profile-1/files")) {
+        feedRequests.push(url);
+        return Promise.resolve(failureResponse(410));
+      }
+      if (url.includes("/profiles/profile-2/files")) {
+        feedRequests.push(url);
+        return Promise.resolve(jsonResponse(emptyFeed()));
+      }
+      return Promise.resolve(failureResponse(404));
+    }) as unknown as typeof fetch;
+
+    plugin.startSyncPolling();
+    await plugin.pollStatus();
+    await plugin.performSync();
+    await plugin.performSync();
+
+    expect(plugin.data.oneDriveConnected).toBe(true);
+    expect(plugin.data.activeProfileId).toBe("profile-2");
+    expect(feedRequests).toHaveLength(2);
+    expect(feedRequests[0]).toContain("/profiles/profile-1/files");
+    expect(feedRequests[1]).toContain("/profiles/profile-2/files");
+    expect(clearIntervalMock).toHaveBeenCalledWith(101);
+    expect(setIntervalMock).toHaveBeenCalledTimes(2);
+  });
+
   it("writes each feed file into the vault under its relative path", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
