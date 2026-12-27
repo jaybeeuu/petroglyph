@@ -58,19 +58,39 @@ export interface ProfileLookupClient {
  * rows are exhausted. Every item is validated before its `deletedAt` decides
  * liveness. Results are cached per profileId for the invocation, so one batch
  * touching the same profile checks once.
+ *
+ * An empty index result is not a deleted profile: the index is eventually
+ * consistent, so a newly created row may not be visible yet. It throws so the
+ * dispatch handler fails the batch item and SQS retries instead of dropping the
+ * event. A row carrying `deletedAt` returns null and the event is skipped.
  */
-export function createFindLiveProfile(
-  client: ProfileLookupClient,
-  tableName: string,
-): (profileId: string) => Promise<LiveProfileGuard | null> {
-  const cache = new Map<string, Promise<LiveProfileGuard | null>>();
-  const lookup = async (profileId: string): Promise<LiveProfileGuard | null> => {
+export class LiveProfileLookup {
+  readonly #client: ProfileLookupClient;
+  readonly #tableName: string;
+  readonly #cache = new Map<string, Promise<LiveProfileGuard | null>>();
+
+  constructor(options: { client: ProfileLookupClient; tableName: string }) {
+    this.#client = options.client;
+    this.#tableName = options.tableName;
+  }
+
+  find(profileId: string): Promise<LiveProfileGuard | null> {
+    const cached = this.#cache.get(profileId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const pending = this.#lookup(profileId);
+    this.#cache.set(profileId, pending);
+    return pending;
+  }
+
+  async #lookup(profileId: string): Promise<LiveProfileGuard | null> {
     const items: z.infer<typeof profileRowSchema>[] = [];
     let exclusiveStartKey: { [key: string]: unknown } | undefined;
     do {
-      const result = await client.send(
+      const result = await this.#client.send(
         new QueryCommand({
-          TableName: tableName,
+          TableName: this.#tableName,
           IndexName: profileIdIndexName,
           KeyConditionExpression: "profileId = :profileId",
           ProjectionExpression: "userId, profileId, deletedAt",
@@ -84,29 +104,27 @@ export function createFindLiveProfile(
       exclusiveStartKey = result.LastEvaluatedKey;
     } while (exclusiveStartKey !== undefined);
 
-    if (items.length === 0 || items.some((item) => item.deletedAt !== undefined)) {
+    if (items.length === 0) {
+      throw new Error(`profile ${profileId} is not indexed by profileId-index yet`);
+    }
+    if (items.some((item) => item.deletedAt !== undefined)) {
       return null;
     }
     const live = items[0];
     if (live === undefined) {
       return null;
     }
-    return { tableName, userId: live.userId, profileId: live.profileId };
-  };
-  return (profileId) => {
-    const cached = cache.get(profileId);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const pending = lookup(profileId);
-    cache.set(profileId, pending);
-    return pending;
-  };
+    return { tableName: this.#tableName, userId: live.userId, profileId: live.profileId };
+  }
 }
 
 function createDependencies(): DispatchDependencies {
   const ttlSeconds = stagedRetentionSeconds();
   const client = docClient();
+  const liveProfileLookup = new LiveProfileLookup({
+    client,
+    tableName: requiredEnv("SYNC_PROFILES_TABLE"),
+  });
   return {
     index: new DynamoDBStagedIndexStore({
       client,
@@ -120,7 +138,7 @@ function createDependencies(): DispatchDependencies {
       bucket: requiredEnv("STAGED_PDFS_BUCKET"),
       region: process.env["AWS_REGION"] ?? "eu-west-2",
     }),
-    findLiveProfile: createFindLiveProfile(client, requiredEnv("SYNC_PROFILES_TABLE")),
+    findLiveProfile: (profileId) => liveProfileLookup.find(profileId),
     ...(ttlSeconds === undefined ? {} : { ttlSeconds }),
   };
 }

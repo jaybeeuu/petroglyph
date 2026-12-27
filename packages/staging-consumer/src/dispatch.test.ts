@@ -340,6 +340,31 @@ describe("createDispatchHandler", () => {
     );
   });
 
+  it("fails the message when the profile lookup finds no indexed row yet, so SQS retries instead of dropping the event", async () => {
+    const store = createMemIndexStore();
+    const { objectStore } = createObjectStoreSpy();
+    const log = vi.fn();
+    const changeLog = createChangeLog();
+    const handler = createDispatchHandler({
+      index: store,
+      objectStore,
+      changeLog,
+      findLiveProfile: () => Promise.reject(new Error("profileId-index has not replicated p1 yet")),
+      log,
+    });
+
+    const response = await handler(
+      createSqsEvent([createSqsRecord(JSON.stringify(createStagedDocument()), "message-1")]),
+    );
+
+    expect(response.batchItemFailures).toEqual([{ itemIdentifier: "message-1" }]);
+    expect(store.records).toEqual([]);
+    expect(changeLog.changes).toEqual([]);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("failed to apply messageId=message-1"),
+    );
+  });
+
   it("does not write a staged row when the profile is deleted", async () => {
     const store = createMemIndexStore();
     const { objectStore } = createObjectStoreSpy();

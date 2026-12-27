@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { QueryCommand } from "@aws-sdk/lib-dynamodb";
-import { createFindLiveProfile, type ProfileLookupClient } from "./dispatch-lambda.js";
+import { LiveProfileLookup, type ProfileLookupClient } from "./dispatch-lambda.js";
 
 interface QueryInput {
   TableName?: string;
@@ -33,7 +33,7 @@ function createClient(pages: Page[]): {
   return { client, inputs };
 }
 
-describe("createFindLiveProfile", () => {
+describe("LiveProfileLookup", () => {
   it("queries profileId-index across pages, validates the row and caches the guard for the invocation", async () => {
     const { client, inputs } = createClient([
       {
@@ -42,10 +42,10 @@ describe("createFindLiveProfile", () => {
       },
       { Items: [] },
     ]);
-    const findLiveProfile = createFindLiveProfile(client, "sync-profiles");
+    const lookup = new LiveProfileLookup({ client, tableName: "sync-profiles" });
 
-    const first = await findLiveProfile("p1");
-    const second = await findLiveProfile("p1");
+    const first = await lookup.find("p1");
+    const second = await lookup.find("p1");
 
     expect(first).toEqual({
       tableName: "sync-profiles",
@@ -71,13 +71,17 @@ describe("createFindLiveProfile", () => {
       },
     ]);
 
-    await expect(createFindLiveProfile(client, "sync-profiles")("p1")).resolves.toBeNull();
+    await expect(
+      new LiveProfileLookup({ client, tableName: "sync-profiles" }).find("p1"),
+    ).resolves.toBeNull();
   });
 
-  it("returns null when no profile matches", async () => {
+  it("rejects an empty index result so dispatch retries instead of dropping the event", async () => {
     const { client } = createClient([{ Items: [] }]);
 
-    await expect(createFindLiveProfile(client, "sync-profiles")("p1")).resolves.toBeNull();
+    await expect(
+      new LiveProfileLookup({ client, tableName: "sync-profiles" }).find("p1"),
+    ).rejects.toThrow(/not indexed by profileId-index/);
   });
 
   it("rejects a profile row that fails validation", async () => {
@@ -85,6 +89,8 @@ describe("createFindLiveProfile", () => {
       { Items: [{ userId: "user-1", profileId: "p1", deletedAt: 42 }] },
     ]);
 
-    await expect(createFindLiveProfile(client, "sync-profiles")("p1")).rejects.toThrow();
+    await expect(
+      new LiveProfileLookup({ client, tableName: "sync-profiles" }).find("p1"),
+    ).rejects.toThrow();
   });
 });

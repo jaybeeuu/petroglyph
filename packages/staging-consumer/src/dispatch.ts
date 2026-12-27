@@ -18,11 +18,13 @@ export interface DispatchDependencies {
   changeLog: StagedChangeLog;
   objectStore: StagedObjectStore;
   /**
-   * The guard of a live profile, or null when the row is missing or carries
-   * `deletedAt`. A staged or deleted event is skipped for a deleted profile:
-   * the delete wins over a walk still in flight, and the purge must not leave
-   * a row written after it finished. The returned guard also conditions the
-   * writes themselves, so a delete that commits mid-apply rejects them.
+   * The guard of a live profile, or null when the row carries `deletedAt`. A
+   * staged or deleted event is skipped for a deleted profile: the delete wins
+   * over a walk still in flight, and the purge must not leave a row written
+   * after it finished. A missing index row throws so the message is retried
+   * instead of dropped while the GSI catches up. The returned guard also
+   * conditions the writes themselves, so a delete that commits mid-apply
+   * rejects them.
    */
   findLiveProfile: (profileId: string) => Promise<LiveProfileGuard | null>;
   /**
