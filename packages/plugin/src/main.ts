@@ -913,6 +913,13 @@ export class PetroglyphPlugin extends Plugin {
     }, intervalMs);
   }
 
+  private stopSyncPolling(): void {
+    if (this._syncPollIntervalId !== null) {
+      window.clearInterval(this._syncPollIntervalId);
+      this._syncPollIntervalId = null;
+    }
+  }
+
   scheduleRefresh(jwt: string): void {
     if (this._refreshTimeoutId !== null) {
       window.clearTimeout(this._refreshTimeoutId);
@@ -1614,6 +1621,18 @@ export class PetroglyphPlugin extends Plugin {
       const response = await fetch(`${this._data.apiBaseUrl}/status`, {
         headers: { Authorization: `Bearer ${this._data.jwt}` },
       });
+      if (response.status === 410) {
+        // A deleted profile answers 410: stop the sync poller and forget the
+        // stale connected state, but keep every cursor, version and vault file.
+        this.stopSyncPolling();
+        if (this._data.oneDriveConnected !== false || this._data.oneDriveStatus !== undefined) {
+          const { oneDriveConnected: _oc, oneDriveStatus: _os, ...rest } = this._data;
+          this._data = { ...rest, oneDriveConnected: false };
+          await this.savePluginData();
+          this.refreshSettingsUi();
+        }
+        return;
+      }
       if (!response.ok) return;
       const body: unknown = await response.json();
       if (!isRecord(body)) return;

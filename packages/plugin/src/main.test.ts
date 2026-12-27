@@ -966,6 +966,78 @@ describe("pollStatus", () => {
     expect(refreshSettingsUiSpy).toHaveBeenCalledOnce();
   });
 
+  it("clears connected state on 410 and keeps stored profiles, cursors, versions and destinations", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      refreshToken: "r",
+      username: "alice",
+      oneDriveConnected: true,
+      oneDriveStatus: "connected",
+      activeProfileId: "profile-1",
+      profiles: [
+        {
+          profileId: "profile-1",
+          name: "Proofs",
+          sourceFolderPath: "onyx/proofs",
+          destinationVaultPath: "proofs",
+        },
+      ],
+      profileDestinations: { "profile-1": "proofs" },
+      feedCursors: { "profile-1": "cursor-1" },
+      feedEtags: { "profile-1": { "item-1": { eTag: "etag-1", path: "proofs/note.pdf" } } },
+    });
+    const refreshSettingsUiSpy = vi.spyOn(plugin, "refreshSettingsUi").mockImplementation(() => {});
+    global.fetch = vi
+      .fn()
+      .mockResolvedValue(statusResponse(410, { error: "This profile has been deleted." }));
+
+    await plugin.pollStatus();
+
+    expect(plugin.data.oneDriveConnected).toBe(false);
+    expect(plugin.data.oneDriveStatus).toBeUndefined();
+    expect(plugin.data.profiles).toEqual([
+      {
+        profileId: "profile-1",
+        name: "Proofs",
+        sourceFolderPath: "onyx/proofs",
+        destinationVaultPath: "proofs",
+      },
+    ]);
+    expect(plugin.data.profileDestinations).toEqual({ "profile-1": "proofs" });
+    expect(plugin.data.feedCursors).toEqual({ "profile-1": "cursor-1" });
+    expect(plugin.data.feedEtags).toEqual({
+      "profile-1": { "item-1": { eTag: "etag-1", path: "proofs/note.pdf" } },
+    });
+    expect(refreshSettingsUiSpy).toHaveBeenCalledOnce();
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    expect(plugin.saveData).toHaveBeenCalledWith(
+      expect.objectContaining({ oneDriveConnected: false }),
+    );
+  });
+
+  it("stops sync polling on 410", async () => {
+    const clearIntervalMock = vi.fn();
+    vi.stubGlobal("window", {
+      ...makeWindowStub(),
+      setInterval: vi.fn().mockReturnValue(77),
+      clearInterval: clearIntervalMock,
+    });
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      refreshToken: "r",
+      username: "alice",
+      oneDriveConnected: true,
+    });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValue(statusResponse(410, { error: "This profile has been deleted." }));
+    plugin.startSyncPolling();
+
+    await plugin.pollStatus();
+
+    expect(clearIntervalMock).toHaveBeenCalledWith(77);
+  });
+
   it("silently ignores network errors", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
 

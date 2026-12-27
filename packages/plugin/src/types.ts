@@ -1,10 +1,10 @@
+import { z } from "zod";
+
 /**
  * The one empty-profile message. A connected user with no profile has nothing
  * to sync, so both the settings section and a manual sync say the same thing.
  */
 export const NO_PROFILES_NOTICE = "No profiles yet - create one to start syncing";
-
-import { z } from "zod";
 
 /**
  * A profile as the plugin holds it. The name, source path and active flag mirror
@@ -12,7 +12,7 @@ import { z } from "zod";
  * the server neither accepts nor returns a destination. A stored profile that
  * predates the field has no destination until one is saved.
  */
-export const syncProfileSchema = z.object({
+export const storedProfileSchema = z.object({
   profileId: z.string(),
   name: z.string(),
   sourceFolderPath: z.string(),
@@ -20,7 +20,7 @@ export const syncProfileSchema = z.object({
   active: z.boolean().optional(),
 });
 
-export type SyncProfile = z.infer<typeof syncProfileSchema>;
+export type SyncProfile = z.infer<typeof storedProfileSchema>;
 
 /**
  * The destinations the plugin holds, keyed by profile id. The server neither
@@ -53,7 +53,7 @@ export function parseProfileDestinations(raw: unknown): ProfileDestinations | un
 export function parseStoredProfiles(raw: unknown): SyncProfile[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   return raw.flatMap((entry) => {
-    const parsed = syncProfileSchema.safeParse(entry);
+    const parsed = storedProfileSchema.safeParse(entry);
     return parsed.success ? [parsed.data] : [];
   });
 }
