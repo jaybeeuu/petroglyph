@@ -181,6 +181,20 @@ The purge never lists streams and never lists the bucket, so it has no `dynamodb
 the version segment lives inside that root, so a layout bump (`v1` to `v2`) neither widens nor breaks
 the grant.
 
+## Stuck-purge alarm
+
+`petroglyph-stuck-purge-alarm-${workspace}` runs hourly from an EventBridge schedule. It scans
+`sync_profiles` for rows with `deletedAt` present and `purgedAt` absent, counts the rows whose
+`deletedAt` is older than one hour, and publishes that count as the `StuckPurgeProfiles` metric in
+the `Petroglyph/ProfilePurge` namespace with an `Environment` dimension. The
+`petroglyph-stuck-purge-${workspace}` alarm fires when the count is at least one. The metric is
+emitted through Lambda's Embedded Metric Format logs, so the alarm role needs only
+`dynamodb:Scan` on `sync_profiles` and its log-group grants.
+
+The check is a full-table scan because the table has no index on `deletedAt`; the server filters
+after reading the rows, so the hourly cost grows with the profiles table. The scan is eventually
+consistent, so a row written moments before a sweep waits until the next one.
+
 ## Limits
 
 - Soft delete is irreversible through the API. There is no undelete.
@@ -194,8 +208,6 @@ the grant.
 
 ## Not implemented here
 
-- **The stuck-purge alarm.** An alarm on `deletedAt` older than an hour with `purgedAt` unset is a
-  separate bead.
 - **Orphan GC.** A bounded pass over staged rows whose `profileId` has no live profile needs the
   hourly reconciler. No reconciler exists here, so historical orphans stay until that lands.
 - **The Graph subscription drop.** The same stream record drives the subscription consumer; it is a

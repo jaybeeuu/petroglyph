@@ -262,6 +262,104 @@ resource "aws_cloudwatch_log_group" "lambda_profile_purge" {
 }
 
 # ---------------------------------------------------------------------------
+# Stuck-purge alarm: hourly sweep over sync_profiles for rows with deletedAt
+# older than an hour and purgedAt unset. The Lambda publishes the count as an
+# Embedded Metric Format log line; CloudWatch extracts the metric, so the role
+# needs no cloudwatch:PutMetricData (an action that has no resource-level ARN).
+# Reuses the staging-consumer artifact.
+# ---------------------------------------------------------------------------
+
+resource "aws_lambda_function" "petroglyph_stuck_purge_alarm" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  function_name = "petroglyph-stuck-purge-alarm-${terraform.workspace}"
+
+  s3_bucket = var.forwarder_zip_s3_bucket
+  s3_key    = var.forwarder_zip_s3_key
+
+  runtime = "nodejs24.x"
+  handler = "dist/stuck-purge-alarm-lambda.handler"
+
+  role    = aws_iam_role.petroglyph_stuck_purge_alarm_role.arn
+  timeout = 60
+
+  environment {
+    variables = {
+      SYNC_PROFILES_TABLE = aws_dynamodb_table.sync_profiles.name
+      ENVIRONMENT         = terraform.workspace
+    }
+  }
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_cloudwatch_log_group" "lambda_stuck_purge_alarm" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  name              = "/aws/lambda/${aws_lambda_function.petroglyph_stuck_purge_alarm[0].function_name}"
+  retention_in_days = 14
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_cloudwatch_event_rule" "stuck_purge_alarm" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  name                = "petroglyph-stuck-purge-alarm-${terraform.workspace}"
+  description         = "Checks for soft-deleted profiles still unpurged after one hour"
+  schedule_expression = var.stuck_purge_check_schedule
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_cloudwatch_event_target" "stuck_purge_alarm" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  rule      = aws_cloudwatch_event_rule.stuck_purge_alarm[0].name
+  target_id = "stuck-purge-alarm"
+  arn       = aws_lambda_function.petroglyph_stuck_purge_alarm[0].arn
+}
+
+resource "aws_lambda_permission" "eventbridge_stuck_purge_alarm" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  statement_id  = "AllowEventBridgeInvokeStuckPurgeAlarm"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.petroglyph_stuck_purge_alarm[0].function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.stuck_purge_alarm[0].arn
+}
+
+resource "aws_cloudwatch_metric_alarm" "stuck_purge_profiles" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  alarm_name          = "petroglyph-stuck-purge-${terraform.workspace}"
+  alarm_description   = "A soft-deleted profile has waited more than one hour for its purge (deletedAt older than 1h with purgedAt unset)"
+  namespace           = "Petroglyph/ProfilePurge"
+  metric_name         = "StuckPurgeProfiles"
+  statistic           = "Maximum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    Environment = terraform.workspace
+  }
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+# ---------------------------------------------------------------------------
 # OneDrive adapter Lambda (6.5.1.1 flow): delta-trigger FIFO → walk → land →
 # emit to the event log. Same deployment artifact as the webhook receiver
 # (ingest-onedrive zip) but with the dist/lambda.handler entry point.
