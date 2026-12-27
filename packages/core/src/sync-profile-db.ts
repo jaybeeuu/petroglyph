@@ -4,9 +4,19 @@ import { syncProfileSchema } from "./sync-profile.js";
 import type { SyncProfile } from "./sync-profile.js";
 
 /**
+ * The sync-profiles table's `profileId` index, used to resolve a profile id
+ * without a userId. Keep in sync with `packages/infra/dynamodb.tf`.
+ */
+export const SYNC_PROFILE_ID_INDEX_NAME = "profileId-index";
+
+/**
  * Every write that changes a stored profile is conditional on the row existing
  * and on the profile not being deleted, so a delete that races a stream-driven
  * action wins. A deleted profile is read only.
+ *
+ * This copy is intentional: `@petroglyph/staging-contracts` holds the same
+ * condition for guarded staging writes, and the two packages are independent so
+ * neither imports the other. Keep the two strings in sync.
  */
 const LIVE_PROFILE_CONDITION = "attribute_exists(userId) AND attribute_not_exists(deletedAt)";
 

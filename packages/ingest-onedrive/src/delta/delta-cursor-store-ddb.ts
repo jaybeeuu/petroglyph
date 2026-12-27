@@ -1,5 +1,6 @@
 import { GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { isConditionalCheckFailure } from "@petroglyph/core";
 import { z } from "zod";
 import type { DeltaCursor, DeltaCursorStore } from "./delta-cursor-store.js";
 
@@ -8,11 +9,16 @@ const deltaCursorSchema = z.object({
   updatedAt: z.string().min(1),
 });
 
+export interface DynamoDBDeltaCursorStoreOptions {
+  client: DynamoDBDocumentClient;
+  tableName: string;
+}
+
 export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
   readonly #client: DynamoDBDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+  constructor(options: DynamoDBDeltaCursorStoreOptions) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }
@@ -70,7 +76,7 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
         }),
       );
     } catch (error) {
-      if (error instanceof Error && error.name === "ConditionalCheckFailedException") {
+      if (isConditionalCheckFailure(error)) {
         return;
       }
       throw error;

@@ -1,16 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deriveStagingKey, deriveStagingPrefix, stagingPrefix } from "./keys.js";
-
-describe("stagingPrefix", () => {
-  it("is the one place the staging layout is spelled, versioned in the key", () => {
-    expect(stagingPrefix({ profileId: "p1" })).toBe("staging/v1/p1");
-  });
-
-  it("rejects a profile id that could escape the prefix", () => {
-    expect(() => stagingPrefix({ profileId: "../other" })).toThrow();
-    expect(() => stagingPrefix({ profileId: "" })).toThrow();
-  });
-});
+import { deriveStagingKey, deriveStagingPrefix } from "./keys.js";
 
 describe("deriveStagingPrefix", () => {
   it("derives staging/v1/<profileId>/ as the profile's own subtree", () => {
@@ -32,7 +21,7 @@ describe("deriveStagingPrefix", () => {
 describe("deriveStagingKey", () => {
   it("builds the key under the prefix function, never alongside it", () => {
     expect(deriveStagingKey({ profileId: "p1", relativePath: "a/b", name: "note.pdf" })).toBe(
-      `${stagingPrefix({ profileId: "p1" })}/a/b/note.pdf`,
+      `${deriveStagingPrefix({ profileId: "p1" })}a/b/note.pdf`,
     );
   });
 
