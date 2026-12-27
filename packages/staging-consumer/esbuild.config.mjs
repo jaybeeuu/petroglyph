@@ -31,3 +31,9 @@ await esbuild.build({
   entryPoints: ["src/profile-purge-lambda.ts"],
   outfile: "dist/profile-purge-lambda.js",
 });
+
+await esbuild.build({
+  ...common,
+  entryPoints: ["src/stuck-purge-alarm-lambda.ts"],
+  outfile: "dist/stuck-purge-alarm-lambda.js",
+});

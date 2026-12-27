@@ -136,3 +136,11 @@ variable "adapter_catch_up_schedule" {
   type        = string
   default     = "rate(6 hours)"
 }
+
+# How often the stuck-purge alarm sweeps sync_profiles. The cron start is aligned
+# to the hour so each sweep's metric falls in one 3600-second alarm period.
+variable "stuck_purge_check_schedule" {
+  description = "EventBridge schedule expression for the stuck-purge alarm sweep"
+  type        = string
+  default     = "cron(0 * * * ? *)"
+}

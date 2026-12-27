@@ -616,6 +616,46 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
 }
 
 # ---------------------------------------------------------------------------
+# Stuck-purge alarm role: scan sync_profiles for deleted-but-unpurged rows and
+# write the Embedded Metric Format log line CloudWatch reads the metric from.
+# ---------------------------------------------------------------------------
+
+resource "aws_iam_role" "petroglyph_stuck_purge_alarm_role" {
+  name               = "petroglyph-stuck-purge-alarm-${terraform.workspace}"
+  assume_role_policy = local.lambda_assume_role_policy
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_iam_role_policy" "petroglyph_stuck_purge_alarm_policy" {
+  name = "petroglyph-stuck-purge-alarm-policy"
+  role = aws_iam_role.petroglyph_stuck_purge_alarm_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "DynamoDBScanSyncProfiles"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
+        Sid    = "CloudWatchLogsWrite"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+        ]
+        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-stuck-purge-alarm-${terraform.workspace}:*"
+      },
+    ]
+  })
+}
+
+# ---------------------------------------------------------------------------
 # OneDrive adapter role (6.5.1.1): vault + delta state + profiles + event log,
 # S3 put for landing, delta-trigger queue read, onedrive SSM secrets
 # ---------------------------------------------------------------------------
