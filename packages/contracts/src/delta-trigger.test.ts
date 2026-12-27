@@ -53,6 +53,19 @@ describe("createDeltaTriggerSend", () => {
     expect(send.MessageGroupId).toBe("user-42:onedrive");
   });
 
+  it("rejects a continuation with a resume link but no profile id", () => {
+    const result = deltaTriggerSchema.safeParse({
+      userId: "user-42",
+      provider: "onedrive",
+      resumeLink: "https://graph.example/delta?token=resume",
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      error: { issues: [{ path: ["profileId"] }] },
+    });
+  });
+
   it("gives two sends of one identity the same deduplication id, and other identities another", () => {
     const first = createDeltaTriggerSend({
       queueUrl: QUEUE_URL,

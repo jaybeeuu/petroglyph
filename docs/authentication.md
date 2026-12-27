@@ -322,7 +322,7 @@ A **Sync Profile** binds a source (an OneDrive folder) to a destination (an Obsi
 
 ```typescript
 interface SyncProfile {
-  profileId: string; // UUID; the default profile uses "default"
+  profileId: string; // UUID from POST /profiles
   userId: string; // GitHub user ID
   name: string; // e.g. "Work Notes"
   sourceFolderPath: string; // e.g. "OnyxBoox/Work", canonical form

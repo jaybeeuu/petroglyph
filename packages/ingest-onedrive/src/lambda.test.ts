@@ -177,17 +177,23 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
         "not-json",
         JSON.stringify({ userId: "u1" }),
         JSON.stringify({ ...trigger, profileId: "" }),
+        JSON.stringify({
+          userId: "u1",
+          provider: "onedrive",
+          resumeLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=resume",
+        }),
         JSON.stringify(trigger),
       ]),
     );
 
     expect(runDelta).toHaveBeenCalledTimes(1);
     expect(response.batchItemFailures).toEqual([]);
-    // Three poison rows (unparseable JSON, missing provider, empty profileId)
-    // logged loudly at ERROR, a level an operator does not filter out.
+    // Four poison rows (unparseable JSON, missing provider, empty profileId,
+    // resumeLink without profileId) logged loudly at ERROR, a level an operator
+    // does not filter out.
     const poison = log.error.mock.calls.filter(([entry]) =>
       entry.includes("invalid delta trigger"),
     );
-    expect(poison).toHaveLength(3);
+    expect(poison).toHaveLength(4);
   });
 });
