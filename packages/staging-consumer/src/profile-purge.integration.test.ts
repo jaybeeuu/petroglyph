@@ -16,8 +16,9 @@ import {
   type StagedChangeInput,
   type StagedRecord,
 } from "@petroglyph/staging-contracts";
+import { DynamoDBDeltaCursorPurger } from "./delta-cursor-purge-ddb.js";
+import { DynamoDBEventLogPurger } from "./event-log-purge-ddb.js";
 import { purgeStagedStorageForProfile } from "./profile-purge.js";
-import { DynamoDBDeltaCursorPurger, DynamoDBEventLogPurger } from "./profile-purge-lambda.js";
 
 const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
