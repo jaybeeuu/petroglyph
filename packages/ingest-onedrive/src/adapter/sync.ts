@@ -1,6 +1,6 @@
 import { consoleLogger, type Logger } from "@petroglyph/core";
 import type { EventLogWriter } from "@petroglyph/events";
-import type { StagedObjectStore } from "@petroglyph/staging-contracts";
+import type { LiveProfileGuard, StagedObjectStore } from "@petroglyph/staging-contracts";
 import type { DeltaCursorStore } from "../delta/delta-cursor-store.js";
 import {
   type DeltaWalkProfile,
@@ -49,6 +49,8 @@ export interface RunDeltaSyncOptions {
   deltaCursorStore: DeltaCursorStore;
   connection: { userId: string; provider: string };
   profiles: DeltaWalkProfile[];
+  /** Strong read of the profile row, checked before landing each file. */
+  isProfileLive?: (guard: LiveProfileGuard) => Promise<boolean>;
   /** First-call (no token) full-enumeration URL, and the reset URL after a 410. */
   initialUrl: string;
   /**
@@ -148,6 +150,8 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
           store: options.store,
           eventLog: options.eventLog,
           emissionId: emissionIdFor(change, log),
+          ...(profile.guard === undefined ? {} : { guard: profile.guard }),
+          ...(options.isProfileLive === undefined ? {} : { isProfileLive: options.isProfileLive }),
           log,
         });
         if (outcome === "landed") {

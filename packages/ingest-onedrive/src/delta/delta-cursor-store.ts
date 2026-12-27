@@ -1,3 +1,5 @@
+import type { LiveProfileGuard } from "@petroglyph/staging-contracts";
+
 /**
  * One profile's read position in the Graph delta: the change token its walk
  * resumes from. A cursor is the position of the walk that advanced it, so it
@@ -18,6 +20,7 @@ export interface DeltaCursor {
  */
 export interface DeltaCursorStore {
   read(profileId: string): Promise<DeltaCursor | null>;
-  write(profileId: string, cursor: DeltaCursor): Promise<void>;
+  /** Writes only while `guard`'s profile row is still live when a guard is given. */
+  write(profileId: string, cursor: DeltaCursor, guard?: LiveProfileGuard): Promise<void>;
   clear(profileId: string): Promise<void>;
 }

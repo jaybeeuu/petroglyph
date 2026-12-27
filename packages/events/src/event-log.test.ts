@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { DynamoDBEventLogWriter } from "./event-log.js";
 import type { CloudEvent } from "./cloud-event.js";
@@ -63,5 +64,88 @@ describe("DynamoDBEventLogWriter", () => {
         stagedEvent,
       ),
     ).rejects.toThrow("boom");
+  });
+
+  it("commits the row under a live-profile condition when given a guard", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const client = { send } as unknown as DynamoDBDocumentClient;
+
+    const result = await new DynamoDBEventLogWriter({
+      client,
+      tableName: "petroglyph-event-log",
+    }).putIfAbsent(stagedEvent, {
+      tableName: "petroglyph-sync-profiles",
+      userId: "user-1",
+      profileId: "p1",
+    });
+
+    expect(result).toBe(true);
+    const transaction = (
+      send.mock.calls[0] as [
+        {
+          input: {
+            TransactItems: {
+              ConditionCheck?: unknown;
+              Put?: { TableName?: string; ConditionExpression?: string };
+            }[];
+          };
+        },
+      ]
+    )[0];
+    expect(transaction.input.TransactItems[0]).toEqual({
+      ConditionCheck: {
+        TableName: "petroglyph-sync-profiles",
+        Key: { userId: "user-1", profileId: "p1" },
+        ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+      },
+    });
+    expect(transaction.input.TransactItems[1]?.Put).toMatchObject({
+      TableName: "petroglyph-event-log",
+      ConditionExpression: "attribute_not_exists(#source) AND attribute_not_exists(#id)",
+    });
+  });
+
+  it("reports profile-deleted when the guard condition fails", async () => {
+    const send = vi.fn().mockRejectedValue(
+      new TransactionCanceledException({
+        message: "Transaction cancelled",
+        $metadata: {},
+        CancellationReasons: [{ Code: "ConditionalCheckFailed" }, { Code: "None" }],
+      }),
+    );
+    const client = { send } as unknown as DynamoDBDocumentClient;
+
+    const result = await new DynamoDBEventLogWriter({
+      client,
+      tableName: "petroglyph-event-log",
+    }).putIfAbsent(stagedEvent, {
+      tableName: "petroglyph-sync-profiles",
+      userId: "user-1",
+      profileId: "p1",
+    });
+
+    expect(result).toBe("profile-deleted");
+  });
+
+  it("reports false when the guarded put condition fails as a duplicate", async () => {
+    const send = vi.fn().mockRejectedValue(
+      new TransactionCanceledException({
+        message: "Transaction cancelled",
+        $metadata: {},
+        CancellationReasons: [{ Code: "None" }, { Code: "ConditionalCheckFailed" }],
+      }),
+    );
+    const client = { send } as unknown as DynamoDBDocumentClient;
+
+    const result = await new DynamoDBEventLogWriter({
+      client,
+      tableName: "petroglyph-event-log",
+    }).putIfAbsent(stagedEvent, {
+      tableName: "petroglyph-sync-profiles",
+      userId: "user-1",
+      profileId: "p1",
+    });
+
+    expect(result).toBe(false);
   });
 });

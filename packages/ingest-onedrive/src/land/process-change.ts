@@ -1,6 +1,10 @@
 import { consoleLogger, type Logger } from "@petroglyph/core";
 import type { EventLogWriter } from "@petroglyph/events";
-import { detectType, type StagedObjectStore } from "@petroglyph/staging-contracts";
+import {
+  detectType,
+  type LiveProfileGuard,
+  type StagedObjectStore,
+} from "@petroglyph/staging-contracts";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
 import { fetchItemContent } from "./fetch.js";
@@ -14,7 +18,8 @@ export type ProcessChangeOutcome =
   | "skipped"
   | "gate-rejected"
   | "deleted"
-  | "fetch-404";
+  | "fetch-404"
+  | "profile-deleted";
 
 export interface ProcessChangeDeps {
   graph: GraphClient;
@@ -22,7 +27,19 @@ export interface ProcessChangeDeps {
   eventLog: EventLogWriter;
   /** CE id — reused on redelivery so the event log dedupes source+id. */
   emissionId: string;
+  /** When present, every write commits only while the profile row is still live. */
+  guard?: LiveProfileGuard;
+  /** Strong read of the profile row, used to skip landing an object after deletion. */
+  isProfileLive?: (guard: LiveProfileGuard) => Promise<boolean>;
   log?: Logger;
+}
+
+/** True when no guard is configured or the guarded profile row is still live. */
+async function profileIsLive(deps: ProcessChangeDeps): Promise<boolean> {
+  if (deps.guard === undefined || deps.isProfileLive === undefined) {
+    return true;
+  }
+  return deps.isProfileLive(deps.guard);
 }
 
 /**
@@ -55,10 +72,17 @@ export async function processChange(
   const log = deps.log ?? consoleLogger;
 
   if (change.kind === "deleted") {
+    if (!(await profileIsLive(deps))) {
+      return "profile-deleted";
+    }
     const written = await emitFileDeleted(deps.eventLog, {
       change,
       emissionId: deps.emissionId,
+      ...(deps.guard === undefined ? {} : { guard: deps.guard }),
     });
+    if (written === "profile-deleted") {
+      return "profile-deleted";
+    }
     return written ? "deleted" : "deduped";
   }
 
@@ -93,12 +117,20 @@ export async function processChange(
     return "gate-rejected";
   }
 
+  if (!(await profileIsLive(deps))) {
+    return "profile-deleted";
+  }
   const { s3Key } = await landBytes(deps.store, { ...change, name }, fetched.bytes, detected);
   const written = await emitFileStaged(deps.eventLog, {
     change: { ...change, name },
     s3Key,
     mimeType: detected,
     emissionId: deps.emissionId,
+    ...(deps.guard === undefined ? {} : { guard: deps.guard }),
   });
+  if (written === "profile-deleted") {
+    await deps.store.delete(s3Key);
+    return "profile-deleted";
+  }
   return written ? "landed" : "deduped";
 }

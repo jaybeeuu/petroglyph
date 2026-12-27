@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { normalizeSourceFolderPath } from "@petroglyph/core";
-import { eTagSchema } from "@petroglyph/staging-contracts";
+import { eTagSchema, type LiveProfileGuard } from "@petroglyph/staging-contracts";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { DeltaCursorStore } from "./delta-cursor-store.js";
 
@@ -217,6 +217,8 @@ export interface DeltaWalkProfile {
   profileId: string;
   /** Profile source-dir prefix; items outside it are dropped by this walk. */
   rootPath?: string;
+  /** When present, the cursor write commits only while this profile row is live. */
+  guard?: LiveProfileGuard;
 }
 
 export interface DeltaWalkOptions {
@@ -458,10 +460,14 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
       // Commit the terminal deltaLink only after this last page is handled: a
       // crash before the write leaves the previous cursor authoritative, so the
       // retry re-walks the pages and the event log dedupes the repeats.
-      await options.store.write(options.profile.profileId, {
-        deltaLink,
-        updatedAt: new Date().toISOString(),
-      });
+      await options.store.write(
+        options.profile.profileId,
+        {
+          deltaLink,
+          updatedAt: new Date().toISOString(),
+        },
+        options.profile.guard,
+      );
       return {
         deltaLink,
         outcome,

@@ -730,6 +730,73 @@ describe("runDeltaSync — adapter driver", () => {
     expect(result.pagesCompleted).toBe(1);
     expect(result.pagesRemaining).toBeNull();
   });
+  it("writes no object, event-log row or cursor for a profile deleted while the walk runs", async () => {
+    let live = true;
+    const client: GraphClient = {
+      request(path) {
+        if (path === "/me/drive/items/item-1/content") {
+          live = false;
+          return Promise.resolve(new Response(pdfBytes, { status: 200 }));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            value: [
+              {
+                id: "item-1",
+                name: "a.pdf",
+                eTag: "etag-1",
+                parentReference: { path: "/drive/root:/notes" },
+                file: { mimeType: "application/pdf" },
+              },
+              {
+                id: "item-2",
+                deleted: {},
+                parentReference: { path: "/drive/root:/notes" },
+              },
+            ],
+            "@odata.deltaLink": DELTA_LINK,
+          }),
+        );
+      },
+    };
+    const put = vi.fn<StagedObjectStore["put"]>().mockResolvedValue({ versionId: "v1" });
+    const putIfAbsent = vi.fn<EventLogWriter["putIfAbsent"]>().mockResolvedValue(true);
+    const cursorWrites: [string, DeltaCursor][] = [];
+    const deltaCursorStore: DeltaCursorStore = {
+      read: () => Promise.resolve(null),
+      write: (profileId, cursor, guard) => {
+        // Simulate the guarded DynamoDB write rejecting once the row is deleted.
+        if (guard !== undefined && !live) return Promise.resolve();
+        cursorWrites.push([profileId, cursor]);
+        return Promise.resolve();
+      },
+      clear: () => Promise.resolve(),
+    };
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore({ put }),
+      eventLog: typedEventLog({ putIfAbsent }),
+      deltaCursorStore,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [
+        {
+          profileId: "p1",
+          rootPath: "notes",
+          guard: { tableName: "sync-profiles", userId: "u1", profileId: "p1" },
+        },
+      ],
+      isProfileLive: () => Promise.resolve(live),
+      initialUrl: INITIAL_URL,
+      requestContinuation: () => Promise.resolve(),
+    });
+
+    expect(result).toMatchObject({ outcome: "completed", landed: 0, deleted: 0, skipped: 2 });
+    expect(put).not.toHaveBeenCalled();
+    expect(putIfAbsent).not.toHaveBeenCalled();
+    expect(cursorWrites).toEqual([]);
+  });
+
   it("leaves the token and the continuation alone when landing fails, so the retry re-walks the same pages", async () => {
     const { client } = twoPageClient();
     const deltaCursor = makeDeltaCursorStore();
