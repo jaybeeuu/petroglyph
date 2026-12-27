@@ -18,6 +18,7 @@ import {
   type FileStagedData,
 } from "@petroglyph/staging-contracts";
 import { createDispatchHandler, type DispatchDependencies } from "./dispatch.js";
+import { LiveProfileLookup } from "./dispatch-lambda.js";
 
 const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
@@ -184,16 +185,25 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
         Item: { userId: "user-1", profileId: "profile-2" },
       }),
     );
+    await docClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: {
+          userId: "user-1",
+          profileId: "profile-deleted",
+          deletedAt: "2026-09-02T00:00:00.000Z",
+        },
+      }),
+    );
+    const liveProfileLookup = new LiveProfileLookup({
+      client: docClient,
+      tableName: SYNC_PROFILES_TABLE,
+    });
     const dependencies: DispatchDependencies = {
       index,
       objectStore,
       changeLog,
-      findLiveProfile: (profileId) =>
-        Promise.resolve({
-          tableName: SYNC_PROFILES_TABLE,
-          userId: "user-1",
-          profileId,
-        }),
+      findLiveProfile: (profileId) => liveProfileLookup.find(profileId),
       log: () => undefined,
     };
     handler = createDispatchHandler(dependencies);
@@ -326,6 +336,48 @@ describe("dispatch handler against LocalStack staged_records + S3", () => {
     expect(response.batchItemFailures).toEqual([]);
     expect(await objectStore.get(s3Key)).toBeNull();
     expect(await index.get("profile-1", "item-2")).toBeNull();
+  }, 60_000);
+
+  it("skips staged and deleted events for a soft-deleted profile without writing rows or a change log", async () => {
+    const response = await handler({
+      Records: [
+        createSqsRecord(
+          createStagedEvent({
+            profileId: "profile-deleted",
+            source: "onedrive",
+            changeType: "created",
+            itemId: "item-deleted-stage",
+            name: "gone.pdf",
+            relativePath: "notes",
+            s3Key: "staging/v1/profile-deleted/notes/gone.pdf",
+            mimeType: "application/pdf",
+          }),
+          "message-deleted-stage",
+        ),
+        createSqsRecord(
+          createDeletedEvent({
+            profileId: "profile-deleted",
+            source: "onedrive",
+            changeType: "deleted",
+            itemId: "item-deleted-delete",
+            relativePath: "notes/gone.pdf",
+            s3Key: "staging/v1/profile-deleted/notes/gone.pdf",
+          }),
+          "message-deleted-delete",
+        ),
+      ],
+    } satisfies SQSEvent);
+
+    expect(response.batchItemFailures).toEqual([]);
+    expect(await index.get("profile-deleted", "item-deleted-stage")).toBeNull();
+    const partition = await docClient.send(
+      new QueryCommand({
+        TableName: STAGED_CHANGES_TABLE,
+        KeyConditionExpression: "profileId = :profileId",
+        ExpressionAttributeValues: { ":profileId": "profile-deleted" },
+      }),
+    );
+    expect(partition.Items ?? []).toEqual([]);
   }, 60_000);
 
   it("writes no staged row or change-log row when the profile is deleted between lookup and apply", async () => {
