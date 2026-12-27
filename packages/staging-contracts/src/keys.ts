@@ -23,7 +23,7 @@ function assertSafeSegment(segment: string, label: string): void {
  * that spells the layout: adopting a subscription-scoped layout later is a
  * change here plus a re-key, with every input already on the staged record.
  */
-export function stagingPrefix(scope: { profileId: string }): string {
+function stagingPrefix(scope: { profileId: string }): string {
   assertSafeSegment(scope.profileId, "profileId");
   return `staging/${STAGING_LAYOUT_VERSION}/${scope.profileId}`;
 }

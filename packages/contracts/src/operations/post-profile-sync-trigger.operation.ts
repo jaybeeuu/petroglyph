@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { defineOperation } from "../operation.js";
 import { structuredErrorSchema } from "../responses/error.js";
-import { profileIdParamsSchema } from "./put-profile.operation.js";
+import { profileIdParamsSchema } from "./params.js";
 
 /**
  * Sync Now for one profile: enqueue one delta bell and answer 202. The profile

@@ -14,6 +14,7 @@ import {
 } from "./change-log.js";
 
 import {
+  CONDITIONAL_CHECK_FAILED,
   LIVE_PROFILE_CONDITION,
   transactionCancellationCode,
   type LiveProfileGuard,
@@ -61,8 +62,6 @@ export function seqKeyFor(seq: number): string {
   return String(seq).padStart(SEQ_WIDTH, "0");
 }
 
-/** The cancellation code DynamoDB reports for a failed condition inside a transaction. */
-const CONDITIONAL_CHECK_FAILED = "ConditionalCheckFailed";
 const TRANSACTION_CANCELLED = "TransactionCanceledException";
 
 /**

@@ -2,9 +2,7 @@ import { z } from "zod";
 import { defineOperation } from "../operation.js";
 import { flatErrorSchema } from "../responses/error.js";
 import { syncProfileResponseSchema } from "../responses/sync-profile.js";
-
-/** Path parameter of every `/profiles/{id}` operation. */
-export const profileIdParamsSchema = z.object({ id: z.string().min(1) });
+import { profileIdParamsSchema } from "./params.js";
 
 /**
  * A partial profile update. Strict, so a misspelled key is rejected rather than

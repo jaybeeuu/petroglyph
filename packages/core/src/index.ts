@@ -16,6 +16,7 @@ export {
   softDeleteProfile,
   markProfilePurged,
   isConditionalCheckFailure,
+  SYNC_PROFILE_ID_INDEX_NAME,
 } from "./sync-profile-db.js";
 export type {
   ProfileAttributeValue,

@@ -7,12 +7,13 @@ import {
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import {
+  CONDITIONAL_CHECK_FAILED,
   LIVE_PROFILE_CONDITION,
   transactionCancellationCode,
   type LiveProfileGuard,
 } from "./profile-guard.js";
 import { stagedRecordSchema, type StagedRecord } from "./record.js";
-import type { StagedIndexStore } from "./index-store.js";
+import type { ListByProfileOptions, StagedIndexStore } from "./index-store.js";
 
 /**
  * DDB-backed index over staged records: hash {profileId, itemId}, records
@@ -81,7 +82,7 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
         }),
       );
     } catch (error) {
-      if (transactionCancellationCode(error, 0) === "ConditionalCheckFailed") {
+      if (transactionCancellationCode(error, 0) === CONDITIONAL_CHECK_FAILED) {
         return;
       }
       throw error;
@@ -112,7 +113,7 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
 
   async listByProfile(
     profileId: string,
-    options: { limit?: number; cursor?: string } = {},
+    options: ListByProfileOptions = {},
   ): Promise<{ records: StagedRecord[]; nextCursor?: string }> {
     const result = await this.#client.send(
       new QueryCommand({

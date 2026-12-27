@@ -74,7 +74,7 @@ type FilesRouterEnv = { Variables: FilesRouterVariables };
  * operation declares; `defineEndpoint` returns a chain whose length varies with the
  * request schemas, so its first middleware is named for Hono's handler-tuple
  * overloads. Auth is not part of this chain: the delivery app applies it to
- * `/files/*` before this router is mounted, so it still runs first.
+ * `/profiles/*` before this router is mounted, so it still runs first.
  */
 function mount<OperationDefinition extends Operation>(
   app: Hono<FilesRouterEnv>,

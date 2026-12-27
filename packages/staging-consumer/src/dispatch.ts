@@ -10,6 +10,7 @@ import {
   type StagedIndexStore,
   type StagedObjectStore,
 } from "@petroglyph/staging-contracts";
+import { errorLabel } from "./error-label.js";
 import { applyDeleted, applyStaged } from "./index-apply.js";
 
 export interface DispatchDependencies {
@@ -34,11 +35,6 @@ export interface DispatchDependencies {
    */
   ttlSeconds?: number;
   log?: (message: string) => void;
-}
-
-/** The error's name only: an S3 error message can echo the object key. */
-function errorLabel(error: unknown): string {
-  return error instanceof Error ? error.name : "unknown error";
 }
 
 /** Best-effort identity for a message that failed to validate — never applied. */

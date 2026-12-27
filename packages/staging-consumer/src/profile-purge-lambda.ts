@@ -1,5 +1,5 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DeleteCommand, DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import type { DynamoDBBatchResponse, DynamoDBRecord, DynamoDBStreamEvent } from "aws-lambda";
 import { markProfilePurged, type ProfilePurgeCompletion } from "@petroglyph/core";
 import {
@@ -8,14 +8,10 @@ import {
   S3StagedObjectStore,
 } from "@petroglyph/staging-contracts";
 import { z } from "zod";
-import {
-  PURGE_PAGE_SIZE,
-  PURGE_ROW_BUDGET,
-  purgeStagedStorageForProfile,
-  type DeltaCursorPurgeStore,
-  type EventLogPurgeStore,
-  type PurgeOutcome,
-} from "./profile-purge.js";
+import { DynamoDBDeltaCursorPurger } from "./delta-cursor-purge-ddb.js";
+import { errorLabel } from "./error-label.js";
+import { DynamoDBEventLogPurger } from "./event-log-purge-ddb.js";
+import { purgeStagedStorageForProfile, type PurgeOutcome } from "./profile-purge.js";
 
 /**
  * The parts of a profiles-stream image the janitor reads. A stream record is
@@ -27,15 +23,8 @@ const profileImageSchema = z.looseObject({
   deletedAt: z.object({ S: z.string().min(1) }).optional(),
 });
 
-const deletedProfileImageSchema = z.looseObject({
-  userId: z.object({ S: z.string().min(1) }),
-  profileId: z.object({ S: z.string().min(1) }),
+const deletedProfileImageSchema = profileImageSchema.extend({
   deletedAt: z.object({ S: z.string().min(1) }),
-});
-
-/** The event-log key attributes the purge reads before deleting a row. */
-const eventLogRowSchema = z.object({
-  id: z.string().min(1),
 });
 
 /** The profile key a stream record carries. */
@@ -55,7 +44,7 @@ export interface ProfileRef {
  * is missing or fails validation is not a proven deletion transition, so this
  * fails closed and returns undefined.
  */
-function deletedProfile(record: DynamoDBRecord): ProfileRef | undefined {
+function resolveDeletedProfile(record: DynamoDBRecord): ProfileRef | undefined {
   if (record.eventName !== "MODIFY") {
     return undefined;
   }
@@ -77,11 +66,6 @@ export interface ProfilePurgeHandlerDeps {
   purge: (profile: ProfileRef) => Promise<PurgeOutcome>;
   markPurged: (profile: ProfileRef) => Promise<ProfilePurgeCompletion>;
   log?: (message: string) => void;
-}
-
-/** The error's name only: an S3 error message can echo the object key. */
-function errorLabel(error: unknown): string {
-  return error instanceof Error ? error.name : "unknown error";
 }
 
 /**
@@ -113,7 +97,7 @@ export function createProfilePurgeHandler(
     };
 
     for (const record of event.Records) {
-      const profile = deletedProfile(record);
+      const profile = resolveDeletedProfile(record);
       if (profile === undefined) {
         continue;
       }
@@ -148,78 +132,6 @@ function requiredEnv(name: string): string {
     throw new Error(`${name} env var not set`);
   }
   return value;
-}
-
-/**
- * Deletes a profile's event-log rows by source partition. Each pass reads from
- * the start of the partition, deletes up to the limit, and reports exhausted
- * while a row remains, so the next delivery resumes on what is left.
- */
-export class DynamoDBEventLogPurger implements EventLogPurgeStore {
-  readonly #client: DynamoDBDocumentClient;
-  readonly #tableName: string;
-
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
-    this.#client = options.client;
-    this.#tableName = options.tableName;
-  }
-
-  async deleteBySource(source: string, options: { limit?: number } = {}): Promise<PurgeOutcome> {
-    const limit = options.limit ?? PURGE_ROW_BUDGET;
-    let deleted = 0;
-
-    for (;;) {
-      const remaining = limit - deleted;
-      const pageLimit = remaining <= 0 ? 1 : Math.min(remaining, PURGE_PAGE_SIZE);
-      const result = await this.#client.send(
-        new QueryCommand({
-          TableName: this.#tableName,
-          KeyConditionExpression: "#source = :source",
-          ExpressionAttributeValues: { ":source": source },
-          ProjectionExpression: "#source, #id",
-          ExpressionAttributeNames: { "#source": "source", "#id": "id" },
-          Limit: pageLimit,
-        }),
-      );
-      const items = result.Items ?? [];
-      if (items.length === 0) {
-        return { status: "complete" };
-      }
-      if (remaining <= 0) {
-        return { status: "exhausted" };
-      }
-      for (const item of items) {
-        const { id } = eventLogRowSchema.parse(item);
-        await this.#client.send(
-          new DeleteCommand({
-            TableName: this.#tableName,
-            Key: { source, id },
-          }),
-        );
-        deleted += 1;
-      }
-    }
-  }
-}
-
-/** Deletes the profile's single delta-cursor row; a missing row is success. */
-export class DynamoDBDeltaCursorPurger implements DeltaCursorPurgeStore {
-  readonly #client: DynamoDBDocumentClient;
-  readonly #tableName: string;
-
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
-    this.#client = options.client;
-    this.#tableName = options.tableName;
-  }
-
-  async delete(profileId: string): Promise<void> {
-    await this.#client.send(
-      new DeleteCommand({
-        TableName: this.#tableName,
-        Key: { profileId },
-      }),
-    );
-  }
 }
 
 /**

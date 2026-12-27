@@ -1,6 +1,13 @@
 import type { LiveProfileGuard } from "./profile-guard.js";
 import type { StagedRecord } from "./record.js";
 
+/** One page of a profile's staged records, ordered by itemId. */
+export interface ListByProfileOptions {
+  limit?: number;
+  /** The last itemId of the previous page. */
+  cursor?: string;
+}
+
 /**
  * Index mechanics over staged records. Idempotent by design: upsert is a
  * blind write (same {profileId, itemId} → same record), removes are no-ops
@@ -26,6 +33,6 @@ export interface StagedIndexStore {
    */
   listByProfile(
     profileId: string,
-    options?: { limit?: number; cursor?: string },
+    options?: ListByProfileOptions,
   ): Promise<{ records: StagedRecord[]; nextCursor?: string }>;
 }

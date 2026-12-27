@@ -2,7 +2,7 @@ import { z } from "zod";
 import { defineOperation } from "../operation.js";
 import { flatErrorSchema, structuredErrorSchema } from "../responses/error.js";
 import { feedEntryResponseSchema } from "../responses/feed.js";
-import { profileIdParamsSchema } from "./put-profile.operation.js";
+import { profileIdParamsSchema } from "./params.js";
 
 /** The profile and item `GET /profiles/{id}/files/{itemId}` names. */
 export const getFileParamsSchema = profileIdParamsSchema.extend({
@@ -10,8 +10,8 @@ export const getFileParamsSchema = profileIdParamsSchema.extend({
 });
 
 /**
- * One delivered file, served by `packages/staging-delivery` on its own Hono
- * route; see `list-files.operation.ts` for why the schema lives here.
+ * One delivered file, served by `packages/staging-delivery` through
+ * `defineEndpoint` so the path parameters are validated from this schema.
  */
 export const getFile = defineOperation({
   id: "getFile",

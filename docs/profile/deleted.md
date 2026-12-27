@@ -21,9 +21,9 @@ The row is retained for audit and for `purgedAt`. There is no undelete path thro
 profile-scoped route resolves the row so it can answer `410` rather than `404`, and a read that hid
 the row would turn every `410` into a `404`.
 
-Every profile-scoped route — files, delta, sync-trigger, status — answers **`410 Gone`** once
-`deletedAt` is set. `GET /profiles` excludes the deleted profile, while `GET /profiles/:id` still
-returns the row with `deletedAt` set. Every mutation is conditional on
+The profile-scoped routes — files, file download, sync-trigger, and `/status` only when no live
+profile remains — answer **`410 Gone`** once `deletedAt` is set. `GET /profiles` excludes the
+deleted profile, while `GET /profiles/:id` still returns the row with `deletedAt` set. Every mutation is conditional on
 `attribute_exists(userId) AND attribute_not_exists(deletedAt)`, so a delete that races a stream-driven
 action wins.
 
@@ -34,8 +34,8 @@ as "every file vanished" and empty the vault — the one thing deletion must nev
 
 ## Unreachability comes before cleanup
 
-`deletedAt` removes the profile from `listProfiles`, so it is out of every list, out of the feed's
-active-profile scope and out of every stored-key read path, and every profile-scoped route answers
+`deletedAt` removes the profile from `listProfiles`, so it is out of every list and out of every
+stored-key read path, and the profile-scoped files, download, sync-trigger and status routes answer
 `410`. Cleanup is therefore a storage-hygiene job. It is never a correctness race: no reader can be
 serving a key the janitor is about to delete.
 

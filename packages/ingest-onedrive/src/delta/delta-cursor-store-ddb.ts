@@ -1,4 +1,5 @@
 import { GetCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { isConditionalCheckFailure } from "@petroglyph/core";
 import {
   LIVE_PROFILE_CONDITION,
   transactionCancellationCode,
@@ -19,11 +20,16 @@ export interface DeltaCursorDocumentClient {
   }>;
 }
 
+export interface DynamoDBDeltaCursorStoreOptions {
+  client: DeltaCursorDocumentClient;
+  tableName: string;
+}
+
 export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
   readonly #client: DeltaCursorDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DeltaCursorDocumentClient; tableName: string }) {
+  constructor(options: DynamoDBDeltaCursorStoreOptions) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }
@@ -104,7 +110,7 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
         }),
       );
     } catch (error) {
-      if (error instanceof Error && error.name === "ConditionalCheckFailedException") {
+      if (isConditionalCheckFailure(error)) {
         return;
       }
       throw error;
