@@ -7,6 +7,7 @@ import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import {
   consoleLogger,
   DynamoDBTokenStore,
+  getProfile,
   listProfiles,
   OAuthTokenResolver,
   type Logger,
@@ -43,16 +44,15 @@ export function createAdapterHandler(deps: {
       try {
         body = JSON.parse(message.body);
       } catch {
-        log.error(
-          `[adapter] invalid delta trigger (${message.body.slice(0, 120)}...): invalid JSON`,
-        );
+        log.error(`[adapter] invalid delta trigger messageId=${message.messageId}: invalid JSON`);
         continue;
       }
       const parsed = deltaTriggerSchema.safeParse(body);
       if (!parsed.success) {
-        log.error(
-          `[adapter] invalid delta trigger (${message.body.slice(0, 120)}...): ${parsed.error.message}`,
-        );
+        const issues = parsed.error.issues
+          .map((issue) => `${issue.path.map(String).join(".") || "(root)"}:${issue.code}`)
+          .join(", ");
+        log.error(`[adapter] invalid delta trigger messageId=${message.messageId}: ${issues}`);
         continue;
       }
       try {
@@ -184,14 +184,21 @@ export function buildDeltaRunner(
       requestTokens: (refreshToken) => tokenClient.requestTokens(refreshToken),
     });
 
-    const profiles = (
-      await listProfiles(docClient(), requiredEnv("SYNC_PROFILES_TABLE"), connection.userId)
-    )
+    const syncProfilesTable = requiredEnv("SYNC_PROFILES_TABLE");
+    const profiles = (await listProfiles(docClient(), syncProfilesTable, connection.userId))
       .filter((profile) => profile.enabled && profile.active)
       .filter(
         (profile) => trigger.profileId === undefined || profile.profileId === trigger.profileId,
       )
-      .map((profile) => ({ profileId: profile.profileId, rootPath: profile.sourceFolderPath }));
+      .map((profile) => ({
+        profileId: profile.profileId,
+        rootPath: profile.sourceFolderPath,
+        guard: {
+          tableName: syncProfilesTable,
+          userId: connection.userId,
+          profileId: profile.profileId,
+        },
+      }));
 
     return runDeltaSync({
       client: new MicrosoftGraphClient({
@@ -213,6 +220,15 @@ export function buildDeltaRunner(
       }),
       connection,
       profiles,
+      isProfileLive: async (guard) => {
+        const profile = await getProfile(
+          docClient(),
+          guard.tableName,
+          guard.userId,
+          guard.profileId,
+        );
+        return profile !== null && profile.deletedAt === undefined;
+      },
       initialUrl: env("GRAPH_DRIVE_ROOT_DELTA_URL", DEFAULT_DRIVE_ROOT_DELTA_URL),
       log,
       ...(trigger.resumeLink === undefined ? {} : { resumeLink: trigger.resumeLink }),
