@@ -134,9 +134,12 @@ export function readErrorMessage(body: unknown): string | null {
   return ERROR_CODE_MESSAGES[text] ?? null;
 }
 
+const createdProfileSchema = z.object({ profileId: z.string().min(1) });
+
 /** The profile id a create answered with, or undefined when the body carries none. */
 function readProfileId(body: unknown): string | undefined {
-  return isRecord(body) && hasStringProp(body, "profileId") ? body.profileId : undefined;
+  const parsed = createdProfileSchema.safeParse(body);
+  return parsed.success ? parsed.data.profileId : undefined;
 }
 
 /** The notice a failed drain shows when the user asked for it explicitly. */
