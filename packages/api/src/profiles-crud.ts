@@ -116,8 +116,10 @@ export const putProfileEndpoint = defineEndpoint(
     const profileId = input.params.id;
     const updates = input.body;
     const existing = await getProfile(docClient(), syncProfilesTableName(), userId, profileId);
-    // A deleted profile is read only: answer the flat 410 before any body
-    // validation or active-profile 409, so no PUT body can mutate or mask it.
+    // `defineEndpoint` validates the request body before this handler runs, so
+    // a malformed PUT body answers 400 even for a deleted profile. Once here, a
+    // deleted profile is read only: answer the flat 410 before the source-folder
+    // check or active-profile 409, so no valid body can mutate or mask it.
     if (existing !== null && existing.userId === userId && isDeletedProfile(existing)) {
       return c.json({ error: "This profile has been deleted." }, 410);
     }

@@ -65,10 +65,10 @@ Two consequences are worth knowing:
   rejection. Reading the body directly keeps the answer the route gave before it
   had a schema.
 
-Coverage is partial. Six operations declare request schemas. The path parameters
-of `getProfile`, `deleteProfile`, `getFile` and `getSyncJob` are still
-unvalidated, and `/auth/url` and `/onedrive/auth-url` still hand-parse their
-query — the generated spec omits those parameters to match.
+Coverage is partial. Seven operations declare request schemas. The path parameters
+of `getProfile`, `deleteProfile` and `getSyncJob` are still unvalidated, and
+`/auth/url` and `/onedrive/auth-url` still hand-parse their query — the generated
+spec omits those parameters to match.
 
 ## Responses are validated from the contract
 

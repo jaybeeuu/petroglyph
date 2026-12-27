@@ -332,6 +332,8 @@ interface SyncProfile {
   initialSyncEnabled: boolean;
   createdAt: string; // ISO 8601
   updatedAt: string;
+  deletedAt?: string; // ISO 8601; set by DELETE, read only
+  purgedAt?: string; // ISO 8601; set when the purge completes
 }
 ```
 
@@ -358,7 +360,7 @@ On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is c
 - Each plugin instance selects **one active profile** from the user's profile list (Phase 1).
 - The active profile ID is persisted in plugin-local settings but the API is the authoritative source. On every `loadProfiles()` call, if any profile carries `active: true` from the server, that value overwrites the locally-stored ID. The local value is used only as a fallback when the API returns no active profile.
 - Profile _definitions_ (source and settings) are always read from the cloud API, ensuring changes propagate across devices without manual reconfiguration. The destination is the exception: it stays on the device that set it, so two devices can write into different vault folders.
-- `loadProfiles()` also cleans up any locally-stored changeTokens whose profile IDs no longer appear in the API response — a profile that has been deleted server-side will have its sync checkpoint removed locally on the next load. Destinations do not take part in this cleanup; see [Destination](#destination).
+- `loadProfiles()` also cleans up any locally-stored `feedCursors` and `feedEtags` whose profile IDs no longer appear in the API response — a profile that has been deleted server-side will have its feed cursor and recorded file versions removed locally on the next load. Destinations do not take part in this cleanup; see [Destination](#destination).
 - Future phases may allow multiple active profiles per vault.
 
 ---
@@ -416,7 +418,7 @@ The adapter's per-profile Graph delta cursor: one row per profile, holding the t
 
 **Two writers share this row, and neither may replace it.** The adapter writes `deltaLink` and `updatedAt`; the legacy sync worker writes `deltaToken` and `updatedAt`, until it retires. The write domains are disjoint: the adapter owns `deltaLink` and the legacy worker owns `deltaToken`; `updatedAt` is shared and moved by either writer. Each write sets only its own cursor attribute, because a whole-item put from either side replaces the row and drops the other's cursor — a `/sync/run` that put the item would erase the adapter's `deltaLink`, and the next walk would re-enumerate the whole drive. That constraint is not cosmetic: it is what lets the two sync paths share one row while the legacy worker is still live. A conditional commit on this row must compare the exact `deltaLink` it read, never `updatedAt`, because a legacy `/sync/run` write moves `updatedAt` without touching the cursor (`petroglyph-n20i.10` owns the conditional commit).
 
-The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A stored cursor always names a finished walk: the adapter writes only the terminal `@odata.deltaLink`, after every page has been handed to the event log, and a deferred walk leaves the cursor row untouched. The continuation bell carries the walk's resume `@odata.nextLink` for the one profile it names, so the row never holds a transient pagination position. If a continuation message is lost, the next nudge restarts from the last terminal cursor and re-walks pages already landed; the event log dedupes the repeats, so nothing is lost.
+The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A `410` reset clears only the adapter's `deltaLink`, leaving the legacy `deltaToken` in place. A stored cursor always names a finished walk: the adapter writes only the terminal `@odata.deltaLink`, after every page has been handed to the event log, and a deferred walk leaves the cursor row untouched. The continuation bell carries the walk's resume `@odata.nextLink` for the one profile it names, so the row never holds a transient pagination position. If a continuation message is lost, the next nudge restarts from the last terminal cursor and re-walks pages already landed; the event log dedupes the repeats, so nothing is lost.
 
 ### `sync_profiles`
 
@@ -431,6 +433,8 @@ The store reads a row with no `deltaLink` as no cursor: a legacy row holds a tok
 | `active`                 | Boolean     | Legacy server-side selection flag — see [Profile selection](glossary.md#profile-selection)        |
 | `createdAt`              | String      | ISO 8601                                                                                          |
 | `updatedAt`              | String      | ISO 8601                                                                                          |
+| `deletedAt`              | String?     | ISO 8601; set by soft delete, never cleared                                                       |
+| `purgedAt`               | String?     | ISO 8601; set by the purge lambda after the profile's stored content is removed                   |
 
 `userId` as partition key means all profiles for a user are co-located, making list-by-user the primary key query rather than a GSI scan. Source is stored as a flat string field rather than a nested map — the current single-provider design doesn't require the extra indirection. The destination is not stored here at all; it is plugin state, see [Destination](#destination).
 
