@@ -4,6 +4,7 @@ import { resetSync } from "@petroglyph/contracts/operations";
 import { listProfiles } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
+import { syncProfilesTableName } from "./tables.js";
 
 const BATCH_DELETE_LIMIT = 25;
 const MAX_BATCH_DELETE_ATTEMPTS = 5;
@@ -31,10 +32,6 @@ function requiredEnv(name: string): string {
 
 function deltaCursorTableName(): string {
   return requiredEnv("DELTA_CURSOR_TABLE");
-}
-
-function syncProfilesTableName(): string {
-  return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
 }
 
 function parseFileRecordKeys(items: unknown[] | undefined): FileRecordKey[] {
