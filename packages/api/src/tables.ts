@@ -1,5 +1,5 @@
 /**
- * The sync-profiles table's name. One definition, because three modules read it
+ * The sync-profiles table's name. One definition, because five modules read it
  * and a copy that drifts names a table that does not exist. Read per call, so
  * importing this module stays free of I/O and of load-order coupling.
  */
