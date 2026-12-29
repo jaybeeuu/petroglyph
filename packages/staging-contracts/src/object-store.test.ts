@@ -24,6 +24,11 @@ interface GetCommandInput {
 
 type PutCall = [{ input: PutCommandInput }];
 type GetCall = [{ input: GetCommandInput }];
+type DeleteInput = {
+  Bucket: string;
+  Delete: { Objects: { Key: string }[]; Quiet?: boolean };
+};
+type DeleteCall = [{ input: DeleteInput }];
 
 /** Narrow a store get result — get returns null for absent; callers expect present. */
 function requireStored(result: StagedObjectStoreGetResult | null): StagedObjectStoreGetResult {
@@ -139,6 +144,61 @@ describe("S3StagedObjectStore", () => {
       Bucket: "petroglyph-staged-pdfs",
       Key: "staging/v1/p1/a.pdf",
     });
+  });
+
+  it("deleteMany issues batched DeleteObjects calls and treats a missing key as success", async () => {
+    const send = vi.fn().mockResolvedValue({ Errors: [] });
+    const client = { send } as unknown as S3Client;
+    const store = new S3StagedObjectStore({
+      bucket: "petroglyph-staged-pdfs",
+      region: "eu-west-2",
+      client,
+    });
+
+    await store.deleteMany(["staging/v1/p1/a.pdf", "staging/v1/p1/missing.pdf"]);
+
+    expect(send).toHaveBeenCalledTimes(1);
+    const command = (send.mock.calls[0] as DeleteCall)[0];
+    expect(command.input).toEqual({
+      Bucket: "petroglyph-staged-pdfs",
+      Delete: {
+        Objects: [{ Key: "staging/v1/p1/a.pdf" }, { Key: "staging/v1/p1/missing.pdf" }],
+        Quiet: true,
+      },
+    });
+  });
+
+  it("deleteMany chunks at most 1000 keys into each DeleteObjects request", async () => {
+    const send = vi.fn().mockResolvedValue({ Errors: [] });
+    const client = { send } as unknown as S3Client;
+    const store = new S3StagedObjectStore({
+      bucket: "petroglyph-staged-pdfs",
+      region: "eu-west-2",
+      client,
+    });
+    const keys = Array.from({ length: 1001 }, (_, index) => `staging/v1/p1/${String(index)}.pdf`);
+
+    await store.deleteMany(keys);
+
+    expect(send).toHaveBeenCalledTimes(2);
+    expect((send.mock.calls[0] as DeleteCall)[0].input.Delete.Objects).toHaveLength(1000);
+    expect((send.mock.calls[1] as DeleteCall)[0].input.Delete.Objects).toHaveLength(1);
+  });
+
+  it("deleteMany rejects when DeleteObjects reports a per-key error", async () => {
+    const send = vi.fn().mockResolvedValue({
+      Errors: [{ Key: "staging/v1/p1/b.pdf", Code: "AccessDenied" }],
+    });
+    const client = { send } as unknown as S3Client;
+    const store = new S3StagedObjectStore({
+      bucket: "petroglyph-staged-pdfs",
+      region: "eu-west-2",
+      client,
+    });
+
+    await expect(store.deleteMany(["staging/v1/p1/a.pdf", "staging/v1/p1/b.pdf"])).rejects.toThrow(
+      /DeleteObjects failed.*AccessDenied/,
+    );
   });
 
   it("presignGet returns a bucket-rooted presigned URL with an expiry and content-disposition override", async () => {

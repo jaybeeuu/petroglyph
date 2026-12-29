@@ -78,6 +78,9 @@ function indexSpy(records: StagedRecord[]): StagedIndexStore {
     remove() {
       return Promise.resolve();
     },
+    removeMany() {
+      return Promise.resolve();
+    },
     listUnderPath() {
       return Promise.resolve([]);
     },
@@ -103,6 +106,9 @@ function presignSpy(): {
       return Promise.resolve(null);
     },
     delete() {
+      return Promise.resolve();
+    },
+    deleteMany() {
       return Promise.resolve();
     },
     presignGet(key, options) {

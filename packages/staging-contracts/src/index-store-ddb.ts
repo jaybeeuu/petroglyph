@@ -5,7 +5,10 @@ import {
   QueryCommand,
   ScanCommand,
   TransactWriteCommand,
+  type BatchWriteCommand,
+  type BatchWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
+import { batchDeleteItems } from "./batch-delete-ddb.js";
 import {
   CONDITIONAL_CHECK_FAILED,
   LIVE_PROFILE_CONDITION,
@@ -29,6 +32,7 @@ import type { ListByProfileOptions, StagedIndexStore } from "./index-store.js";
 export interface StagedIndexDocumentClient {
   send(
     command:
+      | BatchWriteCommand
       | GetCommand
       | PutCommand
       | DeleteCommand
@@ -39,6 +43,7 @@ export interface StagedIndexDocumentClient {
     Item?: { [key: string]: unknown };
     Items?: { [key: string]: unknown }[];
     LastEvaluatedKey?: { [key: string]: unknown };
+    UnprocessedItems?: NonNullable<BatchWriteCommandInput["RequestItems"]> | undefined;
   }>;
 }
 
@@ -108,6 +113,14 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
         TableName: this.#tableName,
         Key: { profileId, itemId },
       }),
+    );
+  }
+
+  async removeMany(profileId: string, itemIds: readonly string[]): Promise<void> {
+    await batchDeleteItems(
+      this.#client,
+      this.#tableName,
+      itemIds.map((itemId) => ({ profileId, itemId })),
     );
   }
 

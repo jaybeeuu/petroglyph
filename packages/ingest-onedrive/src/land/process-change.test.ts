@@ -89,6 +89,7 @@ function makeHarness(
   const store: StagedObjectStore = {
     put,
     delete: deleteObject,
+    deleteMany: () => Promise.resolve(),
     get: () => Promise.resolve(null),
     presignGet: () => Promise.resolve(""),
   };

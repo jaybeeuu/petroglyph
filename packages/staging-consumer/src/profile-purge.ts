@@ -1,34 +1,33 @@
 import {
   deriveStagingPrefix,
+  S3_DELETE_BATCH_LIMIT,
   type StagedIndexStore,
   type StagedObjectStore,
   type StagedRecord,
 } from "@petroglyph/staging-contracts";
 
 /**
- * Staged rows read and purged per page. Fifty rows is at most fifty row
- * deletes and fifty object deletes per page, which keeps one invocation well
- * inside the Lambda's 60-second timeout.
+ * Staged rows read per page. One page becomes at most two S3 DeleteObjects
+ * calls and at most forty BatchWriteItem calls of 25 rows, which keeps one
+ * invocation well inside the Lambda's 60-second timeout.
  */
-export const PURGE_PAGE_SIZE = 50;
+export const PURGE_PAGE_SIZE = 1000;
 
 /**
- * Objects one invocation may delete before it hands the rest back. One
- * invocation does at most two network calls per row (the object delete, then
- * the row delete), so 100 objects is about 200 calls — roughly 10 seconds at a
- * typical 50 ms per call, with headroom under the 60-second timeout. The
- * handoff is the stream's own redelivery: the record is reported as a batch
- * item failure, DynamoDB Streams delivers it again, and the next pass resumes
- * from the first row that is still there.
+ * Objects one invocation deletes before handing the rest to a continuation
+ * message. One S3 DeleteObjects call deletes up to 1000 objects, so this is
+ * one object batch plus the row batches that follow it. When the budget runs
+ * out the worker enqueues a continuation message and returns success; the next
+ * pass re-reads what rows remain.
  */
-export const PURGE_OBJECT_BUDGET = 100;
+export const PURGE_OBJECT_BUDGET = 1000;
 
 /**
- * Rows one invocation may delete per auxiliary table partition (staged changes
+ * Rows one invocation deletes per auxiliary table partition (staged changes
  * and the event log). Each pass leaves the remaining rows in place and reports
- * exhausted, so the next delivery continues from what is left.
+ * exhausted, so the next continuation message resumes from what is left.
  */
-export const PURGE_ROW_BUDGET = 100;
+export const PURGE_ROW_BUDGET = 1000;
 
 /** A purge either finished, or stopped at a budget with work left. */
 export type PurgeOutcome = { readonly status: "complete" } | { readonly status: "exhausted" };
@@ -64,47 +63,21 @@ export interface ProfilePurgeOptions {
 }
 
 /**
- * Walks a profile's staged records page by page and hides the cursor from the
- * purge. It stops after an empty page or a page with no next cursor.
- */
-async function* stagedRecordsForProfile(
-  index: StagedIndexStore,
-  profileId: string,
-  limit: number,
-): AsyncIterable<StagedRecord> {
-  let cursor: string | undefined;
-  for (;;) {
-    const page = await index.listByProfile(profileId, {
-      limit,
-      ...(cursor === undefined ? {} : { cursor }),
-    });
-    if (page.records.length === 0) {
-      return;
-    }
-    yield* page.records;
-    if (page.nextCursor === undefined) {
-      return;
-    }
-    cursor = page.nextCursor;
-  }
-}
-
-/**
  * Deletes everything the staging, change-log, event-log and profile cursor
  * stores hold for one profile.
  *
  * The order is the profile's change-log partition first (change rows, the
  * `!seq` counter and the `~change#` markers), then the event-log rows for
  * `onedrive://profiles/<profileId>`, then the delta cursor row, then the staged
- * records one object at a time: each S3 object is deleted before the staged row
- * that names it. The handler writes `purgedAt` only once this pass reports
- * complete.
+ * records in batches: each page's S3 objects are deleted with DeleteObjects
+ * before the BatchWriteItem that removes the staged rows naming them. The
+ * worker writes `purgedAt` only once this pass reports complete.
  *
  * Each mutable table step is budgeted. If a budget runs out the pass returns
  * `exhausted` without touching later steps; every delete already made is
- * permanent, so the next delivery re-reads what remains and converges. Deleting
- * a missing object, a missing row and an empty or absent partition are all
- * success.
+ * permanent, so the worker enqueues a continuation and the next pass re-reads
+ * what remains and converges. Deleting a missing object, a missing row and an
+ * empty or absent partition are all success.
  *
  * Keys come from the record, as every other reader takes them, and are only
  * deleted when they sit under {@link deriveStagingPrefix} for this profile: a
@@ -138,21 +111,55 @@ export async function purgeStagedStorageForProfile(
   await options.deltaCursors.delete(profileId);
 
   let deletedObjects = 0;
-  for await (const record of stagedRecordsForProfile(options.index, profileId, pageSize)) {
-    if (!record.s3Key.startsWith(prefix)) {
-      log(
-        `[profile-purge] key outside prefix for profileId=${profileId} itemId=${record.itemId}; deleting the row only`,
-      );
-      await options.index.remove(profileId, record.itemId);
-      continue;
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await options.index.listByProfile(profileId, {
+      limit: pageSize,
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    if (page.records.length === 0) {
+      return { status: "complete" };
     }
-    if (deletedObjects >= objectBudget) {
+
+    const objectDeletes: StagedRecord[] = [];
+    const rowOnlyDeletes: StagedRecord[] = [];
+    let budgetHit = false;
+
+    for (const record of page.records) {
+      if (!record.s3Key.startsWith(prefix)) {
+        log(
+          `[profile-purge] key outside prefix for profileId=${profileId} itemId=${record.itemId}; deleting the row only`,
+        );
+        rowOnlyDeletes.push(record);
+        continue;
+      }
+      if (deletedObjects + objectDeletes.length >= objectBudget) {
+        budgetHit = true;
+        break;
+      }
+      objectDeletes.push(record);
+    }
+
+    for (let start = 0; start < objectDeletes.length; start += S3_DELETE_BATCH_LIMIT) {
+      const batch = objectDeletes.slice(start, start + S3_DELETE_BATCH_LIMIT);
+      await options.objectStore.deleteMany(batch.map((record) => record.s3Key));
+    }
+    deletedObjects += objectDeletes.length;
+
+    const rowsToDelete = [...objectDeletes, ...rowOnlyDeletes];
+    if (rowsToDelete.length > 0) {
+      await options.index.removeMany(
+        profileId,
+        rowsToDelete.map((record) => record.itemId),
+      );
+    }
+
+    if (budgetHit) {
       return { status: "exhausted" };
     }
-    await options.objectStore.delete(record.s3Key);
-    deletedObjects += 1;
-    await options.index.remove(profileId, record.itemId);
+    if (page.nextCursor === undefined) {
+      return { status: "complete" };
+    }
+    cursor = page.nextCursor;
   }
-
-  return { status: "complete" };
 }

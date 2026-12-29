@@ -195,6 +195,30 @@ describe("DynamoDBStagedIndexStore", () => {
     });
   });
 
+  it("removes many records in BatchWriteItem calls of at most 25 keys", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const store = new DynamoDBStagedIndexStore({
+      ...options,
+      client: { send } as unknown as DynamoDBDocumentClient,
+    });
+    const itemIds = Array.from({ length: 26 }, (_, index) => `item-${String(index + 1)}`);
+
+    await store.removeMany("p1", itemIds);
+
+    expect(send).toHaveBeenCalledTimes(2);
+    const firstInput = commandCall(send, 0).input as {
+      RequestItems: { "petroglyph-file-records": unknown[] };
+    };
+    const secondInput = commandCall(send, 1).input as {
+      RequestItems: { "petroglyph-file-records": unknown[] };
+    };
+    expect(firstInput.RequestItems["petroglyph-file-records"]).toHaveLength(25);
+    expect(secondInput.RequestItems["petroglyph-file-records"]).toHaveLength(1);
+    expect(firstInput.RequestItems["petroglyph-file-records"][0]).toMatchObject({
+      DeleteRequest: { Key: { profileId: "p1", itemId: "item-1" } },
+    });
+  });
+
   it("lists records under a path and removes them in one sweep", async () => {
     const send = vi.fn().mockResolvedValue({});
     const store = new DynamoDBStagedIndexStore({

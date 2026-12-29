@@ -404,4 +404,25 @@ describe("profile purge against LocalStack staged_records, staged_changes, event
 
     expect(outcome).toEqual({ status: "complete" });
   }, 60_000);
+
+  it("deletes a staged row whose s3Key is outside the profile prefix but leaves the foreign object alone", async () => {
+    const foreignKey = "staging/v1/profile-foreign/notes/item-1.pdf";
+    await index.upsert(
+      createStagedRecord({
+        profileId: "profile-prefix-mismatch",
+        itemId: "item-1",
+        s3Key: foreignKey,
+      }),
+    );
+    await objectStore.put(foreignKey, PDF_BYTES, { contentType: "application/pdf" });
+
+    const outcome = await purgeStagedStorageForProfile(
+      { index, objectStore, stagedChanges: changeLog, eventLog, deltaCursors },
+      "profile-prefix-mismatch",
+    );
+
+    expect(outcome).toEqual({ status: "complete" });
+    expect((await index.listByProfile("profile-prefix-mismatch")).records).toEqual([]);
+    expect(await objectStore.get(foreignKey)).not.toBeNull();
+  }, 60_000);
 });

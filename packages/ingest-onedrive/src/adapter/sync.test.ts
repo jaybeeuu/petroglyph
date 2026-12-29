@@ -62,6 +62,7 @@ function typedStagedObjectStore(overrides: Partial<StagedObjectStore> = {}): Sta
     put: () => Promise.resolve({ versionId: "v1" }),
     get: () => Promise.resolve(null),
     delete: () => Promise.resolve(),
+    deleteMany: () => Promise.resolve(),
     presignGet: () => Promise.resolve("https://presigned.example.com/url"),
     ...overrides,
   };

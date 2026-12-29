@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
-import { DeleteCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { BatchWriteCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { DynamoDBStagedChangeLog, type ChangeLogDocumentClient } from "./change-log-ddb.js";
 import type { StagedChangeInput } from "./change-log.js";
 
@@ -288,6 +288,15 @@ describe("DynamoDBStagedChangeLog.read", () => {
   });
 });
 
+function batchDeleteKeys(command: BatchWriteCommand): { [attribute: string]: unknown }[] {
+  const requests = command.input.RequestItems?.["petroglyph-staged-changes"] ?? [];
+  return requests.flatMap((request) =>
+    request.DeleteRequest === undefined || request.DeleteRequest.Key === undefined
+      ? []
+      : [request.DeleteRequest.Key],
+  );
+}
+
 describe("DynamoDBStagedChangeLog.purgeProfile", () => {
   it("deletes every row in the profile partition, including the counter and markers", async () => {
     const deletedKeys: unknown[] = [];
@@ -304,8 +313,8 @@ describe("DynamoDBStagedChangeLog.purgeProfile", () => {
             : [];
         return Promise.resolve({ Items: items.slice(0, limit) });
       }
-      if (command instanceof DeleteCommand) {
-        deletedKeys.push(command.input.Key);
+      if (command instanceof BatchWriteCommand) {
+        deletedKeys.push(...batchDeleteKeys(command));
         return Promise.resolve({});
       }
       return Promise.reject(new Error("unexpected command"));
@@ -340,14 +349,15 @@ describe("DynamoDBStagedChangeLog.purgeProfile", () => {
         const seqs = (storedRows.get(profileId) ?? []).slice(0, limit);
         return Promise.resolve({ Items: seqs.map((seq) => ({ profileId, seq })) });
       }
-      if (command instanceof DeleteCommand) {
-        const key = command.input.Key;
-        const profileId = String(key?.["profileId"]);
-        const seq = String(key?.["seq"]);
-        storedRows.set(
-          profileId,
-          (storedRows.get(profileId) ?? []).filter((value) => value !== seq),
-        );
+      if (command instanceof BatchWriteCommand) {
+        for (const key of batchDeleteKeys(command)) {
+          const profileId = String(key["profileId"]);
+          const seq = String(key["seq"]);
+          storedRows.set(
+            profileId,
+            (storedRows.get(profileId) ?? []).filter((value) => value !== seq),
+          );
+        }
         return Promise.resolve({});
       }
       return Promise.reject(new Error("unexpected command"));

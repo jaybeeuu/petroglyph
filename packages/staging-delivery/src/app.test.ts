@@ -67,6 +67,13 @@ class MemoryIndex implements StagedIndexStore {
     return Promise.resolve();
   }
 
+  removeMany(profileId: string, itemIds: readonly string[]): Promise<void> {
+    for (const itemId of itemIds) {
+      this.records.delete(this.key(profileId, itemId));
+    }
+    return Promise.resolve();
+  }
+
   listUnderPath(profileId: string, path: string): Promise<StagedRecord[]> {
     return Promise.resolve(
       [...this.records.values()].filter(
@@ -187,6 +194,9 @@ function objectStoreSpy(): {
         return Promise.resolve(null);
       },
       delete() {
+        return Promise.resolve();
+      },
+      deleteMany() {
         return Promise.resolve();
       },
       presignGet(key) {

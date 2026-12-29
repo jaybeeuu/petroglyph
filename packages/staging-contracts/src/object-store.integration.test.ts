@@ -77,6 +77,29 @@ describe("S3 StagedObjectStore against LocalStack", () => {
     await expect(store.get("staging/v1/p1/missing.pdf")).resolves.toBeNull();
   }, 30_000);
 
+  it("deleteMany removes several objects and treats already-missing keys as success", async () => {
+    const store = new S3StagedObjectStore({
+      bucket: "petroglyph-staged-pdfs",
+      region: "eu-west-2",
+      client,
+    });
+    await store.put("staging/v1/p1/batch/a.pdf", new TextEncoder().encode("a"), {
+      contentType: "application/pdf",
+    });
+    await store.put("staging/v1/p1/batch/b.pdf", new TextEncoder().encode("b"), {
+      contentType: "application/pdf",
+    });
+
+    await store.deleteMany([
+      "staging/v1/p1/batch/a.pdf",
+      "staging/v1/p1/batch/missing.pdf",
+      "staging/v1/p1/batch/b.pdf",
+    ]);
+
+    await expect(store.get("staging/v1/p1/batch/a.pdf")).resolves.toBeNull();
+    await expect(store.get("staging/v1/p1/batch/b.pdf")).resolves.toBeNull();
+  }, 30_000);
+
   it("overwriting the same key yields a fresh version id when versioning is enabled", async () => {
     const store = new S3StagedObjectStore({
       bucket: "petroglyph-staged-pdfs",

@@ -1,10 +1,12 @@
 import {
-  DeleteCommand,
   QueryCommand,
   TransactWriteCommand,
   UpdateCommand,
+  type BatchWriteCommand,
+  type BatchWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
+import { batchDeleteItems } from "./batch-delete-ddb.js";
 import {
   stagedChangeSchema,
   type AppendOutcome,
@@ -50,9 +52,10 @@ const counterRowSchema = z.object({ count: z.coerce.number().int().positive() })
 
 /** The narrow slice of DynamoDBDocumentClient the change log uses. */
 export interface ChangeLogDocumentClient {
-  send(command: QueryCommand | TransactWriteCommand | UpdateCommand | DeleteCommand): Promise<{
+  send(command: BatchWriteCommand | QueryCommand | TransactWriteCommand | UpdateCommand): Promise<{
     Items?: { [key: string]: unknown }[];
     Attributes?: { [key: string]: unknown };
+    UnprocessedItems?: NonNullable<BatchWriteCommandInput["RequestItems"]> | undefined;
   }>;
 }
 
@@ -234,16 +237,12 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
       if (remaining <= 0) {
         return { status: "exhausted" };
       }
-      for (const item of items) {
+      const rows = items.map((item) => {
         const { seq } = changeLogSeqRowSchema.parse(item);
-        await this.#client.send(
-          new DeleteCommand({
-            TableName: this.#tableName,
-            Key: { profileId, seq },
-          }),
-        );
-        deleted += 1;
-      }
+        return { profileId, seq };
+      });
+      await batchDeleteItems(this.#client, this.#tableName, rows);
+      deleted += rows.length;
     }
   }
 

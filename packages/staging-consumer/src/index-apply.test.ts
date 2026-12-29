@@ -38,6 +38,13 @@ function createIndexStore(): StagedIndexStore & { records: StagedRecord[] } {
       if (index >= 0) records.splice(index, 1);
       return Promise.resolve();
     },
+    removeMany(profileId, itemIds) {
+      for (const itemId of itemIds) {
+        const index = records.findIndex((r) => r.profileId === profileId && r.itemId === itemId);
+        if (index >= 0) records.splice(index, 1);
+      }
+      return Promise.resolve();
+    },
     listUnderPath(profileId, path) {
       return Promise.resolve(
         records.filter(

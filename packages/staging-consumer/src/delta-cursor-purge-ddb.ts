@@ -1,5 +1,5 @@
-import { DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { batchDeleteItems } from "@petroglyph/staging-contracts";
 import type { DeltaCursorPurgeStore } from "./profile-purge.js";
 
 /** Deletes the profile's single delta-cursor row; a missing row is success. */
@@ -13,11 +13,6 @@ export class DynamoDBDeltaCursorPurger implements DeltaCursorPurgeStore {
   }
 
   async delete(profileId: string): Promise<void> {
-    await this.#client.send(
-      new DeleteCommand({
-        TableName: this.#tableName,
-        Key: { profileId },
-      }),
-    );
+    await batchDeleteItems(this.#client, this.#tableName, [{ profileId }]);
   }
 }
