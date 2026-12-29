@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { QueryCommand } from "@aws-sdk/lib-dynamodb";
-import { LiveProfileLookup, type ProfileLookupClient } from "./dispatch-lambda.js";
+import type { ProfileIndexDocumentClient } from "@petroglyph/core";
+import { LiveProfileLookup } from "./profile-lookup-ddb.js";
 
 interface QueryInput {
   TableName?: string;
   IndexName?: string;
   KeyConditionExpression?: string;
+  ProjectionExpression?: string;
   ExpressionAttributeValues?: { [key: string]: unknown };
   ExclusiveStartKey?: { [key: string]: unknown };
 }
@@ -20,11 +22,11 @@ interface Page {
 }
 
 function createClient(pages: Page[]): {
-  client: ProfileLookupClient;
+  client: ProfileIndexDocumentClient;
   inputs: QueryInput[];
 } {
   const inputs: QueryInput[] = [];
-  const client: ProfileLookupClient = {
+  const client: ProfileIndexDocumentClient = {
     send(command) {
       inputs.push(queryInput(command));
       return Promise.resolve(pages.shift() ?? {});
@@ -58,6 +60,7 @@ describe("LiveProfileLookup", () => {
       TableName: "sync-profiles",
       IndexName: "profileId-index",
       KeyConditionExpression: "profileId = :profileId",
+      ProjectionExpression: "userId, profileId, deletedAt",
       ExpressionAttributeValues: { ":profileId": "p1" },
     });
     expect(inputs[0]?.ExclusiveStartKey).toBeUndefined();

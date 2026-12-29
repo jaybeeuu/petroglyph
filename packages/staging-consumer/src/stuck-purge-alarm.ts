@@ -1,4 +1,7 @@
-import { z } from "zod";
+import type { ProfilePurgeState } from "@petroglyph/core";
+
+export { profilePurgeStateSchema } from "@petroglyph/core";
+export type { ProfilePurgeState } from "@petroglyph/core";
 
 /** A soft-deleted profile with no purge marker waits longer than this and alarms. */
 export const STUCK_PURGE_AGE_MS = 60 * 60 * 1000;
@@ -6,15 +9,6 @@ export const STUCK_PURGE_AGE_MS = 60 * 60 * 1000;
 /** The CloudWatch namespace and metric name the scheduled check publishes. */
 export const STUCK_PURGE_METRIC_NAMESPACE = "Petroglyph/ProfilePurge";
 export const STUCK_PURGE_METRIC_NAME = "StuckPurgeProfiles";
-
-/** The profile attributes the stuck-purge scan reads from `sync_profiles`. */
-export const profilePurgeStateSchema = z.object({
-  profileId: z.string().min(1),
-  deletedAt: z.iso.datetime().optional(),
-  purgedAt: z.iso.datetime().optional(),
-});
-
-export type ProfilePurgeState = z.infer<typeof profilePurgeStateSchema>;
 
 /**
  * True when a soft-deleted profile has waited more than an hour for its purge

@@ -3,7 +3,7 @@ import { GenericContainer, Wait, type StartedTestContainer } from "testcontainer
 import { CreateTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { createStuckPurgeAlarmHandler } from "./stuck-purge-alarm.js";
-import { DynamoDBStuckProfileScanner } from "./stuck-purge-alarm-lambda.js";
+import { DynamoDBStuckProfileScanner } from "./stuck-profile-scanner-ddb.js";
 
 const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };

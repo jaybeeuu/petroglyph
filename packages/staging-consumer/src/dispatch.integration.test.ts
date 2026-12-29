@@ -18,7 +18,7 @@ import {
   type FileStagedData,
 } from "@petroglyph/staging-contracts";
 import { createDispatchHandler, type DispatchDependencies } from "./dispatch.js";
-import { LiveProfileLookup } from "./dispatch-lambda.js";
+import { LiveProfileLookup } from "./profile-lookup-ddb.js";
 
 const REGION = "eu-west-2";
 const CREDENTIALS = { accessKeyId: "test", secretAccessKey: "test" };
