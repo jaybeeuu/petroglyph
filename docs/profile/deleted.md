@@ -209,10 +209,15 @@ messages; the worker owns storage deletion and continuation sends.
 
 The SQS redrive policy delivers failed messages to `petroglyph-profile-purge-dlq-<env>` after
 three receives; the queue service performs that redrive, so no Lambda role carries a DLQ send
-grant. The purge never lists streams and never lists the bucket, so it has no
-`dynamodb:ListStreams` or `s3:ListBucket` grant. The IAM action for the batched `DeleteObjects`
-API is `s3:DeleteObject`; every object action is scoped to the layout root `staging/`, not to a
-version, so a layout bump (`v1` to `v2`) neither widens nor breaks the grant.
+grant. The purge never lists the bucket, so it has no `s3:ListBucket` grant. The stream handler
+omits `dynamodb:ListStreams` because that action supports no resource types, so IAM allows it only
+with `"Resource": "*"`; the project's least-privilege rule forbids new wildcard resources, and the
+scoped `ListStreams` grant on the other stream roles does not authorise the action. AWS's
+`AWSLambdaDynamoDBExecutionRole` uses `"Resource": "*"` for this action. If QA reports
+`AccessDenied` for `ListStreams`, allowing it needs an explicit wildcard decision. The IAM action
+for the batched `DeleteObjects` API is `s3:DeleteObject`; every object action is scoped to the
+layout root `staging/`, not to a version, so a layout bump (`v1` to `v2`) neither widens nor breaks
+the grant.
 
 ## Stuck-purge alarm
 

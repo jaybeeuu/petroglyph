@@ -529,6 +529,8 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
     Version = "2012-10-17"
     Statement = [
       {
+        # ListStreams is omitted: the action supports no resource types, so IAM
+        # grants it only with Resource "*". See docs/profile/deleted.md#access.
         Sid    = "DynamoDBReadProfilesStream"
         Effect = "Allow"
         Action = [
