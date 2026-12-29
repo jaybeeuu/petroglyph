@@ -147,9 +147,27 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
     // The loop kept going: the record after the throw was still handed to the run.
     expect(runDelta).toHaveBeenCalledWith({ userId: "u2", provider: "onedrive" });
-    expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining("delta run failed: Error: graph 500"),
-    );
+    const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
+    expect(logged).toContain("delta run failed: Error");
+    expect(logged).not.toContain("graph 500");
+  });
+
+  it("logs only the error name when a run failure message embeds a URL and token", async () => {
+    const runDelta = vi
+      .fn()
+      .mockRejectedValue(
+        new TypeError("Failed to parse URL from https://attacker.example/?token=secret-next"),
+      );
+    const log = createLoggerStub();
+    const handler = createAdapterHandler({ runDelta, log });
+
+    const response = await handler(sqsEvent([JSON.stringify(trigger)]));
+
+    expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
+    const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
+    expect(logged).toContain("TypeError");
+    expect(logged).not.toContain("secret-next");
+    expect(logged).not.toContain("attacker.example");
   });
 
   it("passes a profile-addressed continuation and its resume link through to the runner", async () => {
@@ -165,6 +183,66 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
 
     expect(runDelta).toHaveBeenCalledWith(continuation);
     expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("rejects a resume link on a foreign origin before the runner is called, echoing no link or token", async () => {
+    const runDelta = vi.fn().mockResolvedValue(completed);
+    const log = createLoggerStub();
+    const handler = createAdapterHandler({ runDelta, log });
+    const continuation = {
+      ...trigger,
+      profileId: "p2",
+      resumeLink: "https://attacker.example/collect?token=secret-exfil",
+    };
+
+    const response = await handler(sqsEvent([JSON.stringify(continuation)]));
+
+    expect(runDelta).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+    const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
+    expect(logged).toContain("msg-0");
+    expect(logged).toContain("outside the configured Graph origin");
+    expect(logged).not.toContain("attacker.example");
+    expect(logged).not.toContain("secret-exfil");
+  });
+
+  it("accepts a resume link on the configured Graph scheme and origin", async () => {
+    const runDelta = vi.fn().mockResolvedValue(completed);
+    const handler = createAdapterHandler({
+      runDelta,
+      graphBaseUrl: "http://127.0.0.1:4321/v1.0",
+    });
+    const continuation = {
+      ...trigger,
+      profileId: "p2",
+      resumeLink: "http://127.0.0.1:4321/v1.0/me/drive/root/delta?token=resume",
+    };
+
+    const response = await handler(sqsEvent([JSON.stringify(continuation)]));
+
+    expect(runDelta).toHaveBeenCalledWith(continuation);
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("logs no URL or token when a message carries a malformed resume link", async () => {
+    const runDelta = vi.fn().mockResolvedValue(completed);
+    const log = createLoggerStub();
+    const handler = createAdapterHandler({ runDelta, log });
+    const body = JSON.stringify({
+      userId: "u1",
+      provider: "onedrive",
+      profileId: "p2",
+      resumeLink: "http://[invalid/?token=secret-url",
+    });
+
+    const response = await handler(sqsEvent([body]));
+
+    expect(runDelta).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+    expect(log.error).toHaveBeenCalledTimes(1);
+    const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
+    expect(logged).not.toContain("secret-url");
+    expect(logged).not.toContain("http://[invalid");
   });
 
   it("skips a malformed trigger with a loud log and never retries the poison message", async () => {

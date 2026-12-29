@@ -66,6 +66,20 @@ describe("createDeltaTriggerSend", () => {
     });
   });
 
+  it("rejects a resume link that is not an absolute URL", () => {
+    const result = deltaTriggerSchema.safeParse({
+      userId: "user-42",
+      provider: "onedrive",
+      profileId: "profile-notes",
+      resumeLink: "http://[invalid/?token=secret-json",
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      error: { issues: [{ path: ["resumeLink"] }] },
+    });
+  });
+
   it("gives two sends of one identity the same deduplication id, and other identities another", () => {
     const first = createDeltaTriggerSend({
       queueUrl: QUEUE_URL,
