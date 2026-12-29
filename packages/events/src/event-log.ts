@@ -1,32 +1,27 @@
-import {
-  PutCommand,
-  TransactWriteCommand,
-  type DynamoDBDocumentClient,
-} from "@aws-sdk/lib-dynamodb";
+import { PutCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import type { CloudEvent } from "./cloud-event.js";
+import { CONDITIONAL_CHECK_FAILED, transactionCancellationCode } from "./dynamo-condition.js";
 
-/** The profile row a guarded event-log write must still find live. */
-export interface EventLogProfileGuard {
+/**
+ * A DynamoDB ConditionCheck supplied by the caller to guard the write. The
+ * condition runs in the same transaction as the put, so a failed condition
+ * rejects the write instead of leaving an unguarded row behind.
+ */
+export interface ConditionCheckDescriptor {
   readonly tableName: string;
-  readonly userId: string;
-  readonly profileId: string;
+  readonly key: { readonly [attribute: string]: unknown };
+  readonly conditionExpression: string;
 }
 
 /**
- * True when written, false when source+id already exists, or `profile-deleted`
- * when the guard found the profile row deleted or missing.
+ * True when written, false when source+id already exists, or `condition-failed`
+ * when the supplied condition check did not hold.
  */
-export type EventLogWriteResult = boolean | "profile-deleted";
+export type EventLogWriteResult = boolean | "condition-failed";
 
-const LIVE_PROFILE_CONDITION = "attribute_exists(userId) AND attribute_not_exists(deletedAt)";
-
-/** The cancellation code DynamoDB reported for the transaction item at `index`. */
-function transactionCancellationCode(error: unknown, index: number): string | undefined {
-  if (!(error instanceof Error) || error.name !== "TransactionCanceledException") {
-    return undefined;
-  }
-  const reasons = (error as { CancellationReasons?: { Code?: string }[] }).CancellationReasons;
-  return reasons?.[index]?.Code;
+/** The narrow slice of DynamoDBDocumentClient the event log uses. */
+export interface EventLogDocumentClient {
+  send(command: PutCommand | TransactWriteCommand): Promise<unknown>;
 }
 
 /**
@@ -37,22 +32,22 @@ function transactionCancellationCode(error: unknown, index: number): string | un
 export interface EventLogWriter {
   putIfAbsent(
     document: CloudEvent<unknown>,
-    guard?: EventLogProfileGuard,
+    conditionCheck?: ConditionCheckDescriptor,
   ): Promise<EventLogWriteResult>;
 }
 
 export class DynamoDBEventLogWriter implements EventLogWriter {
-  readonly #client: DynamoDBDocumentClient;
+  readonly #client: EventLogDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+  constructor(options: { client: EventLogDocumentClient; tableName: string }) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }
 
   async putIfAbsent(
     document: CloudEvent<unknown>,
-    guard?: EventLogProfileGuard,
+    conditionCheck?: ConditionCheckDescriptor,
   ): Promise<EventLogWriteResult> {
     const put = {
       TableName: this.#tableName,
@@ -65,12 +60,12 @@ export class DynamoDBEventLogWriter implements EventLogWriter {
       ExpressionAttributeNames: { "#source": "source", "#id": "id" },
     };
 
-    if (guard === undefined) {
+    if (conditionCheck === undefined) {
       try {
         await this.#client.send(new PutCommand(put));
         return true;
       } catch (error) {
-        if ((error as { name?: unknown }).name === "ConditionalCheckFailedException") {
+        if (error instanceof Error && error.name === "ConditionalCheckFailedException") {
           return false;
         }
         throw error;
@@ -83,9 +78,9 @@ export class DynamoDBEventLogWriter implements EventLogWriter {
           TransactItems: [
             {
               ConditionCheck: {
-                TableName: guard.tableName,
-                Key: { userId: guard.userId, profileId: guard.profileId },
-                ConditionExpression: LIVE_PROFILE_CONDITION,
+                TableName: conditionCheck.tableName,
+                Key: conditionCheck.key,
+                ConditionExpression: conditionCheck.conditionExpression,
               },
             },
             { Put: put },
@@ -94,10 +89,10 @@ export class DynamoDBEventLogWriter implements EventLogWriter {
       );
       return true;
     } catch (error) {
-      if (transactionCancellationCode(error, 0) === "ConditionalCheckFailed") {
-        return "profile-deleted";
+      if (transactionCancellationCode(error, 0) === CONDITIONAL_CHECK_FAILED) {
+        return "condition-failed";
       }
-      if (transactionCancellationCode(error, 1) === "ConditionalCheckFailed") {
+      if (transactionCancellationCode(error, 1) === CONDITIONAL_CHECK_FAILED) {
         return false;
       }
       throw error;

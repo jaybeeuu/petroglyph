@@ -4,7 +4,7 @@ import {
   TransactWriteCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
-import type { CancellationReason } from "@aws-sdk/client-dynamodb";
+import { z } from "zod";
 import {
   stagedChangeSchema,
   type AppendOutcome,
@@ -42,6 +42,12 @@ const MARKER_RETENTION_SECONDS = 7 * 24 * 60 * 60;
 
 const DEFAULT_PAGE_SIZE = 100;
 
+/** The seq key every row in the partition carries, including counters and markers. */
+const changeLogSeqRowSchema = z.object({ seq: z.string().min(1) });
+
+/** The per-profile counter row stores its value as a positive integer. */
+const counterRowSchema = z.object({ count: z.coerce.number().int().positive() });
+
 /** The narrow slice of DynamoDBDocumentClient the change log uses. */
 export interface ChangeLogDocumentClient {
   send(command: QueryCommand | TransactWriteCommand | UpdateCommand | DeleteCommand): Promise<{
@@ -62,27 +68,6 @@ export function seqKeyFor(seq: number): string {
   return String(seq).padStart(SEQ_WIDTH, "0");
 }
 
-const TRANSACTION_CANCELLED = "TransactionCanceledException";
-
-/**
- * A cancellation carrying the marker's `ConditionalCheckFailed` reason: the
- * marker put is the transaction's only conditional write, so that reason means
- * the change is already logged and the outcome is a duplicate.
- *
- * Any other cancellation - a conflict, say - is NOT a duplicate: the append did
- * not land, so the caller must retry it.
- */
-function isDuplicateCancellation(error: unknown): boolean {
-  if (!(error instanceof Error) || error.name !== TRANSACTION_CANCELLED) {
-    return false;
-  }
-  // The SDK types the reasons on its own error class; the name is checked first
-  // because the error may come from another copy of the SDK in the graph.
-  const reasons =
-    (error as { CancellationReasons?: CancellationReason[] }).CancellationReasons ?? [];
-  return reasons.some((reason) => reason.Code === CONDITIONAL_CHECK_FAILED);
-}
-
 /**
  * A stored row carries the padded key under `seq`; the domain carries a number,
  * so the encoding is undone here and never leaks past this adapter.
@@ -101,9 +86,11 @@ function parseChange(item: { [key: string]: unknown }): StagedChange {
  * would land behind a cursor that had already moved past that instant.
  *
  * The append commits as ONE transaction: a put of the row under the `seq` the
- * counter just allocated, and a put of a marker keyed on the change id under
- * `ConditionExpression: attribute_not_exists`. Either both land or neither
- * does, so no window exists in which a change is claimed but not yet logged.
+ * counter just allocated, and a put of a marker keyed on the change id. Both
+ * puts are conditional on `attribute_not_exists(seq)`, so a duplicate seq or
+ * redelivered change cannot overwrite an existing row. Either both land or
+ * neither does, so no window exists in which a change is claimed but not yet
+ * logged.
  *
  * A cancelled transaction is the duplicate outcome: the marker already exists,
  * because a redelivery of a change that was logged before carries the same id.
@@ -146,6 +133,11 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
               },
             },
           ];
+    const markerIndex = guardItems.length + 1;
+    const rowCondition = {
+      ConditionExpression: "attribute_not_exists(#seq)",
+      ExpressionAttributeNames: { "#seq": "seq" },
+    };
 
     try {
       await this.#client.send(
@@ -156,6 +148,7 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
               Put: {
                 TableName: this.#tableName,
                 Item: { ...change, seq: seqKeyFor(seq) },
+                ...rowCondition,
               },
             },
             {
@@ -167,8 +160,7 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
                   changeId: change.changeId,
                   expiresAt: Math.floor(Date.now() / 1000) + MARKER_RETENTION_SECONDS,
                 },
-                ConditionExpression: "attribute_not_exists(#seq)",
-                ExpressionAttributeNames: { "#seq": "seq" },
+                ...rowCondition,
               },
             },
           ],
@@ -182,7 +174,7 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
       ) {
         return { status: "profile-deleted" };
       }
-      if (isDuplicateCancellation(error)) {
+      if (transactionCancellationCode(error, markerIndex) === CONDITIONAL_CHECK_FAILED) {
         return { status: "duplicate" };
       }
       throw error;
@@ -243,10 +235,7 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
         return { status: "exhausted" };
       }
       for (const item of items) {
-        const seq = item["seq"];
-        if (typeof seq !== "string") {
-          throw new Error(`Staged change row for profile ${profileId} has no string seq`);
-        }
+        const { seq } = changeLogSeqRowSchema.parse(item);
         await this.#client.send(
           new DeleteCommand({
             TableName: this.#tableName,
@@ -277,11 +266,8 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
         ReturnValues: "UPDATED_NEW",
       }),
     );
-    const seq = Number(result.Attributes?.["count"] ?? Number.NaN);
-    if (!Number.isInteger(seq) || seq <= 0) {
-      throw new Error(`Change log counter for profile ${profileId} returned no count`);
-    }
-    return seq;
+    const { count } = counterRowSchema.parse(result.Attributes ?? {});
+    return count;
   }
 
   /**
@@ -289,6 +275,12 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
    * beats dispatch writes no counter row after the purge. A delete that lands
    * between allocation and the log transaction still triggers the purge, which
    * removes the counter the allocation wrote.
+   *
+   * The counter read is strongly consistent: an eventually consistent read can
+   * return an earlier count, which would allocate an existing seq. The change
+   * row put is also conditional on `attribute_not_exists(seq)`, so a collision
+   * fails loudly instead of overwriting a row. Commit ordering still assumes
+   * one writer per profile, as `#nextSeq` does.
    */
   async #nextGuardedSeq(
     profileId: string,
@@ -330,13 +322,11 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
         KeyConditionExpression: "profileId = :profileId AND #seq = :counter",
         ExpressionAttributeNames: { "#seq": "seq" },
         ExpressionAttributeValues: { ":profileId": profileId, ":counter": COUNTER_KEY },
+        ConsistentRead: true,
         Limit: 1,
       }),
     );
-    const seq = Number(counter.Items?.[0]?.["count"] ?? Number.NaN);
-    if (!Number.isInteger(seq) || seq <= 0) {
-      throw new Error(`Change log counter for profile ${profileId} returned no count`);
-    }
-    return seq;
+    const { count } = counterRowSchema.parse(counter.Items?.[0] ?? {});
+    return count;
   }
 }
