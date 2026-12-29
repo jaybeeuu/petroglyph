@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  deriveStagingKey,
   stagedRecordSchema,
   type FileDeletedData,
   type FileStagedData,
@@ -322,6 +323,33 @@ describe("applyStaged", () => {
     const createdAtEpoch = Math.floor(Date.parse("2026-09-01T00:00:00.000Z") / 1000);
     expect(index.records[0]?.expiresAt).toBe(createdAtEpoch + 30 * 86400);
   });
+
+  it("rejects a staged event whose key belongs to another profile without writing the index or log", async () => {
+    const index = createIndexStore();
+    const changeLog = createChangeLog();
+    const foreignKey = deriveStagingKey({ profileId: "p2", relativePath: "notes", name: "a.pdf" });
+
+    await expect(
+      applyStaged({
+        index,
+        changeLog,
+        changeId: "p1:item-1:file:etag-1",
+        data: {
+          profileId: "p1",
+          source: "onedrive",
+          changeType: "created",
+          itemId: "item-1",
+          name: "a.pdf",
+          relativePath: "notes",
+          s3Key: foreignKey,
+          mimeType: "application/pdf",
+        },
+      }),
+    ).rejects.toThrow();
+
+    expect(index.records).toEqual([]);
+    expect(changeLog.changes).toEqual([]);
+  });
 });
 
 describe("applyDeleted", () => {
@@ -450,6 +478,111 @@ describe("applyDeleted", () => {
 
     expect(index.records).toHaveLength(0);
     expect(deleteCalls).toEqual([]);
+  });
+
+  it("leaves an object that belongs to another profile alone and still removes the row and logs the delete", async () => {
+    const index = createIndexStore();
+    const changeLog = createChangeLog();
+    const { objectStore, deleteCalls } = objectStoreSpy();
+    const foreignKey = deriveStagingKey({ profileId: "p2", relativePath: "notes", name: "a.pdf" });
+    index.records.push({
+      profileId: "p1",
+      subscriptionId: "p1",
+      itemId: "item-1",
+      s3Key: foreignKey,
+      relativePath: "notes",
+      name: "a.pdf",
+      source: "onedrive",
+      mimeType: "application/pdf",
+      status: "staged",
+      createdAt: "2026-09-01T00:00:00.000Z",
+    });
+
+    await applyDeleted({
+      index,
+      objectStore,
+      changeLog,
+      changeId: "p1:item-1:deleted:",
+      data: {
+        profileId: "p1",
+        source: "onedrive",
+        changeType: "deleted",
+        itemId: "item-1",
+      },
+      log: () => undefined,
+    });
+
+    expect(deleteCalls).toEqual([]);
+    expect(index.records).toEqual([]);
+    expect(changeLog.changes.map((change) => [change.itemId, change.kind])).toEqual([
+      ["item-1", "delete"],
+    ]);
+  });
+
+  it("a folder sweep deletes only keys under the profile prefix and still removes every swept row", async () => {
+    const index = createIndexStore();
+    const changeLog = createChangeLog();
+    const { objectStore, deleteCalls } = objectStoreSpy();
+    const ownedKey = deriveStagingKey({
+      profileId: "p1",
+      relativePath: "notes/sub",
+      name: "c.pdf",
+    });
+    const foreignKey = deriveStagingKey({
+      profileId: "p2",
+      relativePath: "notes/sub",
+      name: "d.pdf",
+    });
+    index.records.push(
+      {
+        profileId: "p1",
+        subscriptionId: "p1",
+        itemId: "owned-item",
+        s3Key: ownedKey,
+        relativePath: "notes/sub",
+        name: "c.pdf",
+        source: "onedrive",
+        mimeType: "application/pdf",
+        status: "staged",
+        createdAt: "2026-09-01T00:00:00.000Z",
+      },
+      {
+        profileId: "p1",
+        subscriptionId: "p1",
+        itemId: "foreign-item",
+        s3Key: foreignKey,
+        relativePath: "notes/sub/deep",
+        name: "d.pdf",
+        source: "onedrive",
+        mimeType: "application/pdf",
+        status: "staged",
+        createdAt: "2026-09-01T00:00:00.000Z",
+      },
+    );
+
+    await applyDeleted({
+      index,
+      objectStore,
+      changeLog,
+      changeId: "p1:folder-1:deleted:",
+      data: {
+        profileId: "p1",
+        source: "onedrive",
+        changeType: "deleted",
+        itemId: "folder-1",
+        relativePath: "notes/sub",
+        s3Key: null,
+      },
+      log: () => undefined,
+    });
+
+    expect(deleteCalls).toEqual([ownedKey]);
+    expect(index.records).toEqual([]);
+    expect(changeLog.changes.map((change) => [change.itemId, change.kind])).toEqual([
+      ["folder-1", "delete"],
+      ["owned-item", "delete"],
+      ["foreign-item", "delete"],
+    ]);
   });
 
   it("folder path-level delete: sweeps every record under the path, logs one delete row each; repeat is a no-op", async () => {
