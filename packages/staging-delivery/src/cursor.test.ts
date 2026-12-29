@@ -13,8 +13,17 @@ describe("feed cursor", () => {
     expect(() => decodeFeedCursor(encodeFeedCursor({ profileId: "p1", seq: -1 }))).toThrow();
   });
 
+  it("accepts the largest exact integer seq and rejects one above it", () => {
+    const atMax = { profileId: "p1", seq: Number.MAX_SAFE_INTEGER };
+    const aboveMax = { profileId: "p1", seq: Number.MAX_SAFE_INTEGER + 1 };
+
+    expect(decodeFeedCursor(encodeFeedCursor(atMax))).toEqual(atMax);
+    expect(feedCursorSchema.safeParse(aboveMax).success).toBe(false);
+    expect(() => decodeFeedCursor(encodeFeedCursor(aboveMax))).toThrow();
+  });
+
   it("rejects a cursor whose seq is outside the log's valid range", () => {
-    for (const seq of [0, 10 ** 20]) {
+    for (const seq of [0, 10 ** 20 - 1]) {
       const outOfRange = { profileId: "p1", seq };
 
       expect(feedCursorSchema.safeParse(outOfRange).success).toBe(false);

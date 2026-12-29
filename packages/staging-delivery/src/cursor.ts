@@ -7,7 +7,8 @@ import { z } from "zod";
  * cannot silently re-scope the reader, and it carries the change log's `seq`
  * — never a provider token and never an itemId.
  */
-const MAX_SEQ = 10 ** 20 - 1;
+/** The largest seq a JSON number carries exactly, so it is the largest a token can name. */
+const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 
 export const feedCursorSchema = z.object({
   profileId: z.string().min(1),

@@ -265,6 +265,28 @@ describe("DynamoDBStagedChangeLog.read", () => {
     });
   });
 
+  it("returns no rows when the cursor is at the maximum seq instead of querying past it", async () => {
+    const send = vi.fn();
+
+    const changes = await createStore(send).read({ profileId: "p1", after: 10 ** 20 - 1 });
+
+    expect(changes).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("reads from the next key after the largest exact integer cursor", async () => {
+    const send = vi.fn().mockResolvedValueOnce({ Items: [] });
+
+    await createStore(send).read({ profileId: "p1", after: Number.MAX_SAFE_INTEGER });
+
+    expect(inputAt(send, 0)).toMatchObject({
+      ExpressionAttributeValues: {
+        ":from": "00009007199254740992",
+        ":to": ":",
+      },
+    });
+  });
+
   it("unpads a stored seq back to a number so the cursor arithmetic stays numeric", async () => {
     const send = vi.fn().mockResolvedValueOnce({
       Items: [

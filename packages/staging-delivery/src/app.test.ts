@@ -469,7 +469,7 @@ describe("GET /profiles/:id/files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    for (const seq of [0, 10 ** 20]) {
+    for (const seq of [0, 10 ** 20 - 1, Number.MAX_SAFE_INTEGER + 1]) {
       const outOfRange = encodeFeedCursor({ profileId: "p1", seq });
       const res = await app.request(
         `/profiles/p1/files?nextToken=${encodeURIComponent(outOfRange)}`,
@@ -478,6 +478,20 @@ describe("GET /profiles/:id/files feed", () => {
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: "Invalid files cursor" });
     }
+  });
+
+  it("serves an empty page for a cursor at the largest accepted seq and echoes it", async () => {
+    const { app } = buildApp({
+      profiles: [profile()],
+      index: new MemoryIndex(),
+      objectStore: objectStoreSpy().objectStore,
+    });
+    const cursor = encodeFeedCursor({ profileId: "p1", seq: Number.MAX_SAFE_INTEGER });
+
+    const res = await app.request(`/profiles/p1/files?nextToken=${encodeURIComponent(cursor)}`);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ files: [], nextToken: cursor });
   });
 
   it("rejects a cursor bound to a profile the user does not own (auth scoping)", async () => {

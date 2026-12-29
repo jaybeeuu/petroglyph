@@ -189,6 +189,11 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
     after?: number;
     limit?: number;
   }): Promise<StagedChange[]> {
+    const nextSeq = (options.after ?? 0) + 1;
+    // No row exists at or beyond the key limit, so there is nothing to query.
+    if (nextSeq >= SEQ_LIMIT) {
+      return [];
+    }
     const result = await this.#client.send(
       new QueryCommand({
         TableName: this.#tableName,
@@ -196,7 +201,7 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
         ExpressionAttributeNames: { "#seq": "seq" },
         ExpressionAttributeValues: {
           ":profileId": options.profileId,
-          ":from": seqKeyFor((options.after ?? 0) + 1),
+          ":from": seqKeyFor(nextSeq),
           ":to": SEQ_CEILING,
         },
         ScanIndexForward: true,
