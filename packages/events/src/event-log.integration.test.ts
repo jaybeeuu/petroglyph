@@ -82,7 +82,7 @@ describe("event log writer against LocalStack DDB", () => {
     expect(await writer.putIfAbsent(document)).toBe(false);
   }, 30_000);
 
-  it("writes no row when the guarded profile row is deleted", async () => {
+  it("writes no row when the supplied condition check fails", async () => {
     await docClient.send(
       new PutCommand({
         TableName: syncProfilesTable,
@@ -107,10 +107,10 @@ describe("event log writer against LocalStack DDB", () => {
     expect(
       await writer.putIfAbsent(document, {
         tableName: syncProfilesTable,
-        userId: "user-guard",
-        profileId: "profile-deleted",
+        key: { userId: "user-guard", profileId: "profile-deleted" },
+        conditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
       }),
-    ).toBe("profile-deleted");
+    ).toBe("condition-failed");
     // If the guarded write had stored a row, the unguarded put would dedupe.
     expect(await writer.putIfAbsent(document)).toBe(true);
   }, 30_000);

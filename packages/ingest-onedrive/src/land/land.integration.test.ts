@@ -2,9 +2,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { CreateBucketCommand, HeadObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { DynamoDBClient, CreateTableCommand, ScanCommand } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import {
   DynamoDBEventLogWriter,
+  type ConditionCheckDescriptor,
   type EventLogWriteResult,
   type EventLogWriter,
 } from "@petroglyph/events";
@@ -20,6 +21,7 @@ import type { FileChangeEvent } from "../delta/delta-walk.js";
 
 const BUCKET = "petroglyph-staged-pdfs";
 const LOG_TABLE = "event-log-int";
+const SYNC_PROFILES_TABLE = "sync-profiles-int";
 
 const change: FileChangeEvent = {
   kind: "file",
@@ -39,9 +41,9 @@ function capturingEventLog(
   return {
     docs,
     writes,
-    async putIfAbsent(document) {
+    async putIfAbsent(document, conditionCheck?: ConditionCheckDescriptor) {
       docs.push(document);
-      const written = await inner.putIfAbsent(document);
+      const written = await inner.putIfAbsent(document, conditionCheck);
       writes.push(written);
       return written;
     },
@@ -84,6 +86,20 @@ describe("fetch+gate+land against LocalStack S3 + DDB", () => {
         AttributeDefinitions: [
           { AttributeName: "source", AttributeType: "S" },
           { AttributeName: "id", AttributeType: "S" },
+        ],
+        BillingMode: "PAY_PER_REQUEST",
+      }),
+    );
+    await dynamoClient.send(
+      new CreateTableCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        KeySchema: [
+          { AttributeName: "userId", KeyType: "HASH" },
+          { AttributeName: "profileId", KeyType: "RANGE" },
+        ],
+        AttributeDefinitions: [
+          { AttributeName: "userId", AttributeType: "S" },
+          { AttributeName: "profileId", AttributeType: "S" },
         ],
         BillingMode: "PAY_PER_REQUEST",
       }),
@@ -169,6 +185,50 @@ describe("fetch+gate+land against LocalStack S3 + DDB", () => {
     expect(stored).not.toBeNull();
     if (stored === null) throw new Error("expected stored object");
     expect(new TextDecoder().decode(stored.body)).toBe("%PDF-1.7 second");
+  }, 30_000);
+
+  it("guarded land deletes the staged object and writes no event when the profile condition fails", async () => {
+    await dynamoClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: {
+          userId: "user-guard",
+          profileId: "profile-deleted",
+          deletedAt: "2026-09-02T00:00:00.000Z",
+        },
+      }),
+    );
+    const log = capturingEventLog(eventLog);
+    const body = new TextEncoder().encode("%PDF-1.7\n1 0 obj");
+    const graph: GraphClient = {
+      request: () => Promise.resolve(new Response(body, { status: 200 })),
+    };
+
+    const outcome = await processChange(
+      {
+        kind: "file",
+        profileId: "profile-deleted",
+        itemId: "item-guard",
+        name: "guarded.pdf",
+        relativePath: "notes",
+        mimeType: "application/pdf",
+      },
+      {
+        graph,
+        store,
+        eventLog: log,
+        emissionId: "emission-int-guard",
+        guard: {
+          tableName: SYNC_PROFILES_TABLE,
+          userId: "user-guard",
+          profileId: "profile-deleted",
+        },
+      },
+    );
+
+    expect(outcome).toBe("profile-deleted");
+    expect(log.writes).toEqual(["condition-failed"]);
+    expect(await store.get("staging/v1/profile-deleted/notes/guarded.pdf")).toBeNull();
   }, 30_000);
 
   it("emits a path-less deletion that the registry accepts, carrying the item identity only", async () => {

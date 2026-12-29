@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { DynamoDBEventLogWriter } from "./event-log.js";
+import { PutCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBEventLogWriter,
+  type ConditionCheckDescriptor,
+  type EventLogDocumentClient,
+} from "./event-log.js";
 import type { CloudEvent } from "./cloud-event.js";
 
 const stagedEvent: CloudEvent<{ profileId: string }> = {
@@ -15,20 +19,38 @@ const stagedEvent: CloudEvent<{ profileId: string }> = {
   data: { profileId: "p1" },
 };
 
+type SentCommand = PutCommand | TransactWriteCommand;
+type Send = (command: SentCommand) => Promise<unknown>;
+
+function createWriter(send: Send | ReturnType<typeof vi.fn<Send>>): DynamoDBEventLogWriter {
+  const client: EventLogDocumentClient = { send };
+  return new DynamoDBEventLogWriter({
+    client,
+    tableName: "petroglyph-event-log",
+  });
+}
+
+function sentCommand(send: ReturnType<typeof vi.fn<Send>>, index: number): SentCommand {
+  const command = send.mock.calls[index]?.[0];
+  if (command === undefined) {
+    throw new Error(`expected command ${index}`);
+  }
+  return command;
+}
+
 describe("DynamoDBEventLogWriter", () => {
   it("stores the document keyed on source+id with a put-if-absent condition", async () => {
-    const send = vi.fn().mockResolvedValue({});
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const send = vi.fn<Send>().mockResolvedValue({});
 
-    const written = await new DynamoDBEventLogWriter({
-      client,
-      tableName: "petroglyph-event-log",
-    }).putIfAbsent(stagedEvent);
+    const written = await createWriter(send).putIfAbsent(stagedEvent);
 
     expect(written).toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
-    const call = send.mock.calls[0] as [{ input: { Item: { [key: string]: unknown } } }];
-    const command = call[0];
+    const command = sentCommand(send, 0);
+    expect(command).toBeInstanceOf(PutCommand);
+    if (!(command instanceof PutCommand)) {
+      throw new Error("expected a put command");
+    }
     expect(command.input).toMatchObject({
       TableName: "petroglyph-event-log",
       Item: {
@@ -37,113 +59,86 @@ describe("DynamoDBEventLogWriter", () => {
       },
       ConditionExpression: "attribute_not_exists(#source) AND attribute_not_exists(#id)",
     });
-    expect(JSON.parse(command.input.Item["doc"] as string)).toEqual(stagedEvent);
+    expect(JSON.parse(String(command.input.Item?.["doc"]))).toEqual(stagedEvent);
   });
 
   it("reports false when the condition fails (duplicate source+id already logged)", async () => {
     const conditionalFailure = Object.assign(new Error("The conditional request failed"), {
       name: "ConditionalCheckFailedException",
     });
-    const send = vi.fn().mockRejectedValue(conditionalFailure);
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const send = vi.fn<Send>().mockRejectedValue(conditionalFailure);
 
-    const written = await new DynamoDBEventLogWriter({
-      client,
-      tableName: "petroglyph-event-log",
-    }).putIfAbsent(stagedEvent);
+    const written = await createWriter(send).putIfAbsent(stagedEvent);
 
     expect(written).toBe(false);
   });
 
   it("rethrows non-condition failures", async () => {
-    const send = vi.fn().mockRejectedValue(new Error("boom"));
-    const client = { send } as unknown as DynamoDBDocumentClient;
+    const send = vi.fn<Send>().mockRejectedValue(new Error("boom"));
 
-    await expect(
-      new DynamoDBEventLogWriter({ client, tableName: "petroglyph-event-log" }).putIfAbsent(
-        stagedEvent,
-      ),
-    ).rejects.toThrow("boom");
+    await expect(createWriter(send).putIfAbsent(stagedEvent)).rejects.toThrow("boom");
   });
 
-  it("commits the row under a live-profile condition when given a guard", async () => {
-    const send = vi.fn().mockResolvedValue({});
-    const client = { send } as unknown as DynamoDBDocumentClient;
-
-    const result = await new DynamoDBEventLogWriter({
-      client,
-      tableName: "petroglyph-event-log",
-    }).putIfAbsent(stagedEvent, {
+  it("commits the row under the caller-supplied condition check descriptor", async () => {
+    const send = vi.fn<Send>().mockResolvedValue({});
+    const conditionCheck: ConditionCheckDescriptor = {
       tableName: "petroglyph-sync-profiles",
-      userId: "user-1",
-      profileId: "p1",
-    });
+      key: { userId: "user-1", profileId: "p1" },
+      conditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+    };
+
+    const result = await createWriter(send).putIfAbsent(stagedEvent, conditionCheck);
 
     expect(result).toBe(true);
-    const transaction = (
-      send.mock.calls[0] as [
-        {
-          input: {
-            TransactItems: {
-              ConditionCheck?: unknown;
-              Put?: { TableName?: string; ConditionExpression?: string };
-            }[];
-          };
-        },
-      ]
-    )[0];
-    expect(transaction.input.TransactItems[0]).toEqual({
+    const command = sentCommand(send, 0);
+    expect(command).toBeInstanceOf(TransactWriteCommand);
+    if (!(command instanceof TransactWriteCommand)) {
+      throw new Error("expected a transact write command");
+    }
+    expect(command.input.TransactItems?.[0]).toEqual({
       ConditionCheck: {
         TableName: "petroglyph-sync-profiles",
         Key: { userId: "user-1", profileId: "p1" },
         ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
       },
     });
-    expect(transaction.input.TransactItems[1]?.Put).toMatchObject({
+    expect(command.input.TransactItems?.[1]?.Put).toMatchObject({
       TableName: "petroglyph-event-log",
       ConditionExpression: "attribute_not_exists(#source) AND attribute_not_exists(#id)",
     });
   });
 
-  it("reports profile-deleted when the guard condition fails", async () => {
-    const send = vi.fn().mockRejectedValue(
+  it("reports condition-failed when the supplied condition check fails", async () => {
+    const send = vi.fn<Send>().mockRejectedValue(
       new TransactionCanceledException({
         message: "Transaction cancelled",
         $metadata: {},
         CancellationReasons: [{ Code: "ConditionalCheckFailed" }, { Code: "None" }],
       }),
     );
-    const client = { send } as unknown as DynamoDBDocumentClient;
 
-    const result = await new DynamoDBEventLogWriter({
-      client,
-      tableName: "petroglyph-event-log",
-    }).putIfAbsent(stagedEvent, {
+    const result = await createWriter(send).putIfAbsent(stagedEvent, {
       tableName: "petroglyph-sync-profiles",
-      userId: "user-1",
-      profileId: "p1",
+      key: { userId: "user-1", profileId: "p1" },
+      conditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
     });
 
-    expect(result).toBe("profile-deleted");
+    expect(result).toBe("condition-failed");
   });
 
   it("reports false when the guarded put condition fails as a duplicate", async () => {
-    const send = vi.fn().mockRejectedValue(
+    const send = vi.fn<Send>().mockRejectedValue(
       new TransactionCanceledException({
         message: "Transaction cancelled",
         $metadata: {},
         CancellationReasons: [{ Code: "None" }, { Code: "ConditionalCheckFailed" }],
       }),
     );
-    const client = { send } as unknown as DynamoDBDocumentClient;
 
-    const result = await new DynamoDBEventLogWriter({
-      client,
-      tableName: "petroglyph-event-log",
-    }).putIfAbsent(stagedEvent, {
+    const result = await createWriter(send).putIfAbsent(stagedEvent, {
       tableName: "petroglyph-sync-profiles",
-      userId: "user-1",
-      profileId: "p1",
+      key: { userId: "user-1", profileId: "p1" },
+      conditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
     });
 
     expect(result).toBe(false);

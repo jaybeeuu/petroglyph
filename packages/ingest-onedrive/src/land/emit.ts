@@ -1,5 +1,11 @@
-import { parseCloudEvent, type EventLogWriteResult, type EventLogWriter } from "@petroglyph/events";
 import {
+  parseCloudEvent,
+  type ConditionCheckDescriptor,
+  type EventLogWriteResult,
+  type EventLogWriter,
+} from "@petroglyph/events";
+import {
+  LIVE_PROFILE_CONDITION,
   fileDeletedEvent,
   fileStagedEvent,
   type LiveProfileGuard,
@@ -12,6 +18,20 @@ type DeletedChange = Extract<FileChangeEvent, { kind: "deleted" }>;
 /** Shared CE subject — the item the event is about. */
 function subjectFor(change: { itemId: string }): string {
   return `files/${change.itemId}`;
+}
+
+/** Builds the event-log condition check from the profile guard it must still satisfy. */
+function conditionCheckFor(
+  guard: LiveProfileGuard | undefined,
+): ConditionCheckDescriptor | undefined {
+  if (guard === undefined) {
+    return undefined;
+  }
+  return {
+    tableName: guard.tableName,
+    key: { userId: guard.userId, profileId: guard.profileId },
+    conditionExpression: LIVE_PROFILE_CONDITION,
+  };
 }
 
 export function emitFileStaged(
@@ -54,7 +74,7 @@ export function emitFileStaged(
     },
     fileStagedEvent,
   );
-  return eventLog.putIfAbsent(document, options.guard);
+  return eventLog.putIfAbsent(document, conditionCheckFor(options.guard));
 }
 
 export function emitFileDeleted(
@@ -93,7 +113,7 @@ export function emitFileDeleted(
     },
     fileDeletedEvent,
   );
-  return eventLog.putIfAbsent(document, options.guard);
+  return eventLog.putIfAbsent(document, conditionCheckFor(options.guard));
 }
 
 /**
