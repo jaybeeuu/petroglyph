@@ -1,9 +1,7 @@
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
-import { consoleLogger } from "@petroglyph/core";
+import { consoleLogger, defaultProfileIdForUser } from "@petroglyph/core";
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from "aws-lambda";
 import { z } from "zod";
-
-const DEFAULT_PROFILE_ID = "default";
 
 let cachedSqsClient: SQSClient | undefined;
 
@@ -170,7 +168,7 @@ async function enqueueNotificationJobs(notifications: Notification[]): Promise<v
     notifications.map(async (notification) => {
       const message = ingestQueueMessageSchema.parse({
         fileId: notification.resourceData.id,
-        profileId: DEFAULT_PROFILE_ID,
+        profileId: defaultProfileIdForUser(notification.clientState),
         userId: notification.clientState,
         itemMetadata: {
           id: notification.resourceData.id,

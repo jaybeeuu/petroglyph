@@ -1,14 +1,16 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { DynamoDBClient, CreateTableCommand } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { DynamoDBEventLogWriter, type EventLogWriter } from "./event-log.js";
 import type { CloudEvent } from "./cloud-event.js";
 
 describe("event log writer against LocalStack DDB", () => {
   let container: StartedTestContainer;
   let writer: EventLogWriter;
+  let docClient: DynamoDBDocumentClient;
   const tableName = "event-log-int";
+  const syncProfilesTable = "sync-profiles-int";
 
   beforeAll(async () => {
     container = await new GenericContainer("localstack/localstack:3.8.1")
@@ -42,7 +44,21 @@ describe("event log writer against LocalStack DDB", () => {
         BillingMode: "PAY_PER_REQUEST",
       }),
     );
-    const docClient = DynamoDBDocumentClient.from(dynamoClient);
+    await dynamoClient.send(
+      new CreateTableCommand({
+        TableName: syncProfilesTable,
+        KeySchema: [
+          { AttributeName: "userId", KeyType: "HASH" },
+          { AttributeName: "profileId", KeyType: "RANGE" },
+        ],
+        AttributeDefinitions: [
+          { AttributeName: "userId", AttributeType: "S" },
+          { AttributeName: "profileId", AttributeType: "S" },
+        ],
+        BillingMode: "PAY_PER_REQUEST",
+      }),
+    );
+    docClient = DynamoDBDocumentClient.from(dynamoClient);
     writer = new DynamoDBEventLogWriter({ client: docClient, tableName });
   }, 180_000);
 
@@ -64,6 +80,39 @@ describe("event log writer against LocalStack DDB", () => {
 
     expect(await writer.putIfAbsent(document)).toBe(true);
     expect(await writer.putIfAbsent(document)).toBe(false);
+  }, 30_000);
+
+  it("writes no row when the supplied condition check fails", async () => {
+    await docClient.send(
+      new PutCommand({
+        TableName: syncProfilesTable,
+        Item: {
+          userId: "user-guard",
+          profileId: "profile-deleted",
+          deletedAt: "2026-09-02T00:00:00.000Z",
+        },
+      }),
+    );
+    const document: CloudEvent<{ profileId: string }> = {
+      specversion: "1.0" as const,
+      id: "guarded-deleted-profile",
+      source: "onedrive://profiles/profile-deleted",
+      type: "petroglyph.file.staged",
+      time: "2026-09-03T12:00:00Z",
+      datacontenttype: "application/json",
+      dataschema: "https://schemas.petroglyph.dev/file-staged/v1.json",
+      data: { profileId: "profile-deleted" },
+    };
+
+    expect(
+      await writer.putIfAbsent(document, {
+        tableName: syncProfilesTable,
+        key: { userId: "user-guard", profileId: "profile-deleted" },
+        conditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+      }),
+    ).toBe("condition-failed");
+    // If the guarded write had stored a row, the unguarded put would dedupe.
+    expect(await writer.putIfAbsent(document)).toBe(true);
   }, 30_000);
 
   it("different ids on the same source coexist", async () => {

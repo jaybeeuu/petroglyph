@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
 import type { Logger } from "@petroglyph/core";
-import type { CloudEvent } from "@petroglyph/events";
-import type { StagedObjectStore } from "@petroglyph/staging-contracts";
+import type { CloudEvent, ConditionCheckDescriptor, EventLogWriteResult } from "@petroglyph/events";
+import type { LiveProfileGuard, StagedObjectStore } from "@petroglyph/staging-contracts";
 import { processChange, type ProcessChangeDeps } from "./process-change.js";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
@@ -52,11 +52,23 @@ function bytesResponse(bytes: Uint8Array, status = 200): Response {
   return new Response(bytes, { status });
 }
 
+const GUARD: LiveProfileGuard = {
+  tableName: "petroglyph-sync-profiles",
+  userId: "user-1",
+  profileId: "p1",
+};
+
 interface Harness {
   graph: GraphClient;
   request: ReturnType<typeof vi.fn>;
   put: ReturnType<typeof vi.fn>;
-  putIfAbsent: Mock<(document: CloudEvent<unknown>) => Promise<boolean>>;
+  deleteObject: ReturnType<typeof vi.fn>;
+  putIfAbsent: Mock<
+    (
+      document: CloudEvent<unknown>,
+      conditionCheck?: ConditionCheckDescriptor,
+    ) => Promise<EventLogWriteResult>
+  >;
   log: Logger & {
     info: ReturnType<typeof vi.fn>;
     warn: ReturnType<typeof vi.fn>;
@@ -67,14 +79,26 @@ interface Harness {
 
 function makeHarness(
   scriptedGraph: (path: string) => Response = () => bytesResponse(PDF_BYTES),
+  overrides: Partial<ProcessChangeDeps> = {},
 ): Harness {
   const request = vi.fn<(path: string) => Promise<Response>>();
   request.mockImplementation((path: string) => Promise.resolve(scriptedGraph(path)));
   const graph: GraphClient = { request };
   const put = vi.fn().mockResolvedValue({});
-  const store = { put } as unknown as StagedObjectStore;
+  const deleteObject = vi.fn().mockResolvedValue(undefined);
+  const store: StagedObjectStore = {
+    put,
+    delete: deleteObject,
+    get: () => Promise.resolve(null),
+    presignGet: () => Promise.resolve(""),
+  };
   const putIfAbsent = vi
-    .fn<(document: CloudEvent<unknown>) => Promise<boolean>>()
+    .fn<
+      (
+        document: CloudEvent<unknown>,
+        conditionCheck?: ConditionCheckDescriptor,
+      ) => Promise<EventLogWriteResult>
+    >()
     .mockResolvedValue(true);
   const eventLog = { putIfAbsent };
   const log = createLoggerStub();
@@ -84,11 +108,13 @@ function makeHarness(
     eventLog,
     log,
     emissionId: "emission-default",
+    ...overrides,
   };
   return {
     graph,
     request,
     put,
+    deleteObject,
     putIfAbsent,
     log,
     run: (change, emissionId) =>
@@ -140,6 +166,61 @@ describe("processChange", () => {
 
     const document = putIfAbsent.mock.calls[0]?.[0];
     expect(document).toMatchObject({ data: { eTag: '"{GUID},22"' } });
+  });
+
+  it("passes the live-profile condition check descriptor to the event-log write", async () => {
+    const harness = makeHarness(() => bytesResponse(PDF_BYTES), {
+      guard: GUARD,
+      isProfileLive: () => Promise.resolve(true),
+    });
+
+    const outcome = await harness.run(created);
+
+    expect(outcome).toBe("landed");
+    expect(harness.putIfAbsent).toHaveBeenCalledWith(expect.anything(), {
+      tableName: "petroglyph-sync-profiles",
+      key: { userId: "user-1", profileId: "p1" },
+      conditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+    });
+  });
+
+  it("does not land an object or emit when the profile is deleted before landing", async () => {
+    const harness = makeHarness(() => bytesResponse(PDF_BYTES), {
+      guard: GUARD,
+      isProfileLive: () => Promise.resolve(false),
+    });
+
+    const outcome = await harness.run(created);
+
+    expect(outcome).toBe("profile-deleted");
+    expect(harness.put).not.toHaveBeenCalled();
+    expect(harness.putIfAbsent).not.toHaveBeenCalled();
+  });
+
+  it("deletes the just-landed object when the guarded emit condition fails", async () => {
+    const harness = makeHarness(() => bytesResponse(PDF_BYTES), {
+      guard: GUARD,
+      isProfileLive: () => Promise.resolve(true),
+    });
+    harness.putIfAbsent.mockResolvedValue("condition-failed");
+
+    const outcome = await harness.run(created);
+
+    expect(outcome).toBe("profile-deleted");
+    expect(harness.put).toHaveBeenCalledTimes(1);
+    expect(harness.deleteObject).toHaveBeenCalledWith("staging/v1/p1/notes/a.pdf");
+  });
+
+  it("does not emit a deleted event when the profile is deleted", async () => {
+    const harness = makeHarness(() => bytesResponse(PDF_BYTES), {
+      guard: GUARD,
+      isProfileLive: () => Promise.resolve(false),
+    });
+
+    const outcome = await harness.run(deletedChange);
+
+    expect(outcome).toBe("profile-deleted");
+    expect(harness.putIfAbsent).not.toHaveBeenCalled();
   });
 
   it("emits no version key when the change carries none", async () => {
@@ -328,13 +409,23 @@ describe("processChange", () => {
     expect(harness.putIfAbsent).not.toHaveBeenCalled();
   });
 
-  it("emit failure leaves the object in place and surfaces the failure (no event, determinism preserved)", async () => {
+  it("deletes the just-landed object when emit throws and surfaces the failure", async () => {
     const harness = makeHarness();
     harness.putIfAbsent.mockRejectedValue(new Error("event-log write failed"));
 
-    await expect(harness.run(created)).rejects.toThrow();
+    await expect(harness.run(created)).rejects.toThrow("event-log write failed");
     expect(harness.put).toHaveBeenCalledTimes(1);
     expect(harness.putIfAbsent).toHaveBeenCalledTimes(1);
+    expect(harness.deleteObject).toHaveBeenCalledWith("staging/v1/p1/notes/a.pdf");
+  });
+
+  it("surfaces the emit failure even when cleanup delete fails", async () => {
+    const harness = makeHarness();
+    harness.putIfAbsent.mockRejectedValue(new Error("event-log write failed"));
+    harness.deleteObject.mockRejectedValue(new Error("s3 delete failed"));
+
+    await expect(harness.run(created)).rejects.toThrow("event-log write failed");
+    expect(harness.deleteObject).toHaveBeenCalledWith("staging/v1/p1/notes/a.pdf");
   });
 
   it("idempotency by construction: the same change re-derives the same key", async () => {
@@ -369,6 +460,7 @@ describe("processChange", () => {
 
     expect(outcome).toBe("deduped");
     expect(harness.put).toHaveBeenCalledTimes(1);
+    expect(harness.deleteObject).not.toHaveBeenCalled();
   });
 
   it("a suppressed deleted write (putIfAbsent false) is deduped, not deleted", async () => {

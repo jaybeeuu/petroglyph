@@ -465,6 +465,7 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
           "dynamodb:DeleteItem",
           "dynamodb:Query",
           "dynamodb:Scan",
+          "dynamodb:TransactWriteItems",
         ]
         Resource = aws_dynamodb_table.staged_records.arn
       },
@@ -473,18 +474,38 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
         Effect = "Allow"
         Action = [
           # The append increments the profile counter with UpdateItem and
-          # commits both rows as one TransactWriteItems call.
+          # commits both rows as one TransactWriteItems call. The guarded
+          # append allocates the counter through a transaction and reads it
+          # with Query, so the role needs both actions.
           "dynamodb:TransactWriteItems",
           "dynamodb:PutItem",
           "dynamodb:UpdateItem",
+          "dynamodb:Query",
         ]
         Resource = aws_dynamodb_table.staged_changes.arn
+      },
+      {
+        Sid    = "DynamoDBReadProfiles"
+        Effect = "Allow"
+        Action = ["dynamodb:Query"]
+        Resource = [
+          aws_dynamodb_table.sync_profiles.arn,
+          "${aws_dynamodb_table.sync_profiles.arn}/index/profileId-index",
+        ]
+      },
+      {
+        # Guarded index and change-log writes atomically check the profile is
+        # still live, so a soft delete that wins the race rejects them.
+        Sid      = "DynamoDBGuardProfileWrites"
+        Effect   = "Allow"
+        Action   = ["dynamodb:ConditionCheckItem", "dynamodb:TransactWriteItems"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
       },
       {
         Sid      = "S3DeleteStagedObjects"
         Effect   = "Allow"
         Action   = "s3:DeleteObject"
-        Resource = "${local.staged_bucket_arn}/*"
+        Resource = "${local.staged_bucket_arn}/staging/*"
       },
       {
         Sid    = "CloudWatchLogsWrite"
@@ -494,6 +515,141 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
           "logs:PutLogEvents",
         ]
         Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-staging-dispatch-${terraform.workspace}:*"
+      },
+    ]
+  })
+}
+
+# ---------------------------------------------------------------------------
+# Profile purge role: sync_profiles stream read → staged rows, change log,
+# delta cursor and event log cleanup → staged object delete under the staging
+# prefix, then purgedAt. The profile domain keeps the row (soft delete); this
+# role deletes only storage the staging domain owns.
+# ---------------------------------------------------------------------------
+
+resource "aws_iam_role" "petroglyph_profile_purge_role" {
+  name               = "petroglyph-profile-purge-${terraform.workspace}"
+  assume_role_policy = local.lambda_assume_role_policy
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
+  name = "petroglyph-profile-purge-policy"
+  role = aws_iam_role.petroglyph_profile_purge_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "DynamoDBReadProfilesStream"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:DescribeStream",
+          "dynamodb:GetRecords",
+          "dynamodb:GetShardIterator",
+        ]
+        Resource = "${aws_dynamodb_table.sync_profiles.arn}/stream/*"
+      },
+      {
+        Sid    = "DynamoDBDeleteStagedRecords"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:DeleteItem",
+        ]
+        Resource = aws_dynamodb_table.staged_records.arn
+      },
+      {
+        Sid      = "DynamoDBDeleteStagedChanges"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.staged_changes.arn
+      },
+      {
+        Sid      = "DynamoDBDeleteDeltaCursor"
+        Effect   = "Allow"
+        Action   = ["dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.delta_tokens.arn
+      },
+      {
+        Sid      = "DynamoDBDeleteEventLog"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.event_log.arn
+      },
+      {
+        Sid      = "DynamoDBWriteProfilePurgedAt"
+        Effect   = "Allow"
+        Action   = ["dynamodb:UpdateItem", "dynamodb:GetItem"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
+        # The layout root, not the layout version: the version segment lives
+        # inside staging/, so a layout bump (v1 -> v2) does not widen or break
+        # this grant. DeleteObject is what the purge calls; the purge never
+        # lists the bucket, so there is no ListBucket grant.
+        Sid      = "S3DeleteStagedObjects"
+        Effect   = "Allow"
+        Action   = "s3:DeleteObject"
+        Resource = "${local.staged_bucket_arn}/staging/*"
+      },
+      {
+        Sid      = "SQSDeadLetterSend"
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.profile_purge_dlq.arn
+      },
+      {
+        Sid    = "CloudWatchLogsWrite"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+        ]
+        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-profile-purge-${terraform.workspace}:*"
+      },
+    ]
+  })
+}
+
+# ---------------------------------------------------------------------------
+# Stuck-purge alarm role: scan sync_profiles for deleted-but-unpurged rows and
+# write the Embedded Metric Format log line CloudWatch reads the metric from.
+# ---------------------------------------------------------------------------
+
+resource "aws_iam_role" "petroglyph_stuck_purge_alarm_role" {
+  name               = "petroglyph-stuck-purge-alarm-${terraform.workspace}"
+  assume_role_policy = local.lambda_assume_role_policy
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_iam_role_policy" "petroglyph_stuck_purge_alarm_policy" {
+  name = "petroglyph-stuck-purge-alarm-policy"
+  role = aws_iam_role.petroglyph_stuck_purge_alarm_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "DynamoDBScanSyncProfiles"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan"]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
+        Sid    = "CloudWatchLogsWrite"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+        ]
+        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-stuck-purge-alarm-${terraform.workspace}:*"
       },
     ]
   })
@@ -521,8 +677,8 @@ resource "aws_iam_role_policy" "petroglyph_adapter_onedrive_policy" {
     Version = "2012-10-17"
     Statement = [
       # Per-table least privilege: the adapter's env points TOKEN_VAULTS_TABLE at
-      # token_vaults and DELTA_TOKENS_TABLE at delta_states, so the legacy
-      # refresh_tokens/delta_tokens tables are not reachable from its code.
+      # token_vaults and DELTA_CURSOR_TABLE at delta_tokens, so the legacy
+      # refresh_tokens table is not reachable from its code.
       {
         Sid    = "DynamoDBTokenVaultReadWrite"
         Effect = "Allow"
@@ -534,32 +690,44 @@ resource "aws_iam_role_policy" "petroglyph_adapter_onedrive_policy" {
         Resource = aws_dynamodb_table.token_vaults.arn
       },
       {
-        Sid    = "DynamoDBDeltaStateReadWrite"
+        Sid    = "DynamoDBDeltaCursorReadWrite"
         Effect = "Allow"
         Action = [
           "dynamodb:GetItem",
           "dynamodb:UpdateItem",
           "dynamodb:DeleteItem",
+          "dynamodb:TransactWriteItems",
         ]
-        Resource = aws_dynamodb_table.delta_states.arn
+        Resource = aws_dynamodb_table.delta_tokens.arn
       },
       {
-        Sid      = "DynamoDBEventLogAppend"
-        Effect   = "Allow"
-        Action   = "dynamodb:PutItem"
+        Sid    = "DynamoDBEventLogAppend"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:PutItem",
+          "dynamodb:TransactWriteItems",
+        ]
         Resource = aws_dynamodb_table.event_log.arn
       },
       {
-        Sid      = "DynamoDBSyncProfilesRead"
-        Effect   = "Allow"
-        Action   = "dynamodb:Query"
+        Sid    = "DynamoDBSyncProfilesLiveness"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:Query",
+          "dynamodb:ConditionCheckItem",
+          "dynamodb:TransactWriteItems",
+        ]
         Resource = aws_dynamodb_table.sync_profiles.arn
       },
       {
-        Sid      = "S3PutStagedObjects"
-        Effect   = "Allow"
-        Action   = "s3:PutObject"
-        Resource = "${local.staged_bucket_arn}/*"
+        Sid    = "S3PutStagedObjects"
+        Effect = "Allow"
+        Action = [
+          "s3:PutObject",
+          "s3:DeleteObject",
+        ]
+        Resource = "${local.staged_bucket_arn}/staging/*"
       },
       {
         Sid    = "SQSReadDeltaTriggerQueue"

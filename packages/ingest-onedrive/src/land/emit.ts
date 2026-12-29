@@ -1,5 +1,15 @@
-import { parseCloudEvent, type EventLogWriter } from "@petroglyph/events";
-import { fileDeletedEvent, fileStagedEvent } from "@petroglyph/staging-contracts";
+import {
+  parseCloudEvent,
+  type ConditionCheckDescriptor,
+  type EventLogWriteResult,
+  type EventLogWriter,
+} from "@petroglyph/events";
+import {
+  LIVE_PROFILE_CONDITION,
+  fileDeletedEvent,
+  fileStagedEvent,
+  type LiveProfileGuard,
+} from "@petroglyph/staging-contracts";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
 
 type StagedChange = Extract<FileChangeEvent, { kind: "file" }>;
@@ -8,6 +18,20 @@ type DeletedChange = Extract<FileChangeEvent, { kind: "deleted" }>;
 /** Shared CE subject — the item the event is about. */
 function subjectFor(change: { itemId: string }): string {
   return `files/${change.itemId}`;
+}
+
+/** Builds the event-log condition check from the profile guard it must still satisfy. */
+function conditionCheckFor(
+  guard: LiveProfileGuard | undefined,
+): ConditionCheckDescriptor | undefined {
+  if (guard === undefined) {
+    return undefined;
+  }
+  return {
+    tableName: guard.tableName,
+    key: { userId: guard.userId, profileId: guard.profileId },
+    conditionExpression: LIVE_PROFILE_CONDITION,
+  };
 }
 
 export function emitFileStaged(
@@ -19,8 +43,9 @@ export function emitFileStaged(
     s3Key: string;
     mimeType: string;
     emissionId: string;
+    guard?: LiveProfileGuard;
   },
-): Promise<boolean> {
+): Promise<EventLogWriteResult> {
   // changeType is a permanent "created" only until petroglyph-j1gn.17 derives
   // the created-vs-updated distinction from real state.
   const document = parseCloudEvent(
@@ -49,7 +74,7 @@ export function emitFileStaged(
     },
     fileStagedEvent,
   );
-  return eventLog.putIfAbsent(document);
+  return eventLog.putIfAbsent(document, conditionCheckFor(options.guard));
 }
 
 export function emitFileDeleted(
@@ -61,8 +86,9 @@ export function emitFileDeleted(
       isFolder: boolean;
     };
     emissionId: string;
+    guard?: LiveProfileGuard;
   },
-): Promise<boolean> {
+): Promise<EventLogWriteResult> {
   // Only a folder whose parent path AND name both survived on the wire has a
   // path the adapter can honestly name. Everything else is carried by itemId:
   // Unit 2 resolves the object from its own record, so no key is guessed here.
@@ -87,7 +113,7 @@ export function emitFileDeleted(
     },
     fileDeletedEvent,
   );
-  return eventLog.putIfAbsent(document);
+  return eventLog.putIfAbsent(document, conditionCheckFor(options.guard));
 }
 
 /**

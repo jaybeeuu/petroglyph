@@ -130,17 +130,20 @@ function graphFetchCalls(): unknown[] {
   );
 }
 
-async function makeToken(): Promise<string> {
+async function makeToken(userId = USER_ID): Promise<string> {
   return new SignJWT({ username: USERNAME })
     .setProtectedHeader({ alg: "RS256" })
-    .setSubject(USER_ID)
+    .setSubject(userId)
     .setIssuedAt()
     .setExpirationTime("1h")
     .sign(privateKey);
 }
 
-async function postConnect(body: { code?: string; state?: string }): Promise<Response> {
-  const token = await makeToken();
+async function postConnect(
+  body: { code?: string; state?: string },
+  userId = USER_ID,
+): Promise<Response> {
+  const token = await makeToken(userId);
   return app.request("/onedrive/connect", {
     method: "POST",
     headers: {

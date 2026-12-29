@@ -116,7 +116,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     const response = await request(
       "POST",
       "/profiles",
-      { name: "Created", sourceFolderPath: "/Notes", destinationVaultPath: "vault" },
+      { name: "Created", sourceFolderPath: "/Notes" },
       newUserId,
     );
 
@@ -127,12 +127,13 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       userId: newUserId,
       name: "Created",
       sourceFolderPath: "Notes",
-      destinationVaultPath: "vault",
       pollingIntervalMinutes: 5,
       enabled: true,
       active: true,
       initialSyncEnabled: true,
     });
+    // The destination is the plugin's own state, so the row carries none.
+    expect(stored).not.toHaveProperty("destinationVaultPath");
     expect(stored["createdAt"]).toEqual(expect.any(String));
   });
 
@@ -154,10 +155,160 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
 
     const response = await request("DELETE", "/profiles/profile-active", undefined, userId);
 
-    expect(response.status).toBe(204);
+    expect(response.status).toBe(200);
     const promoted = await readStoredProfile("profile-newest", userId);
     expect(promoted["active"]).toBe(true);
     expect(promoted["retainedFlag"]).toBe(true);
+  });
+
+  it("sets deletedAt and keeps the row instead of removing it", async () => {
+    const userId = "user-soft-delete";
+    await putStoredProfile({ profileId: "profile-soft" }, userId);
+
+    const response = await request("DELETE", "/profiles/profile-soft", undefined, userId);
+
+    expect(response.status).toBe(200);
+    const stored = await findStoredProfile("profile-soft", userId);
+    expect(stored).not.toBeNull();
+    expect(stored?.["deletedAt"]).toEqual(expect.any(String));
+  });
+
+  it("answers a repeat delete with 200 and keeps the first deletedAt", async () => {
+    const userId = "user-repeat-delete";
+    // A second write would stamp the present, so the seeded value can only
+    // survive a delete that leaves an already-deleted row alone.
+    await putStoredProfile(
+      { profileId: "profile-repeat", deletedAt: "2024-03-03T00:00:00.000Z" },
+      userId,
+    );
+
+    const response = await request("DELETE", "/profiles/profile-repeat", undefined, userId);
+
+    expect(response.status).toBe(200);
+    expect((await readStoredProfile("profile-repeat", userId))["deletedAt"]).toBe(
+      "2024-03-03T00:00:00.000Z",
+    );
+  });
+
+  it("keeps a deleted profile out of the list but readable by id", async () => {
+    const userId = "user-reader-guard";
+    await putStoredProfile(
+      { profileId: "profile-deleted", deletedAt: "2024-05-05T00:00:00.000Z" },
+      userId,
+    );
+    await putStoredProfile({ profileId: "profile-live" }, userId);
+
+    const listResponse = await request("GET", "/profiles", undefined, userId);
+    const readResponse = await request("GET", "/profiles/profile-deleted", undefined, userId);
+
+    const listed = (await listResponse.json()) as { profileId: string }[];
+    expect(listed.map((profile) => profile.profileId)).toStrictEqual(["profile-live"]);
+    expect(readResponse.status).toBe(200);
+    expect(await readResponse.json()).toMatchObject({
+      profileId: "profile-deleted",
+      deletedAt: "2024-05-05T00:00:00.000Z",
+    });
+  });
+
+  it("refuses a mutation on a deleted profile and leaves its attributes alone", async () => {
+    const userId = "user-frozen";
+    await putStoredProfile(
+      { profileId: "profile-frozen", name: "Before", deletedAt: "2024-04-04T00:00:00.000Z" },
+      userId,
+    );
+
+    const response = await request("PUT", "/profiles/profile-frozen", { name: "After" }, userId);
+
+    expect(response.status).toBe(410);
+    expect(await readStoredProfile("profile-frozen", userId)).toMatchObject({
+      name: "Before",
+      deletedAt: "2024-04-04T00:00:00.000Z",
+    });
+  });
+
+  it("answers a flat 410 for a deleted active profile asked to deactivate", async () => {
+    const userId = "user-deleted-active-put";
+    await putStoredProfile(
+      {
+        profileId: "profile-deleted-active",
+        active: true,
+        deletedAt: "2024-04-04T00:00:00.000Z",
+      },
+      userId,
+    );
+
+    const response = await request(
+      "PUT",
+      "/profiles/profile-deleted-active",
+      { active: false },
+      userId,
+    );
+
+    expect(response.status).toBe(410);
+    expect(await response.json()).toEqual({ error: "This profile has been deleted." });
+    expect(await readStoredProfile("profile-deleted-active", userId)).toMatchObject({
+      active: true,
+      deletedAt: "2024-04-04T00:00:00.000Z",
+    });
+  });
+
+  it("refuses to deactivate a live active profile with 409", async () => {
+    const userId = "user-live-active-put";
+    await putStoredProfile({ profileId: "profile-live-active", active: true }, userId);
+
+    const response = await request(
+      "PUT",
+      "/profiles/profile-live-active",
+      { active: false },
+      userId,
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: "Cannot deactivate the active profile; activate another profile instead",
+    });
+    expect(await readStoredProfile("profile-live-active", userId)).toMatchObject({ active: true });
+  });
+
+  it("converges a retried delete after a partial failure without rewriting deletedAt", async () => {
+    const userId = "user-partial-delete";
+    await putStoredProfile(
+      {
+        profileId: "profile-partial",
+        active: true,
+        deletedAt: "2024-03-03T00:00:00.000Z",
+      },
+      userId,
+    );
+    await putStoredProfile(
+      {
+        profileId: "profile-other",
+        active: false,
+        createdAt: "2024-06-01T00:00:00.000Z",
+      },
+      userId,
+    );
+    await dynamo.send(
+      new PutCommand({
+        TableName: FILE_RECORDS_TABLE,
+        Item: { profileId: "profile-partial", fileId: "file-left-behind" },
+      }),
+    );
+
+    const response = await request("DELETE", "/profiles/profile-partial", undefined, userId);
+
+    expect(response.status).toBe(200);
+    expect(await readStoredProfile("profile-partial", userId)).toMatchObject({
+      deletedAt: "2024-03-03T00:00:00.000Z",
+    });
+    expect(await readStoredProfile("profile-other", userId)).toMatchObject({ active: true });
+    const leftover = await dynamo.send(
+      new GetCommand({
+        TableName: FILE_RECORDS_TABLE,
+        Key: { profileId: "profile-partial", fileId: "file-left-behind" },
+      }),
+    );
+    expect(leftover.Item).toBeUndefined();
   });
 
   it("refuses a profile update when the row is not there instead of writing a partial row", async () => {
@@ -178,7 +329,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       userId: "user-put",
       name: "Put directly",
       sourceFolderPath: "Notes",
-      destinationVaultPath: "vault",
       pollingIntervalMinutes: 5,
       enabled: true,
       active: true,
@@ -218,7 +368,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
           userId,
           name: "A profile",
           sourceFolderPath: "Notes",
-          destinationVaultPath: "vault",
           pollingIntervalMinutes: 5,
           enabled: true,
           active: true,

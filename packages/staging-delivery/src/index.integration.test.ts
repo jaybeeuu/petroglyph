@@ -20,6 +20,7 @@ const JWT_PUBLIC_KEY_PATH = "/petroglyph/jwt/public-key";
 
 const USER_ID = "user-1";
 const ITEM_ID = "item-1";
+const DELETED_PROFILE_ID = "p-deleted";
 const S3_KEY = "staging/v1/p1/notes/a.pdf";
 const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n%%EOF");
 const USER_ID_2 = "user-2";
@@ -28,7 +29,6 @@ const PROFILE: SyncProfile = {
   userId: USER_ID,
   name: "Main",
   sourceFolderPath: "notes",
-  destinationVaultPath: "Inbox",
   pollingIntervalMinutes: 5,
   enabled: true,
   active: true,
@@ -178,6 +178,11 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
 
     await putProfile(dynamo, PROFILES_TABLE, PROFILE);
     await putProfile(dynamo, PROFILES_TABLE, PROFILE_2);
+    await putProfile(dynamo, PROFILES_TABLE, {
+      ...PROFILE,
+      profileId: DELETED_PROFILE_ID,
+      deletedAt: "2026-11-21T00:00:00.000Z",
+    });
     index = new DynamoDBStagedIndexStore({ client: dynamo, tableName: FILE_RECORDS_TABLE });
     await index.upsert({
       profileId: "p1",
@@ -218,8 +223,10 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     vi.unstubAllEnvs();
   }, 30_000);
 
-  it("GET /files projects the staged entry's eTag and its presigned URL downloads the real object", async () => {
-    const response = await handler(apiGatewayEvent("GET", "/files", authorization));
+  it("GET /profiles/:id/files projects the staged entry's eTag and its presigned URL downloads the real object", async () => {
+    const response = await handler(
+      apiGatewayEvent("GET", `/profiles/${PROFILE.profileId}/files`, authorization),
+    );
 
     expect(response.statusCode).toBe(200);
     const body = JSON.parse(response.body) as {
@@ -234,8 +241,10 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(PDF_BYTES);
   }, 60_000);
 
-  it("GET /files/:itemId returns the owned entry and its presigned URL downloads the real object", async () => {
-    const response = await handler(apiGatewayEvent("GET", `/files/${ITEM_ID}`, authorization));
+  it("GET /profiles/:id/files/:itemId returns the owned entry and its presigned URL downloads the real object", async () => {
+    const response = await handler(
+      apiGatewayEvent("GET", `/profiles/${PROFILE.profileId}/files/${ITEM_ID}`, authorization),
+    );
 
     expect(response.statusCode).toBe(200);
     const entry = JSON.parse(response.body) as { itemId: string; s3PresignedUrl: string };
@@ -314,7 +323,9 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     });
 
     const readPage = async (rawQuery: string): Promise<FeedBody> => {
-      const response = await handler(apiGatewayEvent("GET", "/files", authorization2, rawQuery));
+      const response = await handler(
+        apiGatewayEvent("GET", `/profiles/${PROFILE_2.profileId}/files`, authorization2, rawQuery),
+      );
       expect(response.statusCode).toBe(200);
       const body: unknown = JSON.parse(response.body);
       return feedBodySchema.parse(body);
@@ -356,6 +367,19 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     expect(afterCursor.files[0]?.eTag).toBe('"{GUID},22"');
     const downloaded = await fetch(afterCursor.files[0]?.s3PresignedUrl ?? "");
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(reuploadedBytes);
+  }, 60_000);
+
+  it("answers 410 for a soft-deleted profile and 404 for an unknown one", async () => {
+    const deleted = await handler(
+      apiGatewayEvent("GET", `/profiles/${DELETED_PROFILE_ID}/files`, authorization),
+    );
+    expect(deleted.statusCode).toBe(410);
+    expect(JSON.parse(deleted.body)).toMatchObject({ error: { code: "profile_deleted" } });
+
+    const unknown = await handler(
+      apiGatewayEvent("GET", "/profiles/no-such-profile/files", authorization),
+    );
+    expect(unknown.statusCode).toBe(404);
   }, 60_000);
 });
 

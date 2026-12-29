@@ -23,9 +23,19 @@ function assertSafeSegment(segment: string, label: string): void {
  * that spells the layout: adopting a subscription-scoped layout later is a
  * change here plus a re-key, with every input already on the staged record.
  */
-export function stagingPrefix(scope: { profileId: string }): string {
+function stagingPrefix(scope: { profileId: string }): string {
   assertSafeSegment(scope.profileId, "profileId");
   return `staging/${STAGING_LAYOUT_VERSION}/${scope.profileId}`;
+}
+
+/**
+ * staging/v1/<profileId>/ — everything one profile owns under the staging
+ * layout, with a trailing slash so it is a segment boundary and never matches
+ * a longer profile id (`p1` cannot match `p10`). The purge deletes only
+ * objects and rows under this prefix.
+ */
+export function deriveStagingPrefix(input: { profileId: string }): string {
+  return `${stagingPrefix({ profileId: input.profileId })}/`;
 }
 
 /**
@@ -41,5 +51,5 @@ export function deriveStagingKey(input: {
   assertSafeSegment(input.relativePath, "relativePath");
   assertSafeSegment(input.name, "name");
 
-  return `${stagingPrefix({ profileId: input.profileId })}/${input.relativePath}/${input.name}`;
+  return `${deriveStagingPrefix({ profileId: input.profileId })}${input.relativePath}/${input.name}`;
 }

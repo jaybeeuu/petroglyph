@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
+import { DeleteCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { DynamoDBStagedChangeLog, type ChangeLogDocumentClient } from "./change-log-ddb.js";
 import type { StagedChangeInput } from "./change-log.js";
 
@@ -41,13 +42,43 @@ function createStore(send: (command: unknown) => Promise<SendResult>): DynamoDBS
   });
 }
 
-/** A real cancellation: the transaction wrote nothing and named why. */
-function transactionCancelled(code: string): TransactionCanceledException {
+/** A real cancellation: the transaction wrote nothing and named each item's reason. */
+function transactionCancelled(...codes: string[]): TransactionCanceledException {
   return new TransactionCanceledException({
-    message: `Transaction cancelled because of ${code}`,
+    message: `Transaction cancelled because of ${codes.join(", ")}`,
     $metadata: {},
-    CancellationReasons: [{ Code: code, Message: code }],
+    CancellationReasons: codes.map((code) => ({ Code: code, Message: code })),
   });
+}
+
+const GUARD = {
+  tableName: "petroglyph-sync-profiles",
+  userId: "user-1",
+  profileId: "p1",
+};
+
+/** A fake profile guard counter: the increment transaction then the strong read. */
+function createCounterSend(): {
+  send: ReturnType<typeof vi.fn<(command: unknown) => Promise<SendResult>>>;
+  count: () => number;
+} {
+  let counter = 0;
+  const send = vi.fn<(command: unknown) => Promise<SendResult>>().mockImplementation((command) => {
+    if (command instanceof TransactWriteCommand) {
+      const items = command.input.TransactItems ?? [];
+      if (items.some((item) => item.Update !== undefined)) {
+        counter += 1;
+      }
+      return Promise.resolve({});
+    }
+    if (command instanceof QueryCommand) {
+      return Promise.resolve({
+        Items: [{ profileId: "p1", seq: "!seq", count: counter }],
+      });
+    }
+    return Promise.reject(new Error("unexpected command"));
+  });
+  return { send, count: () => counter };
 }
 
 describe("DynamoDBStagedChangeLog.append", () => {
@@ -78,6 +109,7 @@ describe("DynamoDBStagedChangeLog.append", () => {
               itemId: "item-1",
               kind: "stage",
             },
+            ConditionExpression: "attribute_not_exists(#seq)",
           },
         },
         {
@@ -99,7 +131,7 @@ describe("DynamoDBStagedChangeLog.append", () => {
     const send = vi
       .fn()
       .mockResolvedValueOnce({ Attributes: { count: 8 } })
-      .mockRejectedValueOnce(transactionCancelled("ConditionalCheckFailed"));
+      .mockRejectedValueOnce(transactionCancelled("None", "ConditionalCheckFailed"));
 
     const outcome = await createStore(send).append(createChange());
 
@@ -111,7 +143,7 @@ describe("DynamoDBStagedChangeLog.append", () => {
     const send = vi
       .fn()
       .mockResolvedValueOnce({ Attributes: { count: 8 } })
-      .mockRejectedValueOnce(transactionCancelled("TransactionConflict"))
+      .mockRejectedValueOnce(transactionCancelled("TransactionConflict", "None"))
       .mockResolvedValueOnce({ Attributes: { count: 9 } })
       .mockResolvedValueOnce({});
 
@@ -141,10 +173,65 @@ describe("DynamoDBStagedChangeLog.append", () => {
   it("fails loudly when the counter returns no value rather than writing an unnumbered row", async () => {
     const send = vi.fn().mockResolvedValueOnce({});
 
-    await expect(createStore(send).append(createChange())).rejects.toThrow(
-      "counter for profile p1 returned no count",
-    );
+    await expect(createStore(send).append(createChange())).rejects.toThrow(/count/);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("requests a strongly consistent counter read when allocating a guarded seq", async () => {
+    const { send } = createCounterSend();
+
+    await createStore(send).append(createChange(), GUARD);
+
+    const query = send.mock.calls
+      .map((call) => call[0])
+      .find((command) => command instanceof QueryCommand);
+    if (query === undefined) {
+      throw new Error("expected a counter query");
+    }
+    expect(query.input.ConsistentRead).toBe(true);
+  });
+
+  it("gives two guarded appends distinct seqs", async () => {
+    const { send, count } = createCounterSend();
+    const store = createStore(send);
+
+    expect(await store.append(createChange(), GUARD)).toEqual({ status: "appended" });
+    expect(
+      await store.append(
+        createChange({ itemId: "item-2", changeId: "p1:item-2:file:etag-1" }),
+        GUARD,
+      ),
+    ).toEqual({ status: "appended" });
+
+    const changeSeqs = send.mock.calls
+      .map((call) => call[0])
+      .filter((command): command is TransactWriteCommand => command instanceof TransactWriteCommand)
+      .flatMap((command) => command.input.TransactItems ?? [])
+      .flatMap((item) => {
+        const seq: unknown = item.Put?.Item?.["seq"];
+        return typeof seq === "string" && !seq.startsWith("~") ? [seq] : [];
+      });
+    expect(changeSeqs).toEqual(["00000000000000000001", "00000000000000000002"]);
+    expect(count()).toBe(2);
+  });
+
+  it("surfaces a change-row seq collision instead of reporting a duplicate", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({ Attributes: { count: 2 } })
+      .mockRejectedValueOnce(transactionCancelled("ConditionalCheckFailed", "None"));
+
+    await expect(createStore(send).append(createChange())).rejects.toThrow("Transaction cancelled");
+  });
+
+  it("rejects a malformed guarded counter record instead of writing an unnumbered row", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ Items: [{ profileId: "p1", seq: "!seq", count: "many" }] });
+
+    await expect(createStore(send).append(createChange(), GUARD)).rejects.toThrow(/count/);
+    expect(send).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -198,5 +285,84 @@ describe("DynamoDBStagedChangeLog.read", () => {
     const changes = await createStore(send).read({ profileId: "p1" });
 
     expect(changes[0]).toMatchObject({ seq: 11, kind: "delete", itemId: "item-1" });
+  });
+});
+
+describe("DynamoDBStagedChangeLog.purgeProfile", () => {
+  it("deletes every row in the profile partition, including the counter and markers", async () => {
+    const deletedKeys: unknown[] = [];
+    const send = vi.fn((command: unknown) => {
+      if (command instanceof QueryCommand) {
+        const limit = command.input.Limit ?? 100;
+        const items =
+          deletedKeys.length === 0
+            ? [
+                { profileId: "p1", seq: "!seq" },
+                { profileId: "p1", seq: "~change#change-1" },
+                { profileId: "p1", seq: "00000000000000000001" },
+              ]
+            : [];
+        return Promise.resolve({ Items: items.slice(0, limit) });
+      }
+      if (command instanceof DeleteCommand) {
+        deletedKeys.push(command.input.Key);
+        return Promise.resolve({});
+      }
+      return Promise.reject(new Error("unexpected command"));
+    });
+
+    const outcome = await createStore(send).purgeProfile("p1");
+
+    expect(outcome).toEqual({ status: "complete" });
+    expect(deletedKeys).toEqual([
+      { profileId: "p1", seq: "!seq" },
+      { profileId: "p1", seq: "~change#change-1" },
+      { profileId: "p1", seq: "00000000000000000001" },
+    ]);
+  });
+
+  it("rejects a partition row whose seq is not a non-empty string", async () => {
+    const send = vi.fn().mockResolvedValueOnce({ Items: [{ profileId: "p1", seq: 42 }] });
+
+    await expect(createStore(send).purgeProfile("p1")).rejects.toThrow(/seq/);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops at the limit, reports exhausted, and the next pass finishes only that profile", async () => {
+    const storedRows = new Map<string, string[]>([
+      ["p1", ["!seq", "~change#change-1", "00000000000000000001"]],
+      ["p2", ["!seq"]],
+    ]);
+    const send = vi.fn((command: unknown) => {
+      if (command instanceof QueryCommand) {
+        const profileId = String(command.input.ExpressionAttributeValues?.[":profileId"]);
+        const limit = command.input.Limit ?? 100;
+        const seqs = (storedRows.get(profileId) ?? []).slice(0, limit);
+        return Promise.resolve({ Items: seqs.map((seq) => ({ profileId, seq })) });
+      }
+      if (command instanceof DeleteCommand) {
+        const key = command.input.Key;
+        const profileId = String(key?.["profileId"]);
+        const seq = String(key?.["seq"]);
+        storedRows.set(
+          profileId,
+          (storedRows.get(profileId) ?? []).filter((value) => value !== seq),
+        );
+        return Promise.resolve({});
+      }
+      return Promise.reject(new Error("unexpected command"));
+    });
+
+    const store = createStore(send);
+    const firstPass = await store.purgeProfile("p1", { limit: 2 });
+
+    expect(firstPass).toEqual({ status: "exhausted" });
+    expect(storedRows.get("p1")).toEqual(["00000000000000000001"]);
+
+    const secondPass = await store.purgeProfile("p1", { limit: 2 });
+
+    expect(secondPass).toEqual({ status: "complete" });
+    expect(storedRows.get("p1")).toEqual([]);
+    expect(storedRows.get("p2")).toEqual(["!seq"]);
   });
 });

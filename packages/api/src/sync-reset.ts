@@ -4,6 +4,7 @@ import { resetSync } from "@petroglyph/contracts/operations";
 import { listProfiles } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
+import { syncProfilesTableName } from "./tables.js";
 
 const BATCH_DELETE_LIMIT = 25;
 const MAX_BATCH_DELETE_ATTEMPTS = 5;
@@ -21,12 +22,16 @@ function fileRecordsTableName(): string {
   return process.env["FILE_RECORDS_TABLE"] ?? "petroglyph-file-records-default";
 }
 
-function deltaTokensTableName(): string {
-  return process.env["DELTA_TOKENS_TABLE"] ?? "petroglyph-delta-tokens-default";
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
 }
 
-function syncProfilesTableName(): string {
-  return process.env["SYNC_PROFILES_TABLE"] ?? "petroglyph-sync-profiles-default";
+function deltaCursorTableName(): string {
+  return requiredEnv("DELTA_CURSOR_TABLE");
 }
 
 function parseFileRecordKeys(items: unknown[] | undefined): FileRecordKey[] {
@@ -100,7 +105,7 @@ async function deleteDeltaToken(profileId: string): Promise<void> {
   try {
     await docClient().send(
       new DeleteCommand({
-        TableName: deltaTokensTableName(),
+        TableName: deltaCursorTableName(),
         Key: { profileId },
       }),
     );

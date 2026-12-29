@@ -1,0 +1,221 @@
+# Profile deletion
+
+`DELETE /profiles/:id` removes a profile from service immediately and cleans up its stored data
+afterwards. Nothing the user holds in their vault is deleted by this path.
+
+## The delete is soft
+
+The request writes one attribute and returns:
+
+1. `deletedAt` (ISO timestamp) is set on the profile row.
+2. The handler answers `200`. A repeated `DELETE` answers `200` again and writes nothing.
+3. No event is written by the handler. The row change is the intent, and DynamoDB Streams
+   delivers it at least once.
+
+The row is retained for audit and for `purgedAt`. There is no undelete path through the API.
+
+## One store filter and the 410 contract
+
+`packages/core/src/sync-profile-db.ts` owns the reader rule. `listProfiles` drops soft-deleted rows;
+`getProfile` still returns the row with `deletedAt` set. That asymmetry is deliberate: a
+profile-scoped route resolves the row so it can answer `410` rather than `404`, and a read that hid
+the row would turn every `410` into a `404`.
+
+The profile-scoped routes — files, file download, sync-trigger, and `/status` only when no live
+profile remains — answer **`410 Gone`** once `deletedAt` is set. `GET /profiles` excludes the
+deleted profile, while `GET /profiles/:id` still returns the row with `deletedAt` set. Every mutation is conditional on
+`attribute_exists(userId) AND attribute_not_exists(deletedAt)`, so a delete that races a stream-driven
+action wins.
+
+The plugin's rule comes with it: **`410` means stop, never prune.** An empty page and a deleted
+profile must not look the same to the client, because the client's prune step would read the second
+as "every file vanished" and empty the vault — the one thing deletion must never do by accident. The
+`410` is available from the moment `deletedAt` is written, so it is already true while the purge runs.
+
+## Unreachability comes before cleanup
+
+`deletedAt` removes the profile from `listProfiles`, so it is out of every list and out of every
+stored-key read path, and the profile-scoped files, download, sync-trigger and status routes answer
+`410`. Cleanup is therefore a storage-hygiene job. It is never a correctness race: no reader can be
+serving a key the janitor is about to delete.
+
+A concurrent stage is the one write that could outlive the delete. The dispatch apply path checks
+that the profile is live (`attribute_exists(userId)` and `attribute_not_exists(deletedAt)`) before
+it writes a staged row, so a walk still in flight does not write for a deleted profile.
+
+## The janitor owns the cleanup
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Api as DELETE /profiles/:id
+    participant Profiles as sync_profiles
+    participant Stream as sync_profiles stream
+    participant Purge as profile-purge lambda
+    participant Changes as staged_changes
+    participant Events as event_log
+    participant Deltas as delta_tokens
+    participant Records as staged_records
+    participant S3 as staged PDFs bucket
+
+    Client->>Api: DELETE /profiles/p1
+    Api->>Profiles: Set deletedAt
+    Api-->>Client: 200
+    Profiles-->>Stream: MODIFY (NewImage.deletedAt, OldImage without it)
+    Stream->>Purge: invoke (filtered on the transition)
+    Purge->>Changes: delete the profile partition (change rows, !seq, ~change# markers)
+    Purge->>Events: query source = onedrive://profiles/p1 and delete the rows
+    Purge->>Deltas: delete the profileId = p1 row
+    loop each staged row
+        Purge->>S3: delete the object the row names (NoSuchKey is success)
+        Purge->>Records: delete the row after the object delete succeeds
+    end
+    Purge->>Profiles: conditional write of purgedAt
+```
+
+The janitor lives in the staging domain (`packages/staging-consumer`) because it deletes staged
+rows and staged objects. The profile domain never learns what S3 is.
+
+Ownership of what the delete touches:
+
+| Resource                   | Owner of the purge         | Today                                                                                                                            |
+| -------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| profile row                | retained for audit         | set `deletedAt`, never hard-deleted; `purgedAt` is written when the purge completes                                              |
+| `staged_changes` rows      | profile-purge lambda       | deleted: every row in the profile partition, including `!seq` and `~change#` markers                                             |
+| `event_log` rows           | profile-purge lambda       | deleted: every row with source `onedrive://profiles/<profileId>`                                                                 |
+| `delta_tokens` row         | profile-purge lambda       | deleted: the row keyed by `profileId`                                                                                            |
+| `staged_records` rows      | profile-purge lambda       | deleted after the object each row names                                                                                          |
+| staged S3 objects          | profile-purge lambda       | deleted before the staged row that names them                                                                                    |
+| legacy `file_records` rows | the API handler, as before | deleted in the request                                                                                                           |
+| Graph subscription         | separate consumer          | not part of the purge lambda; the profile drops out of `listProfiles` so a future subscription consumer sees the same row change |
+
+## What is removed, in order
+
+The janitor deletes the profile's storage in this order:
+
+1. **Change-log partition.** Every row in `staged_changes` for the `profileId`: the change rows,
+   the `!seq` counter and the `~change#<changeId>` markers.
+2. **Event log.** Every row in `event_log` whose `source` is `onedrive://profiles/<profileId>`.
+3. **Delta cursor.** The `delta_tokens` row keyed by the `profileId`.
+4. **Staged records and objects.** For each staged row, the S3 object is deleted first and only
+   then the staged row is removed. A missing row, a missing object and an empty page are all
+   success, so a redelivered stream record re-runs the same idempotent deletes.
+5. **`purgedAt`.** The handler writes it on the profile row only after the pass reports complete.
+
+A pass stops at a budget before starting the next step. Every delete already made is permanent, so
+the next delivery re-reads what is left and resumes from there.
+
+The delete uses the stored `s3Key`, as every other reader does. Before deleting, the janitor checks
+that the key sits under `deriveStagingPrefix({ profileId })` — the single prefix function in
+`packages/staging-contracts/src/keys.ts`, which ends with a slash so `p1` never matches `p10`. A key
+that does not match is logged with only the `profileId` and `itemId` and the phrase "key outside
+prefix"; its object is left alone, so a corrupt row can never delete another profile's object. The
+row is deleted anyway: it is unreachable garbage, and the layout version is part of the key, so a
+version bump alone puts every older row in that state. Keeping the row would stop the pass from ever
+reaching zero.
+
+## At least once, and idempotent
+
+DynamoDB Streams delivers the row change at least once. A redelivery re-runs the same deletes:
+
+- deleting an already-missing object succeeds (`NoSuchKey` is treated as success),
+- deleting an already-missing staged row, event-log row, change-log row or delta cursor row succeeds,
+- an empty or missing partition is success.
+
+The event source mapping filters on the transition (`NewImage.deletedAt` present and
+`OldImage.deletedAt` absent), so a rename, an edit or a later replay of an already-clean profile
+does not start a purge. The handler repeats the check, so it is correct without the filter. An
+unparseable or missing `OldImage` is not a proven deletion transition, so the handler fails closed:
+it returns without purging. `REMOVE` records and replays are no-ops.
+
+`purgedAt` is written by `markProfilePurged`, conditional on
+`attribute_exists(deletedAt) AND attribute_not_exists(purgedAt)`. It is written once the purge is
+complete; a second purge with `purgedAt` already set returns `already-purged` and leaves the first
+timestamp in place without error. The purge role also has `dynamodb:GetItem` on `sync_profiles`
+so the conditional failure can read the row and classify the repeat as `already-purged`.
+
+## Bounded work and the handoff
+
+One invocation is bounded per step:
+
+- it reads up to `PURGE_PAGE_SIZE` (50) staged rows per page;
+- it deletes at most `PURGE_ROW_BUDGET` (100) rows from the `staged_changes` partition;
+- it deletes at most `PURGE_ROW_BUDGET` (100) rows from the `event_log` partition;
+- it deletes the single `delta_tokens` row;
+- it deletes at most `PURGE_OBJECT_BUDGET` (100) staged objects, deleting each staged row only
+  after its object delete succeeds.
+
+That is roughly 400 delete calls plus partition queries, about 20 seconds at 50 ms per call, with
+headroom under the Lambda's 60-second timeout. When any budget runs out, the invocation returns
+without writing `purgedAt` and reports the stream record as a batch item failure. Streams redelivers
+the record, the next pass re-reads the remaining rows, and the progress already made is kept.
+
+The stream mapping's retry cap is 1000, high enough for a profile larger than three times the
+object budget to converge: a profile of 400 objects completes in four deliveries, and a large
+change-log or event-log partition takes one delivery per 100 rows plus the staged-storage passes.
+The mapping starts at `TRIM_HORIZON`; a record that still fails exhausts the retry limit and lands
+on the `petroglyph-profile-purge-dlq-${workspace}` SQS queue. Wave-2 `petroglyph-n20i.23` replaces
+this 1000-retry stream handoff with an SQS handoff.
+
+A 24-hour stream retention bound is a **latency** bound, not a loss bound for a profile deleted while
+the janitor is healthy. A record that ages out mid-purge leaves rows behind, and no scheduler on
+this branch sweeps them yet; see _Not implemented here_.
+
+## Access
+
+The janitor's IAM policy names these actions and nothing wider:
+
+| Action                                                                        | Resource                                 |
+| ----------------------------------------------------------------------------- | ---------------------------------------- |
+| `dynamodb:DescribeStream`, `dynamodb:GetRecords`, `dynamodb:GetShardIterator` | the `sync_profiles` stream               |
+| `dynamodb:Query`, `dynamodb:DeleteItem`                                       | the `staged_records` table               |
+| `dynamodb:Query`, `dynamodb:DeleteItem`                                       | the `staged_changes` table               |
+| `dynamodb:Query`, `dynamodb:DeleteItem`                                       | the `event_log` table                    |
+| `dynamodb:DeleteItem`                                                         | the `delta_tokens` table                 |
+| `dynamodb:GetItem`, `dynamodb:UpdateItem`                                     | the `sync_profiles` table                |
+| `s3:DeleteObject`                                                             | `<staged bucket>/staging/*`              |
+| `sqs:SendMessage`                                                             | the `petroglyph-profile-purge-dlq-<env>` |
+| `logs:CreateLogStream`, `logs:PutLogEvents`                                   | the function's log group                 |
+
+The purge never lists streams and never lists the bucket, so it has no `dynamodb:ListStreams` or
+`s3:ListBucket` grant. Every object action is scoped to the layout root `staging/`, not to a version:
+the version segment lives inside that root, so a layout bump (`v1` to `v2`) neither widens nor breaks
+the grant.
+
+## Stuck-purge alarm
+
+`petroglyph-stuck-purge-alarm-${workspace}` runs hourly from an EventBridge schedule. It scans
+`sync_profiles` for rows with `deletedAt` present and `purgedAt` absent, counts the rows whose
+`deletedAt` is older than one hour, and publishes that count as the `StuckPurgeProfiles` metric in
+the `Petroglyph/ProfilePurge` namespace with an `Environment` dimension. The
+`petroglyph-stuck-purge-${workspace}` alarm enters the ALARM state when the count is at least one.
+The alarm has no `alarm_actions`, and `packages/infra` defines no `aws_sns_topic`; the metric-only
+alarm is a recorded accepted risk and notifies nobody by accepted decision. The metric is emitted
+through Lambda's Embedded Metric Format logs, so the alarm role needs only
+`dynamodb:Scan` on `sync_profiles` and its log-group grants.
+
+The check is a full-table scan because the table has no index on `deletedAt`; the server filters
+after reading the rows, so the hourly cost grows with the profiles table. The scan is eventually
+consistent, so a row written moments before a sweep waits until the next one.
+
+## Limits
+
+- Soft delete is irreversible through the API. There is no undelete.
+- `DELETE` is idempotent and answers `200` on the second call. A hard `404` would make a retry look
+  like a failure.
+- Nothing in the user's vault is ever deleted by this path. The staged records, staged S3 objects,
+  change-log rows, event-log rows and delta cursor are Petroglyph's, and the vault copy belongs to
+  the user.
+- The legacy `file_records` cascade still runs inside the request. It predates this model and is
+  recorded here so its removal is a deliberate change, not a surprise.
+
+## Not implemented here
+
+- **Orphan GC.** A bounded pass over staged rows whose `profileId` has no live profile needs the
+  hourly reconciler. No reconciler exists here, so historical orphans stay until that lands.
+- **The Graph subscription drop.** The same stream record drives the subscription consumer; it is a
+  separate bead, not part of this purge lambda.
+- **Walk cancellation.** Each page re-reading the profile row and stopping is a separate bead; this
+  branch's apply guard closes the staged-write window only.
+- **Change-log retention for live profiles.** Purge removes the deleted profile's partition; the
+  retention policy for live change-log rows and markers is separate work.

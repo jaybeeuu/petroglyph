@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { LiveProfileGuard } from "./profile-guard.js";
 
 /**
  * The kind of change a log row records. A `stage` row means bytes are held for
@@ -54,7 +55,10 @@ export type StagedChangeInput = Omit<StagedChange, "seq">;
  * The outcome of an append. `duplicate` is the expected result of redelivering
  * a change that was already logged — never an error.
  */
-export type AppendOutcome = { status: "appended" } | { status: "duplicate" };
+export type AppendOutcome =
+  | { status: "appended" }
+  | { status: "duplicate" }
+  | { status: "profile-deleted" };
 
 /**
  * Append-only change log over staged records. It owns the change ORDER the
@@ -62,8 +66,12 @@ export type AppendOutcome = { status: "appended" } | { status: "duplicate" };
  * token.
  */
 export interface StagedChangeLog {
-  /** Appends a change, or reports it as a duplicate when `changeId` is already logged. */
-  append(change: StagedChangeInput): Promise<AppendOutcome>;
+  /**
+   * Appends a change, or reports it as a duplicate when `changeId` is already
+   * logged. With a guard, a change for a profile soft-deleted before the
+   * transaction commits writes nothing and reports `profile-deleted`.
+   */
+  append(change: StagedChangeInput, guard?: LiveProfileGuard): Promise<AppendOutcome>;
   /**
    * Rows with `seq` strictly greater than `after`, ascending, at most `limit`.
    * An empty page means the caller has caught up; there is no "more" flag, so

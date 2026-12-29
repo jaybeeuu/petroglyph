@@ -6,7 +6,7 @@ export {
 } from "./events.js";
 export type { FileStagedData, FileDeletedData } from "./events.js";
 export { eTagSchema } from "./e-tag.js";
-export { deriveStagingKey, stagingPrefix, STAGING_LAYOUT_VERSION } from "./keys.js";
+export { deriveStagingKey, deriveStagingPrefix, STAGING_LAYOUT_VERSION } from "./keys.js";
 export { detectType } from "./type.js";
 export type { MimeType } from "./type.js";
 export { stage } from "./stage.js";
@@ -20,8 +20,14 @@ export type {
 } from "./object-store.js";
 export { stagedRecordSchema } from "./record.js";
 export type { StagedRecord } from "./record.js";
+export {
+  CONDITIONAL_CHECK_FAILED,
+  LIVE_PROFILE_CONDITION,
+  transactionCancellationCode,
+} from "./profile-guard.js";
+export type { LiveProfileGuard } from "./profile-guard.js";
 export { DynamoDBStagedIndexStore } from "./index-store-ddb.js";
-export type { StagedIndexStore } from "./index-store.js";
+export type { ListByProfileOptions, StagedIndexStore } from "./index-store.js";
 export { stagedChangeSchema, stagedChangeKindSchema, subscriptionIdOf } from "./change-log.js";
 export type {
   AppendOutcome,

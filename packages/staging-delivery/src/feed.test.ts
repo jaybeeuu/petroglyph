@@ -84,6 +84,9 @@ function indexSpy(records: StagedRecord[]): StagedIndexStore {
     removeUnderPath() {
       return Promise.resolve();
     },
+    listByProfile() {
+      return Promise.resolve({ records: [] });
+    },
   };
 }
 

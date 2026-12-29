@@ -1,20 +1,38 @@
 export { consoleLogger } from "./log.js";
 export type { Logger } from "./log.js";
-export { syncProfileSchema } from "./sync-profile.js";
-export type { SyncProfile } from "./sync-profile.js";
+export {
+  syncProfileSchema,
+  profileLivenessRowSchema,
+  profilePurgeStateSchema,
+  isDeletedProfile,
+} from "./sync-profile.js";
+export type { SyncProfile, ProfileLivenessRow, ProfilePurgeState } from "./sync-profile.js";
 export {
   isValidSourceFolderPath,
   normalizeSourceFolderPath,
   SOURCE_FOLDER_REQUIRED_MESSAGE,
 } from "./source-folder-path.js";
+export { defaultProfileIdForUser } from "./default-profile.js";
 export {
   getProfile,
   listProfiles,
+  queryProfilesByProfileId,
+  scanDeletedUnpurgedProfiles,
   putProfile,
   updateProfile,
-  deleteProfile,
+  softDeleteProfile,
+  markProfilePurged,
+  isConditionalCheckFailure,
+  SYNC_PROFILE_ID_INDEX_NAME,
 } from "./sync-profile-db.js";
-export type { ProfileAttributeValue, ProfileChanges } from "./sync-profile-db.js";
+export type {
+  ProfileAttributeValue,
+  ProfileChanges,
+  ProfileIndexDocumentClient,
+  ProfileScanDocumentClient,
+  ProfileSoftDelete,
+  ProfilePurgeCompletion,
+} from "./sync-profile-db.js";
 export { fileRecordSchema, fileRecordStatusEnum } from "./file-record.js";
 export type {
   FileRecord,

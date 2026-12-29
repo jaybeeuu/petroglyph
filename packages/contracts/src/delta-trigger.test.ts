@@ -32,6 +32,54 @@ describe("createDeltaTriggerSend", () => {
     });
   });
 
+  it("accepts a continuation body that names one profile and carries its resume link", () => {
+    const send = createDeltaTriggerSend({
+      queueUrl: QUEUE_URL,
+      bell: {
+        userId: "user-42",
+        provider: "onedrive",
+        profileId: "profile-notes",
+        resumeLink: "https://graph.example/delta?token=resume",
+      },
+      dedupeIdentity: "profile-notes:https://graph.example/delta?token=resume",
+    });
+
+    expect(deltaTriggerSchema.parse(JSON.parse(send.MessageBody))).toStrictEqual({
+      userId: "user-42",
+      provider: "onedrive",
+      profileId: "profile-notes",
+      resumeLink: "https://graph.example/delta?token=resume",
+    });
+    expect(send.MessageGroupId).toBe("user-42:onedrive");
+  });
+
+  it("rejects a continuation with a resume link but no profile id", () => {
+    const result = deltaTriggerSchema.safeParse({
+      userId: "user-42",
+      provider: "onedrive",
+      resumeLink: "https://graph.example/delta?token=resume",
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      error: { issues: [{ path: ["profileId"] }] },
+    });
+  });
+
+  it("rejects a resume link that is not an absolute URL", () => {
+    const result = deltaTriggerSchema.safeParse({
+      userId: "user-42",
+      provider: "onedrive",
+      profileId: "profile-notes",
+      resumeLink: "http://[invalid/?token=secret-json",
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      error: { issues: [{ path: ["resumeLink"] }] },
+    });
+  });
+
   it("gives two sends of one identity the same deduplication id, and other identities another", () => {
     const first = createDeltaTriggerSend({
       queueUrl: QUEUE_URL,

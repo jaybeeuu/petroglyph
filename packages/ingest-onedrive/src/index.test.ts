@@ -292,7 +292,7 @@ describe("ingest-onedrive handler", () => {
     expect(command.input.MessageBody).toBe(
       JSON.stringify({
         fileId: "file-123",
-        profileId: "default",
+        profileId: "default:expected-secret",
         userId: "expected-secret",
         itemMetadata: {
           id: "file-123",
@@ -307,5 +307,28 @@ describe("ingest-onedrive handler", () => {
         },
       }),
     );
+  });
+
+  it("gives two users' notifications distinct default profile ids", async () => {
+    await handler({
+      body: makeNotificationBody("user-a"),
+      requestContext: makeRequestContext("POST"),
+    });
+    await flushPendingNotificationWork();
+    await handler({
+      body: makeNotificationBody("user-b"),
+      requestContext: makeRequestContext("POST"),
+    });
+    await flushPendingNotificationWork();
+
+    const profileIds = mockSqsSend.mock.calls.flatMap(([command]) => {
+      if (!(command instanceof SendMessageCommand)) {
+        return [];
+      }
+      const body = JSON.parse(command.input.MessageBody ?? "{}") as { profileId?: string };
+      return [body.profileId];
+    });
+
+    expect(profileIds).toEqual(["default:user-a", "default:user-b"]);
   });
 });

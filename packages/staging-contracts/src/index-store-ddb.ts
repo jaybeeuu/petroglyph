@@ -1,6 +1,19 @@
-import { DeleteCommand, GetCommand, PutCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DeleteCommand,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  ScanCommand,
+  TransactWriteCommand,
+} from "@aws-sdk/lib-dynamodb";
+import {
+  CONDITIONAL_CHECK_FAILED,
+  LIVE_PROFILE_CONDITION,
+  transactionCancellationCode,
+  type LiveProfileGuard,
+} from "./profile-guard.js";
 import { stagedRecordSchema, type StagedRecord } from "./record.js";
-import type { StagedIndexStore } from "./index-store.js";
+import type { ListByProfileOptions, StagedIndexStore } from "./index-store.js";
 
 /**
  * DDB-backed index over staged records: hash {profileId, itemId}, records
@@ -14,9 +27,18 @@ import type { StagedIndexStore } from "./index-store.js";
  */
 /** The narrow slice of DynamoDBDocumentClient the index store uses. */
 export interface StagedIndexDocumentClient {
-  send(command: GetCommand | PutCommand | DeleteCommand | ScanCommand): Promise<{
+  send(
+    command:
+      | GetCommand
+      | PutCommand
+      | DeleteCommand
+      | QueryCommand
+      | ScanCommand
+      | TransactWriteCommand,
+  ): Promise<{
     Item?: { [key: string]: unknown };
     Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
   }>;
 }
 
@@ -29,13 +51,42 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
     this.#tableName = options.tableName;
   }
 
-  async upsert(record: StagedRecord): Promise<void> {
-    await this.#client.send(
-      new PutCommand({
-        TableName: this.#tableName,
-        Item: record,
-      }),
-    );
+  async upsert(record: StagedRecord, guard?: LiveProfileGuard): Promise<void> {
+    if (guard === undefined) {
+      await this.#client.send(
+        new PutCommand({
+          TableName: this.#tableName,
+          Item: record,
+        }),
+      );
+      return;
+    }
+    try {
+      await this.#client.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              ConditionCheck: {
+                TableName: guard.tableName,
+                Key: { userId: guard.userId, profileId: guard.profileId },
+                ConditionExpression: LIVE_PROFILE_CONDITION,
+              },
+            },
+            {
+              Put: {
+                TableName: this.#tableName,
+                Item: record,
+              },
+            },
+          ],
+        }),
+      );
+    } catch (error) {
+      if (transactionCancellationCode(error, 0) === CONDITIONAL_CHECK_FAILED) {
+        return;
+      }
+      throw error;
+    }
   }
 
   async get(profileId: string, itemId: string): Promise<StagedRecord | null> {
@@ -58,6 +109,31 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
         Key: { profileId, itemId },
       }),
     );
+  }
+
+  async listByProfile(
+    profileId: string,
+    options: ListByProfileOptions = {},
+  ): Promise<{ records: StagedRecord[]; nextCursor?: string }> {
+    const result = await this.#client.send(
+      new QueryCommand({
+        TableName: this.#tableName,
+        KeyConditionExpression: "profileId = :profileId",
+        ExpressionAttributeValues: { ":profileId": profileId },
+        Limit: options.limit ?? 1000,
+        ...(options.cursor === undefined
+          ? {}
+          : { ExclusiveStartKey: { profileId, itemId: options.cursor } }),
+      }),
+    );
+    const records = (result.Items ?? []).map((item) => stagedRecordSchema.parse(item));
+    const last = records.at(-1);
+    const nextCursor =
+      result.LastEvaluatedKey !== undefined && last !== undefined ? last.itemId : undefined;
+    return {
+      records,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+    };
   }
 
   async listUnderPath(profileId: string, path: string): Promise<StagedRecord[]> {

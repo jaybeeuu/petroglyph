@@ -226,7 +226,6 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
       body: JSON.stringify({
         name: "legal",
         sourceFolderPath: "/legal",
-        destinationVaultPath: "inbox/legal",
       }),
     });
     expect(created.status).toBe(201);

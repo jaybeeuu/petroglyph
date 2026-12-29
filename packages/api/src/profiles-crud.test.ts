@@ -7,7 +7,7 @@ const mockGetProfile = vi.hoisted(() => vi.fn());
 const mockListProfiles = vi.hoisted(() => vi.fn());
 const mockPutProfile = vi.hoisted(() => vi.fn());
 const mockUpdateProfile = vi.hoisted(() => vi.fn());
-const mockDeleteProfile = vi.hoisted(() => vi.fn());
+const mockSoftDeleteProfile = vi.hoisted(() => vi.fn());
 const mockDbSend = vi.hoisted(() => vi.fn());
 
 vi.mock("@petroglyph/core", async (importOriginal) => {
@@ -19,7 +19,7 @@ vi.mock("@petroglyph/core", async (importOriginal) => {
     listProfiles: mockListProfiles,
     putProfile: mockPutProfile,
     updateProfile: mockUpdateProfile,
-    deleteProfile: mockDeleteProfile,
+    softDeleteProfile: mockSoftDeleteProfile,
   };
 });
 
@@ -38,7 +38,6 @@ function makeProfile(overrides: Partial<SyncProfile> = {}): SyncProfile {
     userId: "user-42",
     name: "My Profile",
     sourceFolderPath: "/source",
-    destinationVaultPath: "/vault",
     pollingIntervalMinutes: 5,
     enabled: true,
     active: false,
@@ -75,7 +74,7 @@ describe("profiles CRUD handlers", () => {
     mockListProfiles.mockReset();
     mockPutProfile.mockReset();
     mockUpdateProfile.mockReset();
-    mockDeleteProfile.mockReset();
+    mockSoftDeleteProfile.mockReset();
     mockDbSend.mockReset();
     resetKeyCache();
   });
@@ -291,12 +290,40 @@ describe("profiles CRUD handlers", () => {
       expect(mockUpdateProfile).not.toHaveBeenCalled();
     });
 
+    it("rejects a destination, because a profile no longer carries one", async () => {
+      mockGetProfile.mockResolvedValue(makeProfile());
+
+      const response = await request("PUT", "/profiles/profile-1", {
+        destinationVaultPath: "archive",
+      });
+
+      expect(response.status).toBe(400);
+      expect(mockUpdateProfile).not.toHaveBeenCalled();
+    });
+
     it("rejects deactivating the active profile", async () => {
       mockGetProfile.mockResolvedValue(makeProfile({ active: true }));
 
       const response = await request("PUT", "/profiles/profile-1", { active: false });
 
       expect(response.status).toBe(409);
+      expect(mockUpdateProfile).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { label: "rename", body: { name: "Renamed" } },
+      { label: "deactivation", body: { active: false } },
+      { label: "disable", body: { enabled: false } },
+      { label: "invalid source folder", body: { sourceFolderPath: "" } },
+    ])("answers the flat 410 for a deleted active profile on a $label body", async ({ body }) => {
+      mockGetProfile.mockResolvedValue(
+        makeProfile({ active: true, deletedAt: "2024-03-03T00:00:00.000Z" }),
+      );
+
+      const response = await request("PUT", "/profiles/profile-1", body);
+
+      expect(response.status).toBe(410);
+      expect(await response.json()).toEqual({ error: "This profile has been deleted." });
       expect(mockUpdateProfile).not.toHaveBeenCalled();
     });
 
@@ -315,20 +342,53 @@ describe("profiles CRUD handlers", () => {
       expect(body.enabled).toBe(false);
       expect(body.pollingIntervalMinutes).toBe(10);
     });
+
+    it("answers 410 when the write's condition finds the profile deleted", async () => {
+      mockGetProfile.mockResolvedValue(makeProfile());
+      // The row can be deleted between the read and the write, so the condition
+      // is the guard that holds, and its failure is the client's 410.
+      mockUpdateProfile.mockRejectedValue(
+        Object.assign(new Error("The conditional request failed"), {
+          name: "ConditionalCheckFailedException",
+        }),
+      );
+
+      const response = await request("PUT", "/profiles/profile-1", { name: "Renamed" });
+
+      expect(response.status).toBe(410);
+    });
   });
 
   describe("DELETE /profiles/:id", () => {
-    it("deletes the profile and returns 204", async () => {
-      const profile = makeProfile();
-      mockGetProfile.mockResolvedValue(profile);
-      mockDeleteProfile.mockResolvedValue(undefined);
-      mockListProfiles.mockResolvedValue([]);
+    it("answers 200 for an already fully deleted profile without deleting records or promoting another profile", async () => {
+      const deletedProfile = makeProfile({
+        deletedAt: "2024-03-03T00:00:00.000Z",
+        active: true,
+      });
+      const otherActive = makeProfile({ profileId: "profile-2", active: true });
+      mockGetProfile.mockResolvedValue(deletedProfile);
+      mockSoftDeleteProfile.mockResolvedValue("already-deleted");
       mockDbSend.mockResolvedValue({ Items: [] });
+      mockListProfiles.mockResolvedValue([otherActive]);
 
       const response = await request("DELETE", "/profiles/profile-1");
 
-      expect(response.status).toBe(204);
-      expect(mockDeleteProfile).toHaveBeenCalledOnce();
+      expect(response.status).toBe(200);
+      expect(mockSoftDeleteProfile).toHaveBeenCalledOnce();
+      const deleteCommands = mockDbSend.mock.calls.filter(
+        ([command]) => command instanceof DeleteCommand,
+      );
+      expect(deleteCommands).toHaveLength(0);
+      expect(mockUpdateProfile).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 when the row is gone by the time the write runs", async () => {
+      mockGetProfile.mockResolvedValue(makeProfile());
+      mockSoftDeleteProfile.mockResolvedValue("missing");
+
+      const response = await request("DELETE", "/profiles/profile-1");
+
+      expect(response.status).toBe(404);
     });
 
     it("returns 404 when profile not found", async () => {
@@ -362,14 +422,14 @@ describe("profiles CRUD handlers", () => {
       });
 
       mockGetProfile.mockResolvedValue(deletedProfile);
-      mockDeleteProfile.mockResolvedValue(undefined);
+      mockSoftDeleteProfile.mockResolvedValue("deleted");
       mockDbSend.mockResolvedValue({ Items: [] });
       mockListProfiles.mockResolvedValue([olderProfile, newerProfile]);
       mockUpdateProfile.mockResolvedValue(undefined);
 
       const response = await request("DELETE", "/profiles/profile-1");
 
-      expect(response.status).toBe(204);
+      expect(response.status).toBe(200);
       expect(mockUpdateProfile).toHaveBeenCalledOnce();
       expect(profileWrites()).toEqual([
         { profileId: "profile-3", attributes: ["active", "updatedAt"] },
@@ -381,13 +441,13 @@ describe("profiles CRUD handlers", () => {
     it("does not promote any profile when no other profiles exist", async () => {
       const activeProfile = makeProfile({ active: true });
       mockGetProfile.mockResolvedValue(activeProfile);
-      mockDeleteProfile.mockResolvedValue(undefined);
+      mockSoftDeleteProfile.mockResolvedValue("deleted");
       mockDbSend.mockResolvedValue({ Items: [] });
       mockListProfiles.mockResolvedValue([]);
 
       const response = await request("DELETE", "/profiles/profile-1");
 
-      expect(response.status).toBe(204);
+      expect(response.status).toBe(200);
       expect(mockUpdateProfile).not.toHaveBeenCalled();
     });
 
@@ -395,20 +455,20 @@ describe("profiles CRUD handlers", () => {
       const profile = makeProfile({ active: false });
       const other = makeProfile({ profileId: "profile-2", active: true });
       mockGetProfile.mockResolvedValue(profile);
-      mockDeleteProfile.mockResolvedValue(undefined);
+      mockSoftDeleteProfile.mockResolvedValue("deleted");
       mockDbSend.mockResolvedValue({ Items: [] });
       mockListProfiles.mockResolvedValue([other]);
 
       const response = await request("DELETE", "/profiles/profile-1");
 
-      expect(response.status).toBe(204);
+      expect(response.status).toBe(200);
       expect(mockUpdateProfile).not.toHaveBeenCalled();
     });
 
     it("deletes file_records for the profile", async () => {
       const profile = makeProfile();
       mockGetProfile.mockResolvedValue(profile);
-      mockDeleteProfile.mockResolvedValue(undefined);
+      mockSoftDeleteProfile.mockResolvedValue("deleted");
       mockListProfiles.mockResolvedValue([]);
       mockDbSend
         .mockResolvedValueOnce({
@@ -419,7 +479,7 @@ describe("profiles CRUD handlers", () => {
 
       const response = await request("DELETE", "/profiles/profile-1");
 
-      expect(response.status).toBe(204);
+      expect(response.status).toBe(200);
       const dbCalls = mockDbSend.mock.calls;
       const queryCall = dbCalls.find(
         (call) => (call[0] as { input?: unknown }) instanceof QueryCommand,
@@ -431,6 +491,77 @@ describe("profiles CRUD handlers", () => {
           (call[0] as { input: { Key: { fileId: string } } }).input.Key.fileId === "file-a",
       );
       expect(deleteCall).toBeDefined();
+    });
+
+    it("completes legacy record cleanup on a retry after the delete write fails", async () => {
+      const liveProfile = makeProfile({ profileId: "profile-1", active: true });
+      const deletedProfile = makeProfile({
+        profileId: "profile-1",
+        active: true,
+        deletedAt: "2024-03-03T00:00:00.000Z",
+      });
+      const other = makeProfile({
+        profileId: "profile-2",
+        active: false,
+        createdAt: "2024-06-01T00:00:00.000Z",
+      });
+      mockGetProfile.mockResolvedValueOnce(liveProfile).mockResolvedValueOnce(deletedProfile);
+      mockSoftDeleteProfile
+        .mockResolvedValueOnce("deleted")
+        .mockResolvedValueOnce("already-deleted");
+      mockDbSend
+        .mockResolvedValueOnce({ Items: [{ profileId: "profile-1", fileId: "file-a" }] })
+        .mockRejectedValueOnce(new Error("DeleteItem failed"))
+        .mockResolvedValueOnce({ Items: [{ profileId: "profile-1", fileId: "file-a" }] })
+        .mockResolvedValueOnce({});
+      mockListProfiles.mockResolvedValue([other]);
+      mockUpdateProfile.mockResolvedValue(undefined);
+
+      const failed = await request("DELETE", "/profiles/profile-1");
+      const retried = await request("DELETE", "/profiles/profile-1");
+
+      expect(failed.status).toBe(500);
+      expect(retried.status).toBe(200);
+      expect(mockSoftDeleteProfile).toHaveBeenCalledTimes(2);
+      expect(mockDbSend).toHaveBeenCalledTimes(4);
+      expect(profileWrites()).toEqual([
+        { profileId: "profile-2", attributes: ["active", "updatedAt"] },
+      ]);
+    });
+
+    it("completes active-profile promotion on a retry after the promotion write fails", async () => {
+      const liveProfile = makeProfile({ profileId: "profile-1", active: true });
+      const deletedProfile = makeProfile({
+        profileId: "profile-1",
+        active: true,
+        deletedAt: "2024-03-03T00:00:00.000Z",
+      });
+      const other = makeProfile({
+        profileId: "profile-2",
+        active: false,
+        createdAt: "2024-06-01T00:00:00.000Z",
+      });
+      mockGetProfile.mockResolvedValueOnce(liveProfile).mockResolvedValueOnce(deletedProfile);
+      mockSoftDeleteProfile
+        .mockResolvedValueOnce("deleted")
+        .mockResolvedValueOnce("already-deleted");
+      mockDbSend.mockResolvedValue({ Items: [] });
+      mockListProfiles.mockResolvedValue([other]);
+      mockUpdateProfile
+        .mockRejectedValueOnce(new Error("UpdateItem failed"))
+        .mockResolvedValueOnce(undefined);
+
+      const failed = await request("DELETE", "/profiles/profile-1");
+      const retried = await request("DELETE", "/profiles/profile-1");
+
+      expect(failed.status).toBe(500);
+      expect(retried.status).toBe(200);
+      expect(mockSoftDeleteProfile).toHaveBeenCalledTimes(2);
+      expect(profileWrites()).toEqual([
+        { profileId: "profile-2", attributes: ["active", "updatedAt"] },
+        { profileId: "profile-2", attributes: ["active", "updatedAt"] },
+      ]);
+      expect((mockUpdateProfile.mock.calls[1]?.[4] as { active?: boolean }).active).toBe(true);
     });
   });
 });

@@ -37,7 +37,8 @@ export class MicrosoftGraphClient implements GraphClient {
   }
 
   async request(path: string, init?: GraphRequestInit): Promise<Response> {
-    const first = await this.#sendWithBearer(path, init);
+    const url = resolveUrl(this.#baseUrl, path);
+    const first = await this.#sendWithBearer(url, init);
     if (first.status !== 401) {
       return first;
     }
@@ -48,16 +49,16 @@ export class MicrosoftGraphClient implements GraphClient {
       return first; // surface the 401 — disconnected, no second round-trip
     }
 
-    return this.#sendWithBearer(path, init, refreshed.accessToken);
+    return this.#sendWithBearer(url, init, refreshed.accessToken);
   }
 
   async #sendWithBearer(
-    path: string,
+    url: string,
     init: GraphRequestInit | undefined,
     tokenOverride?: string,
   ): Promise<Response> {
     if (tokenOverride !== undefined) {
-      return this.#fetchWithAuth(path, init, tokenOverride);
+      return this.#fetchWithAuth(url, init, tokenOverride);
     }
     const outcome = await this.#resolveAccessToken();
     if (outcome.kind === "reconnect-required") {
@@ -66,15 +67,15 @@ export class MicrosoftGraphClient implements GraphClient {
         headers: { "x-petroglyph-disconnected": "reconnect-required" },
       });
     }
-    return this.#fetchWithAuth(path, init, outcome.accessToken);
+    return this.#fetchWithAuth(url, init, outcome.accessToken);
   }
 
   #fetchWithAuth(
-    path: string,
+    url: string,
     init: GraphRequestInit | undefined,
     token: string,
   ): Promise<Response> {
-    return this.#fetchFn(resolveUrl(this.#baseUrl, path), {
+    return this.#fetchFn(url, {
       ...init,
       headers: { ...init?.headers, Authorization: `Bearer ${token}` },
     });
@@ -82,10 +83,32 @@ export class MicrosoftGraphClient implements GraphClient {
 }
 
 /**
+ * True when `link` is an absolute URL on the configured Graph origin. Origin
+ * equality enforces both the configured scheme and host, so a link outside
+ * Graph — or an unparseable link — is rejected before a token is resolved.
+ */
+export function isAllowedGraphLink(baseUrl: string, link: string): boolean {
+  let base: URL;
+  let candidate: URL;
+  try {
+    base = new URL(baseUrl);
+    candidate = new URL(link);
+  } catch {
+    return false;
+  }
+  return candidate.origin === base.origin;
+}
+
+/**
  * Graph's deltaLink/nextLink values are absolute URLs; the walker hands
  * them back to the client verbatim, so an absolute path must never be
- * re-prefixed with baseUrl.
+ * re-prefixed with baseUrl. Every resolved URL must stay on the configured
+ * Graph origin so the Bearer token is never attached to a foreign host.
  */
 function resolveUrl(baseUrl: string, path: string): string {
-  return /^https?:\/\//.test(path) ? path : `${baseUrl}${path}`;
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(path) ? path : `${baseUrl}${path}`;
+  if (!isAllowedGraphLink(baseUrl, candidate)) {
+    throw new Error("Graph request URL is outside the configured Graph origin");
+  }
+  return candidate;
 }

@@ -1,7 +1,8 @@
 # API conventions
 
 The response envelope, decided 2026-11-05 (`petroglyph-m0jc.1`). Applies to every
-route on the Petroglyph API, including the staging `/files` surface.
+route on the Petroglyph API, including the staging delivery surface
+(`/profiles/{id}/files`).
 
 ## Payloads are flat
 
@@ -64,17 +65,17 @@ Two consequences are worth knowing:
   rejection. Reading the body directly keeps the answer the route gave before it
   had a schema.
 
-Coverage is partial. Six operations declare request schemas. The path parameters
-of `getProfile`, `deleteProfile`, `getFile` and `getSyncJob` are still
-unvalidated, and `/auth/url` and `/onedrive/auth-url` still hand-parse their
-query — the generated spec omits those parameters to match.
+Coverage is partial. Seven operations declare request schemas. The path parameters
+of `getProfile`, `deleteProfile` and `getSyncJob` are still unvalidated, and
+`/auth/url` and `/onedrive/auth-url` still hand-parse their query — the generated
+spec omits those parameters to match.
 
 ## Responses are validated from the contract
 
 Each operation declares the bodies it answers with in `responses`, keyed by HTTP
 status. `defineEndpoint` holds the handler's response to the schema declared for
-that status, after the handler ran. All 21 operations declare `responses` today.
-Only a status that writes a body is declared: a 302 redirect and a delete's 204
+that status, after the handler ran. All 19 operations declare `responses` today.
+Only a status that writes a body is declared: a 302 redirect and a delete's 200
 carry none, so a schema for them would describe something the handler never
 writes.
 
@@ -119,15 +120,17 @@ spec with no response schema.
 
 Codes in use:
 
-| code                 | status | meaning                                              |
-| -------------------- | ------ | ---------------------------------------------------- |
-| `unauthorized`       | 401    | missing or invalid credentials                       |
-| `invalid_request`    | 400    | body/query/params failed validation (with `details`) |
-| `not_found`          | 404    | no such resource, or not visible to this user        |
-| `conflict`           | 409    | the request contradicts current state                |
-| `no_connection`      | 409    | no stored connection for this user/provider          |
-| `reconnect_required` | 409    | the grant is dead; a human must reconnect            |
-| `provider_error`     | 502    | the upstream provider failed                         |
+| code                 | status | meaning                                               |
+| -------------------- | ------ | ----------------------------------------------------- |
+| `unauthorized`       | 401    | missing or invalid credentials                        |
+| `invalid_request`    | 400    | body/query/params failed validation (with `details`)  |
+| `not_found`          | 404    | no such resource, or not visible to this user         |
+| `conflict`           | 409    | the request contradicts current state                 |
+| `no_connection`      | 409    | no stored connection for this user/provider           |
+| `reconnect_required` | 409    | the grant is dead; a human must reconnect             |
+| `profile_inactive`   | 409    | the profile is disabled or inactive; cannot be walked |
+| `profile_deleted`    | 410    | the profile is soft-deleted; stop, never prune        |
+| `provider_error`     | 502    | the upstream provider failed                          |
 
 The `unauthorized` row is the target, not what ships today. The shared JWT middleware
 (`packages/api/src/auth-middleware.ts`) still emits the pre-conventions shape:
@@ -135,6 +138,34 @@ The `unauthorized` row is the target, not what ships today. The shared JWT middl
 Every JWT-protected route inherits it, including routes that otherwise follow this envelope,
 so a client must branch on the 401 status until that middleware returns
 `{ "error": { "code": "unauthorized", "message": … } }`.
+
+`profile_deleted` reaches a client from the profile-scoped files and sync-trigger routes. `PUT /profiles/:id`
+and `GET /status` answer `410` with the legacy flat `{ "error": "This profile has been deleted." }`
+for a deleted profile instead, so branch on the status there until those routes return the envelope.
+
+`POST /profiles/:id/sync-trigger` answers `409` with structured `profile_inactive` when the named
+profile is disabled or inactive under the adapter's `enabled && active` walk rule. It enqueues nothing
+and never falls back to another profile on the connection. A live Sync Now bell carries the requested
+`profileId`, and its FIFO dedupe identity includes that id, so triggers for two profiles on one
+connection do not collapse.
+
+### Deleted-profile `/status` contract
+
+`GET /status` answers `410` with the flat `{ "error": "This profile has been deleted." }` when all of
+these hold:
+
+- the caller has a live OneDrive connection (neither `never_connected` nor `reconnect_required`),
+- the profile store contains at least one soft-deleted profile, and
+- no live profile remains for the caller.
+
+The status read asks the profile store with `includeDeleted: true`, so it distinguishes a deleted
+profile from a user who never created one. When a live profile remains beside a deleted one, `/status`
+answers `200` and reports `connected` as normal. When no connection exists, or the grant requires
+reconnect, `/status` answers `200` with `never_connected` or `reconnect_required` without reading the
+profile store.
+
+The `410` persists after the purge completes. The profile row is retained with `deletedAt` (and later
+`purgedAt`), so `/status` keeps answering `410` rather than changing to `connected_no_profile`.
 
 This is RFC 9457-compatible in spirit (`code` ≈ `type`, `message` ≈ `title`).
 Moving to `application/problem+json` later is mechanical, and worth doing only if

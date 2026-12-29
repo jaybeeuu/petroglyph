@@ -40,6 +40,7 @@ const artifacts = [
     functions: [
       "aws_lambda_function.petroglyph_ingest_onedrive",
       "aws_lambda_function.petroglyph_adapter_onedrive",
+      "aws_lambda_function.petroglyph_adapter_catch_up",
     ],
   },
   {
@@ -63,6 +64,8 @@ const artifacts = [
     functions: [
       "aws_lambda_function.petroglyph_staging_forwarder",
       "aws_lambda_function.petroglyph_staging_dispatch",
+      "aws_lambda_function.petroglyph_profile_purge",
+      "aws_lambda_function.petroglyph_stuck_purge_alarm",
     ],
   },
   {

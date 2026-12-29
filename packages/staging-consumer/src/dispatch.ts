@@ -5,10 +5,12 @@ import {
   fileStagedEvent,
   type FileDeletedData,
   type FileStagedData,
+  type LiveProfileGuard,
   type StagedChangeLog,
   type StagedIndexStore,
   type StagedObjectStore,
 } from "@petroglyph/staging-contracts";
+import { errorLabel } from "./error-label.js";
 import { applyDeleted, applyStaged } from "./index-apply.js";
 
 export interface DispatchDependencies {
@@ -16,6 +18,16 @@ export interface DispatchDependencies {
   /** The change log every applied stage and delete appends to. */
   changeLog: StagedChangeLog;
   objectStore: StagedObjectStore;
+  /**
+   * The guard of a live profile, or null when the row carries `deletedAt`. A
+   * staged or deleted event is skipped for a deleted profile: the delete wins
+   * over a walk still in flight, and the purge must not leave a row written
+   * after it finished. A missing index row throws so the message is retried
+   * instead of dropped while the GSI catches up. The returned guard also
+   * conditions the writes themselves, so a delete that commits mid-apply
+   * rejects them.
+   */
+  findLiveProfile: (profileId: string) => Promise<LiveProfileGuard | null>;
   /**
    * Retention applied to newly staged rows, in seconds. Align it with the S3
    * expire-staged-pdfs lifecycle so the index row and its object age out
@@ -64,7 +76,7 @@ export function createDispatchHandler(
         document = JSON.parse(record.body);
       } catch (error) {
         log(
-          `[dispatch] malformed staged_events message messageId=${record.messageId}: ${String(error)}`,
+          `[dispatch] malformed staged_events message messageId=${record.messageId}: ${errorLabel(error)}`,
         );
         batchItemFailures.push({ itemIdentifier: record.messageId });
         continue;
@@ -74,19 +86,33 @@ export function createDispatchHandler(
       if (stagedResult.success) {
         const staged = stagedResult.data as CloudEvent<FileStagedData>;
         try {
-          await applyStaged({
+          const guard = await deps.findLiveProfile(staged.data.profileId);
+          if (guard === null) {
+            log(
+              `[dispatch] skipped petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
+          const outcome = await applyStaged({
             index: deps.index,
             changeLog: deps.changeLog,
             changeId: staged.id,
             data: staged.data,
+            guard,
             ...(deps.ttlSeconds === undefined ? {} : { ttlSeconds: deps.ttlSeconds }),
           });
+          if (outcome.status === "profile-deleted") {
+            log(
+              `[dispatch] skipped petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
           log(
             `[dispatch] applied petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId} changeType=${staged.data.changeType}`,
           );
         } catch (error) {
           log(
-            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId} changeType=${staged.data.changeType}): ${String(error)}`,
+            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.staged profileId=${staged.data.profileId} itemId=${staged.data.itemId} changeType=${staged.data.changeType}): ${errorLabel(error)}`,
           );
           batchItemFailures.push({ itemIdentifier: record.messageId });
         }
@@ -97,19 +123,33 @@ export function createDispatchHandler(
       if (deletedResult.success) {
         const deleted = deletedResult.data as CloudEvent<FileDeletedData>;
         try {
-          await applyDeleted({
+          const guard = await deps.findLiveProfile(deleted.data.profileId);
+          if (guard === null) {
+            log(
+              `[dispatch] skipped petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
+          const outcome = await applyDeleted({
             index: deps.index,
             objectStore: deps.objectStore,
             changeLog: deps.changeLog,
             changeId: deleted.id,
             data: deleted.data,
+            guard,
           });
+          if (outcome.status === "profile-deleted") {
+            log(
+              `[dispatch] skipped petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId}: profile is deleted`,
+            );
+            continue;
+          }
           log(
             `[dispatch] applied petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId} changeType=${deleted.data.changeType}`,
           );
         } catch (error) {
           log(
-            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId} changeType=${deleted.data.changeType}): ${String(error)}`,
+            `[dispatch] failed to apply messageId=${record.messageId} (petroglyph.file.deleted profileId=${deleted.data.profileId} itemId=${deleted.data.itemId} changeType=${deleted.data.changeType}): ${errorLabel(error)}`,
           );
           batchItemFailures.push({ itemIdentifier: record.messageId });
         }

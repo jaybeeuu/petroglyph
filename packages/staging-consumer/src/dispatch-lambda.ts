@@ -7,6 +7,7 @@ import {
   S3StagedObjectStore,
 } from "@petroglyph/staging-contracts";
 import { createDispatchHandler, type DispatchDependencies } from "./dispatch.js";
+import { LiveProfileLookup } from "./profile-lookup-ddb.js";
 
 let cachedDocClient: DynamoDBDocumentClient | undefined;
 
@@ -34,19 +35,25 @@ function stagedRetentionSeconds(): number | undefined {
 
 function createDependencies(): DispatchDependencies {
   const ttlSeconds = stagedRetentionSeconds();
+  const client = docClient();
+  const liveProfileLookup = new LiveProfileLookup({
+    client,
+    tableName: requiredEnv("SYNC_PROFILES_TABLE"),
+  });
   return {
     index: new DynamoDBStagedIndexStore({
-      client: docClient(),
+      client,
       tableName: requiredEnv("FILE_RECORDS_TABLE"),
     }),
     changeLog: new DynamoDBStagedChangeLog({
-      client: docClient(),
+      client,
       tableName: requiredEnv("STAGED_CHANGES_TABLE"),
     }),
     objectStore: new S3StagedObjectStore({
       bucket: requiredEnv("STAGED_PDFS_BUCKET"),
       region: process.env["AWS_REGION"] ?? "eu-west-2",
     }),
+    findLiveProfile: (profileId) => liveProfileLookup.find(profileId),
     ...(ttlSeconds === undefined ? {} : { ttlSeconds }),
   };
 }

@@ -1,6 +1,10 @@
 import { consoleLogger, type Logger } from "@petroglyph/core";
-import type { EventLogWriter } from "@petroglyph/events";
-import { detectType, type StagedObjectStore } from "@petroglyph/staging-contracts";
+import type { EventLogWriteResult, EventLogWriter } from "@petroglyph/events";
+import {
+  detectType,
+  type LiveProfileGuard,
+  type StagedObjectStore,
+} from "@petroglyph/staging-contracts";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
 import { fetchItemContent } from "./fetch.js";
@@ -14,7 +18,8 @@ export type ProcessChangeOutcome =
   | "skipped"
   | "gate-rejected"
   | "deleted"
-  | "fetch-404";
+  | "fetch-404"
+  | "profile-deleted";
 
 export interface ProcessChangeDeps {
   graph: GraphClient;
@@ -22,7 +27,41 @@ export interface ProcessChangeDeps {
   eventLog: EventLogWriter;
   /** CE id — reused on redelivery so the event log dedupes source+id. */
   emissionId: string;
+  /** When present, every write commits only while the profile row is still live. */
+  guard?: LiveProfileGuard;
+  /**
+   * Liveness precheck of the profile row, used to skip landing an object after
+   * deletion. The transactional condition check on the event-log write remains
+   * authoritative.
+   */
+  isProfileLive?: (guard: LiveProfileGuard) => Promise<boolean>;
   log?: Logger;
+}
+
+/** True when no guard is configured or the guarded profile row is still live. */
+async function profileIsLive(deps: ProcessChangeDeps): Promise<boolean> {
+  if (deps.guard === undefined || deps.isProfileLive === undefined) {
+    return true;
+  }
+  return deps.isProfileLive(deps.guard);
+}
+
+/**
+ * Best-effort cleanup of an object landed for an event that never committed.
+ * A failed delete is logged and does not mask the emit failure the caller must
+ * retry.
+ */
+async function discardLandedObject(
+  store: StagedObjectStore,
+  s3Key: string,
+  log: Logger,
+): Promise<void> {
+  try {
+    await store.delete(s3Key);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    log.error(`[land] failed to delete landed object ${s3Key}: ${reason}`);
+  }
 }
 
 /**
@@ -36,9 +75,11 @@ export interface ProcessChangeDeps {
  *   only when the adapter genuinely knew one (a folder whose parent path and
  *   name both survived on the wire). No staging key is derived: the adapter
  *   does not own the key, and Unit 2 deletes the object named by its own
- *   record. The adapter NEVER deletes S3 objects — Unit 2 acts on the event.
+ *   record. The adapter never deletes S3 objects for a delete event — Unit 2
+ *   acts on the event.
  * - put THEN emit: a crash between leaves an orphan object (invisible
- *   garbage) — beats an event referencing an absent object.
+ *   garbage) — beats an event referencing an absent object. A failed emit
+ *   deletes the landed object, so only a crash leaves one.
  * - A suppressed emit (the event log already holds source+id) returns
  *   "deduped": the write did not happen, so callers must not count it as
  *   landed/deleted.
@@ -55,10 +96,17 @@ export async function processChange(
   const log = deps.log ?? consoleLogger;
 
   if (change.kind === "deleted") {
+    if (!(await profileIsLive(deps))) {
+      return "profile-deleted";
+    }
     const written = await emitFileDeleted(deps.eventLog, {
       change,
       emissionId: deps.emissionId,
+      ...(deps.guard === undefined ? {} : { guard: deps.guard }),
     });
+    if (written === "condition-failed") {
+      return "profile-deleted";
+    }
     return written ? "deleted" : "deduped";
   }
 
@@ -93,12 +141,26 @@ export async function processChange(
     return "gate-rejected";
   }
 
+  if (!(await profileIsLive(deps))) {
+    return "profile-deleted";
+  }
   const { s3Key } = await landBytes(deps.store, { ...change, name }, fetched.bytes, detected);
-  const written = await emitFileStaged(deps.eventLog, {
-    change: { ...change, name },
-    s3Key,
-    mimeType: detected,
-    emissionId: deps.emissionId,
-  });
+  let written: EventLogWriteResult;
+  try {
+    written = await emitFileStaged(deps.eventLog, {
+      change: { ...change, name },
+      s3Key,
+      mimeType: detected,
+      emissionId: deps.emissionId,
+      ...(deps.guard === undefined ? {} : { guard: deps.guard }),
+    });
+  } catch (error) {
+    await discardLandedObject(deps.store, s3Key, log);
+    throw error;
+  }
+  if (written === "condition-failed") {
+    await discardLandedObject(deps.store, s3Key, log);
+    return "profile-deleted";
+  }
   return written ? "landed" : "deduped";
 }

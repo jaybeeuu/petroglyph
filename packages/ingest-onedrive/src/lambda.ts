@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
@@ -6,6 +7,7 @@ import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import {
   consoleLogger,
   DynamoDBTokenStore,
+  getProfile,
   listProfiles,
   OAuthTokenResolver,
   type Logger,
@@ -18,8 +20,8 @@ import {
   type DeltaTrigger,
 } from "@petroglyph/contracts";
 import { OAuthTokenClient } from "./tokens/token-client.js";
-import { MicrosoftGraphClient } from "./tokens/graph-client.js";
-import { DynamoDBDeltaStateStore } from "./delta/delta-state-store-ddb.js";
+import { isAllowedGraphLink, MicrosoftGraphClient } from "./tokens/graph-client.js";
+import { DynamoDBDeltaCursorStore } from "./delta/delta-cursor-store-ddb.js";
 import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
 
 /**
@@ -31,26 +33,38 @@ import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
  * unparseable trigger is poison — logged loudly, never retried.
  */
 export function createAdapterHandler(deps: {
-  runDelta: (connection: { userId: string; provider: string }) => Promise<DeltaSyncResult>;
+  runDelta: (trigger: DeltaTrigger) => Promise<DeltaSyncResult>;
   log?: Logger;
+  graphBaseUrl?: string;
 }): (event: SQSEvent) => Promise<SQSBatchResponse> {
   const log = deps.log ?? consoleLogger;
   return async (event) => {
+    const graphBaseUrl = deps.graphBaseUrl ?? env("GRAPH_BASE_URL", DEFAULT_GRAPH_BASE_URL);
     const batchItemFailures: SQSBatchResponse["batchItemFailures"] = [];
     for (const message of event.Records) {
       let body: unknown;
       try {
         body = JSON.parse(message.body);
       } catch {
-        log.error(
-          `[adapter] invalid delta trigger (${message.body.slice(0, 120)}...): invalid JSON`,
-        );
+        log.error(`[adapter] invalid delta trigger messageId=${message.messageId}: invalid JSON`);
         continue;
       }
       const parsed = deltaTriggerSchema.safeParse(body);
       if (!parsed.success) {
+        const issues = parsed.error.issues
+          .map((issue) => `${issue.path.map(String).join(".") || "(root)"}:${issue.code}`)
+          .join(", ");
+        log.error(`[adapter] invalid delta trigger messageId=${message.messageId}: ${issues}`);
+        continue;
+      }
+      if (
+        parsed.data.resumeLink !== undefined &&
+        !isAllowedGraphLink(graphBaseUrl, parsed.data.resumeLink)
+      ) {
+        // A resume link outside the configured Graph origin is a poison bell:
+        // log the message id and a fixed reason, never the link or its token.
         log.error(
-          `[adapter] invalid delta trigger (${message.body.slice(0, 120)}...): ${parsed.error.message}`,
+          `[adapter] invalid delta trigger messageId=${message.messageId}: resumeLink is outside the configured Graph origin`,
         );
         continue;
       }
@@ -61,12 +75,20 @@ export function createAdapterHandler(deps: {
           batchItemFailures.push({ itemIdentifier: message.messageId });
         }
       } catch (error) {
-        log.error(`[adapter] delta run failed: ${String(error)}`);
+        log.error(`[adapter] delta run failed: ${errorLabel(error)}`);
         batchItemFailures.push({ itemIdentifier: message.messageId });
       }
     }
     return { batchItemFailures };
   };
+}
+
+/**
+ * The error's name only: a fetch or URL error's message can echo a raw resume
+ * link carrying a Graph delta token, so never log its message or stack.
+ */
+function errorLabel(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown error";
 }
 
 /**
@@ -154,14 +176,20 @@ function requiredEnv(name: string): string {
   return value;
 }
 
+const DEFAULT_GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0";
 const DEFAULT_DRIVE_ROOT_DELTA_URL =
   "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id,name,eTag,parentReference,file,folder,deleted";
 
 export function buildDeltaRunner(
   deps: { log?: Logger } = {},
-): (connection: { userId: string; provider: string }) => Promise<DeltaSyncResult> {
+): (trigger: DeltaTrigger) => Promise<DeltaSyncResult> {
   const log = deps.log ?? consoleLogger;
-  return async (connection) => {
+  return async (trigger) => {
+    const graphBaseUrl = env("GRAPH_BASE_URL", DEFAULT_GRAPH_BASE_URL);
+    if (trigger.resumeLink !== undefined && !isAllowedGraphLink(graphBaseUrl, trigger.resumeLink)) {
+      throw new Error("resumeLink is outside the configured Graph origin");
+    }
+    const connection = { userId: trigger.userId, provider: trigger.provider };
     const [clientId, clientSecret] = await Promise.all([
       readSsmParameter(
         env("ONEDRIVE_CLIENT_ID_SSM_PATH", "/petroglyph/production/onedrive/client-id"),
@@ -182,15 +210,25 @@ export function buildDeltaRunner(
       requestTokens: (refreshToken) => tokenClient.requestTokens(refreshToken),
     });
 
-    const profiles = (
-      await listProfiles(docClient(), requiredEnv("SYNC_PROFILES_TABLE"), connection.userId)
-    )
+    const syncProfilesTable = requiredEnv("SYNC_PROFILES_TABLE");
+    const profiles = (await listProfiles(docClient(), syncProfilesTable, connection.userId))
       .filter((profile) => profile.enabled && profile.active)
-      .map((profile) => ({ profileId: profile.profileId, rootPath: profile.sourceFolderPath }));
+      .filter(
+        (profile) => trigger.profileId === undefined || profile.profileId === trigger.profileId,
+      )
+      .map((profile) => ({
+        profileId: profile.profileId,
+        rootPath: profile.sourceFolderPath,
+        guard: {
+          tableName: syncProfilesTable,
+          userId: connection.userId,
+          profileId: profile.profileId,
+        },
+      }));
 
     return runDeltaSync({
       client: new MicrosoftGraphClient({
-        baseUrl: env("GRAPH_BASE_URL", "https://graph.microsoft.com/v1.0"),
+        baseUrl: graphBaseUrl,
         resolveAccessToken: (options) =>
           resolver.resolveAccessToken(connection.userId, connection.provider, options),
       }),
@@ -202,14 +240,24 @@ export function buildDeltaRunner(
         client: docClient(),
         tableName: requiredEnv("EVENT_LOG_TABLE"),
       }),
-      deltaStateStore: new DynamoDBDeltaStateStore({
+      deltaCursorStore: new DynamoDBDeltaCursorStore({
         client: docClient(),
-        tableName: requiredEnv("DELTA_TOKENS_TABLE"),
+        tableName: requiredEnv("DELTA_CURSOR_TABLE"),
       }),
       connection,
       profiles,
+      isProfileLive: async (guard) => {
+        const profile = await getProfile(
+          docClient(),
+          guard.tableName,
+          guard.userId,
+          guard.profileId,
+        );
+        return profile !== null && profile.deletedAt === undefined;
+      },
       initialUrl: env("GRAPH_DRIVE_ROOT_DELTA_URL", DEFAULT_DRIVE_ROOT_DELTA_URL),
       log,
+      ...(trigger.resumeLink === undefined ? {} : { resumeLink: trigger.resumeLink }),
       requestContinuation: async (continuation) => {
         await sqsClient().send(
           new SendMessageCommand(
@@ -218,11 +266,20 @@ export function buildDeltaRunner(
               bell: {
                 userId: continuation.connection.userId,
                 provider: continuation.connection.provider,
+                profileId: continuation.profileId,
+                ...(continuation.resumeLink === undefined
+                  ? {}
+                  : { resumeLink: continuation.resumeLink }),
               } satisfies DeltaTrigger,
-              // The resume link is the identity of one continuation: one per page
-              // boundary, so two sends of the same point collapse into one walk
-              // while two different points do not.
-              dedupeIdentity: continuation.resumeLink,
+              // A deferred continuation keeps the existing profileId:resumeLink
+              // identity, so two sends of the same resume point collapse into
+              // one bell. A not-yet-walked profile has no resume link yet, so
+              // each hand-off is distinct rather than collapsing inside SQS's
+              // five-minute window and losing a later change.
+              dedupeIdentity:
+                continuation.resumeLink === undefined
+                  ? `${continuation.profileId}:pending:${randomUUID()}`
+                  : `${continuation.profileId}:${continuation.resumeLink}`,
             }),
           ),
         );

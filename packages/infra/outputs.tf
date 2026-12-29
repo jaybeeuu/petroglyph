@@ -63,11 +63,6 @@ output "event_log_stream_arn" {
   value       = aws_dynamodb_table.event_log.stream_arn
 }
 
-output "files_feed_url" {
-  description = "The /files delivery surface URL"
-  value       = "${aws_apigatewayv2_api.petroglyph_api.api_endpoint}/files"
-}
-
 output "graph_stub_function_url" {
   description = "Invoke URL of the QA Graph stub Lambda function URL (empty when the stub is not deployed)"
   value       = local.graph_stub_base_url
@@ -88,7 +83,7 @@ output "token_vaults_table_name" {
   value       = aws_dynamodb_table.token_vaults.name
 }
 
-output "delta_states_table_name" {
-  description = "Name of the delta-state table the smoke resets before triggering"
-  value       = aws_dynamodb_table.delta_states.name
+output "delta_cursor_table_name" {
+  description = "Name of the delta-cursor table the smoke resets before triggering"
+  value       = aws_dynamodb_table.delta_tokens.name
 }
