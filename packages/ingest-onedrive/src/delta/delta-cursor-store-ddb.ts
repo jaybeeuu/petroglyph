@@ -1,6 +1,7 @@
 import { GetCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { isConditionalCheckFailure } from "@petroglyph/core";
 import {
+  CONDITIONAL_CHECK_FAILED,
   LIVE_PROFILE_CONDITION,
   transactionCancellationCode,
   type LiveProfileGuard,
@@ -86,7 +87,7 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
         }),
       );
     } catch (error) {
-      if (transactionCancellationCode(error, 0) === "ConditionalCheckFailed") {
+      if (transactionCancellationCode(error, 0) === CONDITIONAL_CHECK_FAILED) {
         return;
       }
       throw error;
