@@ -505,7 +505,7 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
         Sid      = "S3DeleteStagedObjects"
         Effect   = "Allow"
         Action   = "s3:DeleteObject"
-        Resource = "${local.staged_bucket_arn}/*"
+        Resource = "${local.staged_bucket_arn}/staging/*"
       },
       {
         Sid    = "CloudWatchLogsWrite"
@@ -727,7 +727,7 @@ resource "aws_iam_role_policy" "petroglyph_adapter_onedrive_policy" {
           "s3:PutObject",
           "s3:DeleteObject",
         ]
-        Resource = "${local.staged_bucket_arn}/*"
+        Resource = "${local.staged_bucket_arn}/staging/*"
       },
       {
         Sid    = "SQSReadDeltaTriggerQueue"
