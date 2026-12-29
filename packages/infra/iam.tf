@@ -65,25 +65,10 @@ resource "aws_iam_role_policy" "petroglyph_api_policy" {
         ]
       },
       {
-        Sid    = "S3Read"
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject",
-          "s3:ListBucket",
-        ]
-        Resource = [
-          local.staged_bucket_arn,
-          "${local.staged_bucket_arn}/*",
-        ]
-      },
-      {
-        Sid    = "SQSSendMessages"
-        Effect = "Allow"
-        Action = "sqs:SendMessage"
-        Resource = [
-          aws_sqs_queue.ingest.arn,
-          aws_sqs_queue.delta_trigger.arn,
-        ]
+        Sid      = "SQSSendDeltaTrigger"
+        Effect   = "Allow"
+        Action   = "sqs:SendMessage"
+        Resource = aws_sqs_queue.delta_trigger.arn
       },
       {
         Sid    = "SSMGetParameter"
