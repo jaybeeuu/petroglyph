@@ -1,13 +1,12 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 import {
   buildStuckPurgeMetricDocument,
   createStuckPurgeAlarmHandler,
-  profilePurgeStateSchema,
-  type ProfilePurgeState,
   type StuckPurgeAlarmHandlerDeps,
 } from "./stuck-purge-alarm.js";
+import { DynamoDBStuckProfileScanner } from "./stuck-profile-scanner-ddb.js";
 
 const configSchema = z.object({
   SYNC_PROFILES_TABLE: z.string().min(1),
@@ -22,53 +21,6 @@ export function parseStuckPurgeAlarmConfig(env: NodeJS.ProcessEnv): StuckPurgeAl
     SYNC_PROFILES_TABLE: env["SYNC_PROFILES_TABLE"],
     ENVIRONMENT: env["ENVIRONMENT"],
   });
-}
-
-/**
- * Reads every soft-deleted profile with no `purgedAt` from `sync_profiles`.
- *
- * The table has no index on `deletedAt`, so this is a full scan: the server
- * filters the rows after reading them, and the hourly cost grows with the number
- * of profile rows. The scan is eventually consistent, so a row written moments
- * before a sweep can wait until the next one; the alarm is hourly, so that lag
- * is acceptable. If the table grows large, a sparse GSI over unpurged deletions
- * is the replacement.
- */
-export class DynamoDBStuckProfileScanner {
-  readonly #client: DynamoDBDocumentClient;
-  readonly #tableName: string;
-
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
-    this.#client = options.client;
-    this.#tableName = options.tableName;
-  }
-
-  async scanPurgeCandidates(): Promise<ProfilePurgeState[]> {
-    const candidates: ProfilePurgeState[] = [];
-    let exclusiveStartKey: { [key: string]: unknown } | undefined;
-
-    do {
-      const result = await this.#client.send(
-        new ScanCommand({
-          TableName: this.#tableName,
-          FilterExpression: "attribute_exists(#deletedAt) AND attribute_not_exists(#purgedAt)",
-          ProjectionExpression: "#profileId, #deletedAt, #purgedAt",
-          ExpressionAttributeNames: {
-            "#profileId": "profileId",
-            "#deletedAt": "deletedAt",
-            "#purgedAt": "purgedAt",
-          },
-          ...(exclusiveStartKey === undefined ? {} : { ExclusiveStartKey: exclusiveStartKey }),
-        }),
-      );
-      for (const item of result.Items ?? []) {
-        candidates.push(profilePurgeStateSchema.parse(item));
-      }
-      exclusiveStartKey = result.LastEvaluatedKey;
-    } while (exclusiveStartKey !== undefined);
-
-    return candidates;
-  }
 }
 
 let cachedDocClient: DynamoDBDocumentClient | undefined;

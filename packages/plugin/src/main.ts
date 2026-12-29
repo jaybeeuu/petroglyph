@@ -1007,6 +1007,7 @@ export class PetroglyphPlugin extends Plugin {
     await this.loadProfiles();
     if (this.resolveProfileId() !== undefined && !this.loadedNoProfiles()) {
       this.startSyncPolling();
+      this.refreshSettingsUi();
       return;
     }
     await this.savePluginData();

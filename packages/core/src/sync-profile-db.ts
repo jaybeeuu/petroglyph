@@ -1,7 +1,17 @@
-import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  ScanCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { syncProfileSchema } from "./sync-profile.js";
-import type { SyncProfile } from "./sync-profile.js";
+import {
+  profileLivenessRowSchema,
+  profilePurgeStateSchema,
+  syncProfileSchema,
+} from "./sync-profile.js";
+import type { ProfileLivenessRow, ProfilePurgeState, SyncProfile } from "./sync-profile.js";
 
 /**
  * The sync-profiles table's `profileId` index, used to resolve a profile id
@@ -25,6 +35,22 @@ export function isConditionalCheckFailure(error: unknown): boolean {
   return error instanceof Error && error.name === "ConditionalCheckFailedException";
 }
 
+/** The narrow slice of the document client the profileId-index lookup uses. */
+export interface ProfileIndexDocumentClient {
+  send(command: QueryCommand): Promise<{
+    Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
+  }>;
+}
+
+/** The narrow slice of the document client the deleted-profile scan uses. */
+export interface ProfileScanDocumentClient {
+  send(command: ScanCommand): Promise<{
+    Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
+  }>;
+}
+
 export async function getProfile(
   client: DynamoDBDocumentClient,
   tableName: string,
@@ -35,6 +61,7 @@ export async function getProfile(
     new GetCommand({
       TableName: tableName,
       Key: { userId, profileId },
+      ConsistentRead: true,
     }),
   );
 
@@ -79,6 +106,81 @@ export async function listProfiles(
   } while (lastEvaluatedKey !== undefined);
 
   return items.map((item) => syncProfileSchema.parse(item));
+}
+
+/**
+ * Reads every profile row carrying `profileId` through the `profileId` index,
+ * following `LastEvaluatedKey` until the profile's rows are exhausted. The
+ * table's key is `(userId, profileId)` and a staged event carries only
+ * `profileId`, so this is the lookup that resolves the owner. Each row is
+ * validated at the edge.
+ */
+export async function queryProfilesByProfileId(
+  client: ProfileIndexDocumentClient,
+  tableName: string,
+  profileId: string,
+): Promise<ProfileLivenessRow[]> {
+  const rows: ProfileLivenessRow[] = [];
+  let exclusiveStartKey: { [key: string]: unknown } | undefined;
+
+  do {
+    const result = await client.send(
+      new QueryCommand({
+        TableName: tableName,
+        IndexName: SYNC_PROFILE_ID_INDEX_NAME,
+        KeyConditionExpression: "profileId = :profileId",
+        ProjectionExpression: "userId, profileId, deletedAt",
+        ExpressionAttributeValues: { ":profileId": profileId },
+        ...(exclusiveStartKey === undefined ? {} : { ExclusiveStartKey: exclusiveStartKey }),
+      }),
+    );
+
+    for (const item of result.Items ?? []) {
+      rows.push(profileLivenessRowSchema.parse(item));
+    }
+
+    exclusiveStartKey = result.LastEvaluatedKey;
+  } while (exclusiveStartKey !== undefined);
+
+  return rows;
+}
+
+/**
+ * Reads every soft-deleted profile with no `purgedAt` from the profiles table.
+ * The table has no index on `deletedAt`, so this is a full scan. The scan is
+ * eventually consistent and follows `LastEvaluatedKey` until it is exhausted.
+ * Each row is validated at the edge.
+ */
+export async function scanDeletedUnpurgedProfiles(
+  client: ProfileScanDocumentClient,
+  tableName: string,
+): Promise<ProfilePurgeState[]> {
+  const profiles: ProfilePurgeState[] = [];
+  let exclusiveStartKey: { [key: string]: unknown } | undefined;
+
+  do {
+    const result = await client.send(
+      new ScanCommand({
+        TableName: tableName,
+        FilterExpression: "attribute_exists(#deletedAt) AND attribute_not_exists(#purgedAt)",
+        ProjectionExpression: "#profileId, #deletedAt, #purgedAt",
+        ExpressionAttributeNames: {
+          "#profileId": "profileId",
+          "#deletedAt": "deletedAt",
+          "#purgedAt": "purgedAt",
+        },
+        ...(exclusiveStartKey === undefined ? {} : { ExclusiveStartKey: exclusiveStartKey }),
+      }),
+    );
+
+    for (const item of result.Items ?? []) {
+      profiles.push(profilePurgeStateSchema.parse(item));
+    }
+
+    exclusiveStartKey = result.LastEvaluatedKey;
+  } while (exclusiveStartKey !== undefined);
+
+  return profiles;
 }
 
 /**

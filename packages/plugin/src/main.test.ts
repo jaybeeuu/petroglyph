@@ -2024,6 +2024,7 @@ describe("feed sync", () => {
 
     plugin.startSyncPolling();
     await plugin.pollStatus();
+    const refreshSettingsUiSpy = vi.spyOn(plugin, "refreshSettingsUi").mockImplementation(() => {});
     await plugin.performSync();
     await plugin.performSync();
 
@@ -2034,6 +2035,7 @@ describe("feed sync", () => {
     expect(feedRequests[1]).toContain("/profiles/profile-2/files");
     expect(clearIntervalMock).toHaveBeenCalledWith(101);
     expect(setIntervalMock).toHaveBeenCalledTimes(2);
+    expect(refreshSettingsUiSpy).toHaveBeenCalledOnce();
   });
 
   it("writes each feed file into the vault under its relative path", async () => {
