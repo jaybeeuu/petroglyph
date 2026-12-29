@@ -154,7 +154,8 @@ The stream mapping's retry cap is 1000, high enough for a profile larger than th
 object budget to converge: a profile of 400 objects completes in four deliveries, and a large
 change-log or event-log partition takes one delivery per 100 rows plus the staged-storage passes.
 The mapping starts at `TRIM_HORIZON`; a record that still fails exhausts the retry limit and lands
-on the `petroglyph-profile-purge-dlq-${workspace}` SQS queue.
+on the `petroglyph-profile-purge-dlq-${workspace}` SQS queue. Wave-2 `petroglyph-n20i.23` replaces
+this 1000-retry stream handoff with an SQS handoff.
 
 A 24-hour stream retention bound is a **latency** bound, not a loss bound for a profile deleted while
 the janitor is healthy. A record that ages out mid-purge leaves rows behind, and no scheduler on
@@ -187,8 +188,10 @@ the grant.
 `sync_profiles` for rows with `deletedAt` present and `purgedAt` absent, counts the rows whose
 `deletedAt` is older than one hour, and publishes that count as the `StuckPurgeProfiles` metric in
 the `Petroglyph/ProfilePurge` namespace with an `Environment` dimension. The
-`petroglyph-stuck-purge-${workspace}` alarm fires when the count is at least one. The metric is
-emitted through Lambda's Embedded Metric Format logs, so the alarm role needs only
+`petroglyph-stuck-purge-${workspace}` alarm enters the ALARM state when the count is at least one.
+The alarm has no `alarm_actions`, and `packages/infra` defines no `aws_sns_topic`; the metric-only
+alarm is a recorded accepted risk and notifies nobody by accepted decision. The metric is emitted
+through Lambda's Embedded Metric Format logs, so the alarm role needs only
 `dynamodb:Scan` on `sync_profiles` and its log-group grants.
 
 The check is a full-table scan because the table has no index on `deletedAt`; the server filters

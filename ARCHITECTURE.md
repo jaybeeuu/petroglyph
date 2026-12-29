@@ -161,15 +161,15 @@ The staging data path speaks **CloudEvents 1.0.2** (structured JSON mode). `pack
 #### Observability
 
 - **CloudWatch Logs** on all Lambda functions.
-- **DLQ depth is a metric, not an alert.** Every dead-letter queue publishes `ApproximateNumberOfMessagesVisible` under the `AWS/SQS` namespace, dimensioned by `QueueName`. Nothing watches it: `packages/infra` defines no `aws_cloudwatch_metric_alarm` and no `aws_sns_topic`, so no alarm fires, no action runs, and there is no email. A poison message waits in the DLQ silently until someone reads the metric — see [Checking for stuck messages](docs/ops.md#checking-for-stuck-messages).
+- **DLQ depth is a metric, not an alert.** Every dead-letter queue publishes `ApproximateNumberOfMessagesVisible` under the `AWS/SQS` namespace, dimensioned by `QueueName`. No DLQ alarm watches it. `packages/infra` defines one `aws_cloudwatch_metric_alarm` — the hourly stuck-purge alarm — which is metric-only by accepted decision: it has no `alarm_actions`, `packages/infra` defines no `aws_sns_topic`, and no alarm fires an action, so there is no email. This is a recorded accepted risk; wave-2 `petroglyph-n20i.23` replaces the 1000-retry stream handoff with an SQS handoff. A poison message waits in the DLQ silently until someone reads the metric — see [Checking for stuck messages](docs/ops.md#checking-for-stuck-messages).
 
-**Re-adding the alert** takes three resources and ~$0.10/alarm/month:
+**The re-enable path for notifications** (not taken; the metric-only alarm is the accepted risk) takes three resources and ~$0.10/alarm/month:
 
 1. `aws_sns_topic` — the notification target.
 2. `aws_sns_topic_subscription` with `protocol = "email"` — the human who receives it. AWS emails a confirmation link to that address, and nothing is delivered until it is clicked.
-3. One `aws_cloudwatch_metric_alarm` per DLQ — `ApproximateNumberOfMessagesVisible`, dimensioned by `QueueName`, with threshold `0` so any message in the queue alarms — and `alarm_actions = [aws_sns_topic.<name>.arn]`.
+3. `alarm_actions = [aws_sns_topic.<name>.arn]` on the existing stuck-purge alarm, or on one `aws_cloudwatch_metric_alarm` per DLQ — `ApproximateNumberOfMessagesVisible`, dimensioned by `QueueName`, with threshold `0` so any message in the queue alarms.
 
-The action is the part that carries the signal: an alarm without `alarm_actions` costs the same and notifies nobody, which is why the previous four were deleted. No IAM change goes with the re-add: `bootstrap.sh` keeps the alarm actions for exactly this (see [Guardrails](docs/ops.md#guardrails)).
+The action is the part that carries the signal: an alarm without `alarm_actions` costs the same and notifies nobody, which is why the previous four DLQ alarms were deleted and why the stuck-purge alarm stays metric-only by accepted decision. `bootstrap.sh` keeps the CloudWatch alarm permissions for the Terraform side (see [Guardrails](docs/ops.md#guardrails)).
 
 #### Infrastructure as Code
 
@@ -321,7 +321,7 @@ Almost everything here is free at rest. **SQS is not.** A Lambda SQS event sourc
 | S3                     | $0            | Per GB stored + requests                                                                                                              |
 | SSM Parameter Store    | $0            | Standard tier is free                                                                                                                 |
 
-**Bills while idle:** SQS requests from the four production SQS event source mappings, 723,946/month measured (72.4% of the free tier). No standing charge is left in the stack: the four DLQ metric alarms that added ~$0.40/month were deleted, and nothing replaced them ([Observability](#observability)). CloudWatch Logs bills on bytes ingested and stored, which is a separate decision from this model.
+**Bills while idle:** SQS requests from the four production SQS event source mappings, 723,946/month measured (72.4% of the free tier). The four DLQ metric alarms that added ~$0.40/month were deleted; one metric alarm remains — the hourly stuck-purge alarm, about $0.10/month — with no `alarm_actions`, so it notifies nobody by accepted decision ([Observability](#observability)). CloudWatch Logs bills on bytes ingested and stored, which is a separate decision from this model.
 
 **Does not bill per request while idle:** Lambda, API Gateway, SSM Parameter Store, and the two DynamoDB-stream event source mappings — stream reads consumed through a Lambda trigger are free, which is why those stay enabled while the SQS mappings are quiesced. Stored bytes are a separate axis rather than part of this split: DynamoDB on-demand bills per GB-month stored and S3 per GB-month stored plus requests, both regardless of traffic, so an object or item costs while it exists rather than while it is read. Staged PDFs expire under the lifecycle rule (`retention_days`, 90 days by default).
 

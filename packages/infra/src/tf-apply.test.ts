@@ -69,11 +69,13 @@ const DEPLOYED_FUNCTIONS: LambdaFunctionFixture[] = [
   { name: "petroglyph_api", artifact: "lambda-aaaa.zip" },
   { name: "petroglyph_ingest_onedrive", artifact: "ingest-onedrive-bbbb.zip", counted: true },
   { name: "petroglyph_adapter_onedrive", artifact: "ingest-onedrive-bbbb.zip", counted: true },
+  { name: "petroglyph_adapter_catch_up", artifact: "ingest-onedrive-bbbb.zip", counted: true },
   { name: "petroglyph_processor", artifact: "processor-cccc.zip", counted: true },
   { name: "petroglyph_sync_worker", artifact: "sync-worker-dddd.zip", counted: true },
   { name: "petroglyph_sync_relay", artifact: "sync-relay-eeee.zip", counted: true },
   { name: "petroglyph_staging_forwarder", artifact: "forwarder-ffff.zip", counted: true },
   { name: "petroglyph_staging_dispatch", artifact: "forwarder-ffff.zip", counted: true },
+  { name: "petroglyph_profile_purge", artifact: "forwarder-ffff.zip", counted: true },
   { name: "petroglyph_stuck_purge_alarm", artifact: "forwarder-ffff.zip", counted: true },
   { name: "petroglyph_staging_delivery", artifact: "staging-delivery-gggg.zip", counted: true },
   { name: "petroglyph_graph_stub", artifact: "graph-stub-hhhh.zip", counted: true },
@@ -199,6 +201,23 @@ describe("tf-apply.sh", () => {
       staging_delivery_zip_s3_key: "staging-delivery-gggg.zip",
       graph_stub_zip_s3_bucket: "petroglyph-lambda-artifacts-123456789012",
       graph_stub_zip_s3_key: "graph-stub-hhhh.zip",
+    });
+  });
+
+  it("resolves the shared forwarder artifact when the profile-purge function is deployed", () => {
+    const result = runTfApply({
+      state: createTerraformState([
+        { name: "petroglyph_api", artifact: "lambda-aaaa.zip" },
+        { name: "petroglyph_profile_purge", artifact: "forwarder-ffff.zip", counted: true },
+      ]),
+    });
+
+    expect(result.status).toBe(0);
+    expect(appliedArtifactVars(result)).toEqual({
+      api_zip_s3_bucket: "petroglyph-lambda-artifacts-123456789012",
+      api_zip_s3_key: "lambda-aaaa.zip",
+      forwarder_zip_s3_bucket: "petroglyph-lambda-artifacts-123456789012",
+      forwarder_zip_s3_key: "forwarder-ffff.zip",
     });
   });
 
