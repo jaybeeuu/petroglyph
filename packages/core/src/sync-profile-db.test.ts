@@ -67,6 +67,7 @@ describe("getProfile", () => {
     expect(call[0].input).toEqual({
       TableName: TABLE_NAME,
       Key: { userId: "user-1", profileId: "prof-1" },
+      ConsistentRead: true,
     });
   });
 });

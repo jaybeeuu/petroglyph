@@ -1,7 +1,12 @@
 export { consoleLogger } from "./log.js";
 export type { Logger } from "./log.js";
-export { syncProfileSchema, isDeletedProfile } from "./sync-profile.js";
-export type { SyncProfile } from "./sync-profile.js";
+export {
+  syncProfileSchema,
+  profileLivenessRowSchema,
+  profilePurgeStateSchema,
+  isDeletedProfile,
+} from "./sync-profile.js";
+export type { SyncProfile, ProfileLivenessRow, ProfilePurgeState } from "./sync-profile.js";
 export {
   isValidSourceFolderPath,
   normalizeSourceFolderPath,
@@ -11,6 +16,8 @@ export { defaultProfileIdForUser } from "./default-profile.js";
 export {
   getProfile,
   listProfiles,
+  queryProfilesByProfileId,
+  scanDeletedUnpurgedProfiles,
   putProfile,
   updateProfile,
   softDeleteProfile,
@@ -21,6 +28,8 @@ export {
 export type {
   ProfileAttributeValue,
   ProfileChanges,
+  ProfileIndexDocumentClient,
+  ProfileScanDocumentClient,
   ProfileSoftDelete,
   ProfilePurgeCompletion,
 } from "./sync-profile-db.js";

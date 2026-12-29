@@ -26,6 +26,24 @@ export const syncProfileSchema = z.object({
 
 export type SyncProfile = z.infer<typeof syncProfileSchema>;
 
+/** The projected profile fields a liveness lookup needs. */
+export const profileLivenessRowSchema = z.object({
+  userId: z.string().min(1),
+  profileId: z.string().min(1),
+  deletedAt: z.string().min(1).optional(),
+});
+
+export type ProfileLivenessRow = z.infer<typeof profileLivenessRowSchema>;
+
+/** The projected profile fields the stuck-purge check reads. */
+export const profilePurgeStateSchema = z.object({
+  profileId: z.string().min(1),
+  deletedAt: z.iso.datetime().optional(),
+  purgedAt: z.iso.datetime().optional(),
+});
+
+export type ProfilePurgeState = z.infer<typeof profilePurgeStateSchema>;
+
 /**
  * Whether the profile has been soft-deleted. A deleted profile answers `410`
  * from the moment `deletedAt` is written, so a client stops instead of reading
