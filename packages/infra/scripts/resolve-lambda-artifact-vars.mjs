@@ -65,6 +65,7 @@ const artifacts = [
       "aws_lambda_function.petroglyph_staging_forwarder",
       "aws_lambda_function.petroglyph_staging_dispatch",
       "aws_lambda_function.petroglyph_profile_purge",
+      "aws_lambda_function.petroglyph_profile_purge_worker",
       "aws_lambda_function.petroglyph_stuck_purge_alarm",
     ],
   },

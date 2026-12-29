@@ -168,15 +168,33 @@ resource "aws_cloudwatch_log_group" "lambda_staging_dispatch" {
 }
 
 # ---------------------------------------------------------------------------
-# Profile purge Lambda: sync_profiles stream → staged rows, change-log rows,
-# delta cursor, event-log rows and staged objects
+# Profile purge: sync_profiles stream handler → SQS purge queue → worker
 # A deleted profile is a soft delete (deletedAt on the row); this janitor owns
-# the cleanup of what the staging domain stores for it. Reuses the
-# staging-consumer artifact (same zip as the forwarder and dispatch).
+# the cleanup of what the staging domain stores for it. The stream handler only
+# enqueues one purge message per deletion transition, so retries for progress
+# are replaced by SQS continuation messages. The worker runs one bounded,
+# batched pass and enqueues a continuation while work remains; genuine errors
+# fail the message and the queue's redrive policy moves it to the DLQ after
+# maxReceiveCount = 3. Both functions reuse the staging-consumer artifact.
 # ---------------------------------------------------------------------------
 
 resource "aws_sqs_queue" "profile_purge_dlq" {
   name = "petroglyph-profile-purge-dlq-${terraform.workspace}"
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_sqs_queue" "profile_purge" {
+  name                       = "petroglyph-profile-purge-${terraform.workspace}"
+  message_retention_seconds  = 86400
+  visibility_timeout_seconds = 300
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.profile_purge_dlq.arn
+    maxReceiveCount     = 3
+  })
 
   tags = {
     environment = terraform.workspace
@@ -199,12 +217,7 @@ resource "aws_lambda_function" "petroglyph_profile_purge" {
 
   environment {
     variables = {
-      FILE_RECORDS_TABLE   = aws_dynamodb_table.staged_records.name
-      STAGED_CHANGES_TABLE = aws_dynamodb_table.staged_changes.name
-      DELTA_CURSOR_TABLE   = aws_dynamodb_table.delta_tokens.name
-      EVENT_LOG_TABLE      = aws_dynamodb_table.event_log.name
-      STAGED_PDFS_BUCKET   = aws_s3_bucket.staged_pdfs.id
-      SYNC_PROFILES_TABLE  = aws_dynamodb_table.sync_profiles.name
+      PROFILE_PURGE_QUEUE_URL = aws_sqs_queue.profile_purge.url
     }
   }
 
@@ -212,15 +225,45 @@ resource "aws_lambda_function" "petroglyph_profile_purge" {
     environment = terraform.workspace
   }
 }
+
+resource "aws_lambda_function" "petroglyph_profile_purge_worker" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  function_name = "petroglyph-profile-purge-worker-${terraform.workspace}"
+
+  s3_bucket = var.forwarder_zip_s3_bucket
+  s3_key    = var.forwarder_zip_s3_key
+
+  runtime = "nodejs24.x"
+  handler = "dist/profile-purge-worker-lambda.handler"
+
+  role    = aws_iam_role.petroglyph_profile_purge_worker_role.arn
+  timeout = 60
+
+  environment {
+    variables = {
+      FILE_RECORDS_TABLE      = aws_dynamodb_table.staged_records.name
+      STAGED_CHANGES_TABLE    = aws_dynamodb_table.staged_changes.name
+      DELTA_CURSOR_TABLE      = aws_dynamodb_table.delta_tokens.name
+      EVENT_LOG_TABLE         = aws_dynamodb_table.event_log.name
+      STAGED_PDFS_BUCKET      = aws_s3_bucket.staged_pdfs.id
+      SYNC_PROFILES_TABLE     = aws_dynamodb_table.sync_profiles.name
+      PROFILE_PURGE_QUEUE_URL = aws_sqs_queue.profile_purge.url
+    }
+  }
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
 # The filter is the deletion transition — NewImage carries deletedAt and
 # OldImage does not — so a rename, an edit or a later change to an
 # already-deleted profile never invokes the function. The handler repeats the
 # check, so it stays correct if the filter is ever removed. TRIM_HORIZON reads
-# the stream from the beginning. The retry cap is 1000, not 3, so a large
-# profile — more than 3 × PURGE_OBJECT_BUDGET objects — can hand back through
-# its many redeliveries before the DLQ catches a record that never converges; a
-# purge that hits its object budget reports a batch item failure so the stream
-# redelivers it.
+# the stream from the beginning. The handler only enqueues a purge message and
+# returns success, so progress never relies on stream retries; an enqueue
+# failure fails that record for retry.
 resource "aws_lambda_event_source_mapping" "profile_purge_profiles_stream" {
   count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
 
@@ -228,14 +271,7 @@ resource "aws_lambda_event_source_mapping" "profile_purge_profiles_stream" {
   function_name           = aws_lambda_function.petroglyph_profile_purge[0].arn
   batch_size              = 10
   starting_position       = "TRIM_HORIZON"
-  maximum_retry_attempts  = 1000
   function_response_types = ["ReportBatchItemFailures"]
-
-  destination_config {
-    on_failure {
-      destination_arn = aws_sqs_queue.profile_purge_dlq.arn
-    }
-  }
 
   filter_criteria {
     filter {
@@ -250,10 +286,33 @@ resource "aws_lambda_event_source_mapping" "profile_purge_profiles_stream" {
   }
 }
 
+# One message is one bounded purge pass; the queue's redrive policy moves a
+# message that fails three receives to the DLQ.
+resource "aws_lambda_event_source_mapping" "profile_purge_worker_queue" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  event_source_arn        = aws_sqs_queue.profile_purge.arn
+  function_name           = aws_lambda_function.petroglyph_profile_purge_worker[0].arn
+  batch_size              = 1
+  enabled                 = local.sqs_esm_enabled
+  function_response_types = ["ReportBatchItemFailures"]
+}
+
 resource "aws_cloudwatch_log_group" "lambda_profile_purge" {
   count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
 
   name              = "/aws/lambda/${aws_lambda_function.petroglyph_profile_purge[0].function_name}"
+  retention_in_days = 14
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_cloudwatch_log_group" "lambda_profile_purge_worker" {
+  count = var.forwarder_zip_s3_bucket != "" ? 1 : 0
+
+  name              = "/aws/lambda/${aws_lambda_function.petroglyph_profile_purge_worker[0].function_name}"
   retention_in_days = 14
 
   tags = {

@@ -76,6 +76,7 @@ const DEPLOYED_FUNCTIONS: LambdaFunctionFixture[] = [
   { name: "petroglyph_staging_forwarder", artifact: "forwarder-ffff.zip", counted: true },
   { name: "petroglyph_staging_dispatch", artifact: "forwarder-ffff.zip", counted: true },
   { name: "petroglyph_profile_purge", artifact: "forwarder-ffff.zip", counted: true },
+  { name: "petroglyph_profile_purge_worker", artifact: "forwarder-ffff.zip", counted: true },
   { name: "petroglyph_stuck_purge_alarm", artifact: "forwarder-ffff.zip", counted: true },
   { name: "petroglyph_staging_delivery", artifact: "staging-delivery-gggg.zip", counted: true },
   { name: "petroglyph_graph_stub", artifact: "graph-stub-hhhh.zip", counted: true },

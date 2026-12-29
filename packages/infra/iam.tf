@@ -521,10 +521,10 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
 }
 
 # ---------------------------------------------------------------------------
-# Profile purge role: sync_profiles stream read → staged rows, change log,
-# delta cursor and event log cleanup → staged object delete under the staging
-# prefix, then purgedAt. The profile domain keeps the row (soft delete); this
-# role deletes only storage the staging domain owns.
+# Profile purge roles: the stream handler enqueues one purge message per
+# deletion transition; the worker consumes the queue, deletes staged storage
+# in batches under the staging prefix, and writes purgedAt. Least privilege is
+# split across the two roles.
 # ---------------------------------------------------------------------------
 
 resource "aws_iam_role" "petroglyph_profile_purge_role" {
@@ -554,53 +554,10 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
         Resource = "${aws_dynamodb_table.sync_profiles.arn}/stream/*"
       },
       {
-        Sid    = "DynamoDBDeleteStagedRecords"
-        Effect = "Allow"
-        Action = [
-          "dynamodb:Query",
-          "dynamodb:DeleteItem",
-        ]
-        Resource = aws_dynamodb_table.staged_records.arn
-      },
-      {
-        Sid      = "DynamoDBDeleteStagedChanges"
-        Effect   = "Allow"
-        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
-        Resource = aws_dynamodb_table.staged_changes.arn
-      },
-      {
-        Sid      = "DynamoDBDeleteDeltaCursor"
-        Effect   = "Allow"
-        Action   = ["dynamodb:DeleteItem"]
-        Resource = aws_dynamodb_table.delta_tokens.arn
-      },
-      {
-        Sid      = "DynamoDBDeleteEventLog"
-        Effect   = "Allow"
-        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
-        Resource = aws_dynamodb_table.event_log.arn
-      },
-      {
-        Sid      = "DynamoDBWriteProfilePurgedAt"
-        Effect   = "Allow"
-        Action   = ["dynamodb:UpdateItem", "dynamodb:GetItem"]
-        Resource = aws_dynamodb_table.sync_profiles.arn
-      },
-      {
-        # The layout root, not the layout version: the version segment lives
-        # inside staging/, so a layout bump (v1 -> v2) does not widen or break
-        # this grant. DeleteObject is what the purge calls; the purge never
-        # lists the bucket, so there is no ListBucket grant.
-        Sid      = "S3DeleteStagedObjects"
-        Effect   = "Allow"
-        Action   = "s3:DeleteObject"
-        Resource = "${local.staged_bucket_arn}/staging/*"
-      },
-      {
-        Sid      = "SQSDeadLetterSend"
+        Sid      = "SQSSendProfilePurge"
         Effect   = "Allow"
         Action   = ["sqs:SendMessage"]
-        Resource = aws_sqs_queue.profile_purge_dlq.arn
+        Resource = aws_sqs_queue.profile_purge.arn
       },
       {
         Sid    = "CloudWatchLogsWrite"
@@ -610,6 +567,103 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
           "logs:PutLogEvents",
         ]
         Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-profile-purge-${terraform.workspace}:*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role" "petroglyph_profile_purge_worker_role" {
+  name               = "petroglyph-profile-purge-worker-${terraform.workspace}"
+  assume_role_policy = local.lambda_assume_role_policy
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_iam_role_policy" "petroglyph_profile_purge_worker_policy" {
+  name = "petroglyph-profile-purge-worker-policy"
+  role = aws_iam_role.petroglyph_profile_purge_worker_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "SQSReadProfilePurgeQueue"
+        Effect = "Allow"
+        Action = [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes",
+        ]
+        Resource = aws_sqs_queue.profile_purge.arn
+      },
+      {
+        Sid      = "SQSSendProfilePurgeContinuation"
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.profile_purge.arn
+      },
+      {
+        Sid    = "DynamoDBDeleteStagedRecords"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:BatchWriteItem",
+        ]
+        Resource = aws_dynamodb_table.staged_records.arn
+      },
+      {
+        Sid    = "DynamoDBDeleteStagedChanges"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:BatchWriteItem",
+        ]
+        Resource = aws_dynamodb_table.staged_changes.arn
+      },
+      {
+        Sid      = "DynamoDBDeleteDeltaCursor"
+        Effect   = "Allow"
+        Action   = ["dynamodb:BatchWriteItem"]
+        Resource = aws_dynamodb_table.delta_tokens.arn
+      },
+      {
+        Sid    = "DynamoDBDeleteEventLog"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:BatchWriteItem",
+        ]
+        Resource = aws_dynamodb_table.event_log.arn
+      },
+      {
+        Sid    = "DynamoDBWriteProfilePurgedAt"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:UpdateItem",
+          "dynamodb:GetItem",
+        ]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
+        # The layout root, not the layout version: the version segment lives
+        # inside staging/, so a layout bump (v1 -> v2) does not widen or break
+        # this grant. The worker calls the batched DeleteObjects API, whose IAM
+        # action is s3:DeleteObject per object; it never lists the bucket.
+        Sid      = "S3DeleteStagedObjects"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject"]
+        Resource = "${local.staged_bucket_arn}/staging/*"
+      },
+      {
+        Sid    = "CloudWatchLogsWrite"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+        ]
+        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-profile-purge-worker-${terraform.workspace}:*"
       },
     ]
   })
