@@ -17,7 +17,7 @@ export const deltaTriggerSchema = z
     userId: z.string().min(1),
     provider: z.string().min(1),
     profileId: z.string().min(1).optional(),
-    resumeLink: z.string().min(1).optional(),
+    resumeLink: z.url().optional(),
   })
   .refine((bell) => bell.resumeLink === undefined || bell.profileId !== undefined, {
     error: "profileId is required when resumeLink is present",

@@ -20,7 +20,7 @@ import {
   type DeltaTrigger,
 } from "@petroglyph/contracts";
 import { OAuthTokenClient } from "./tokens/token-client.js";
-import { MicrosoftGraphClient } from "./tokens/graph-client.js";
+import { isAllowedGraphLink, MicrosoftGraphClient } from "./tokens/graph-client.js";
 import { DynamoDBDeltaCursorStore } from "./delta/delta-cursor-store-ddb.js";
 import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
 
@@ -35,9 +35,11 @@ import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
 export function createAdapterHandler(deps: {
   runDelta: (trigger: DeltaTrigger) => Promise<DeltaSyncResult>;
   log?: Logger;
+  graphBaseUrl?: string;
 }): (event: SQSEvent) => Promise<SQSBatchResponse> {
   const log = deps.log ?? consoleLogger;
   return async (event) => {
+    const graphBaseUrl = deps.graphBaseUrl ?? env("GRAPH_BASE_URL", DEFAULT_GRAPH_BASE_URL);
     const batchItemFailures: SQSBatchResponse["batchItemFailures"] = [];
     for (const message of event.Records) {
       let body: unknown;
@@ -55,6 +57,17 @@ export function createAdapterHandler(deps: {
         log.error(`[adapter] invalid delta trigger messageId=${message.messageId}: ${issues}`);
         continue;
       }
+      if (
+        parsed.data.resumeLink !== undefined &&
+        !isAllowedGraphLink(graphBaseUrl, parsed.data.resumeLink)
+      ) {
+        // A resume link outside the configured Graph origin is a poison bell:
+        // log the message id and a fixed reason, never the link or its token.
+        log.error(
+          `[adapter] invalid delta trigger messageId=${message.messageId}: resumeLink is outside the configured Graph origin`,
+        );
+        continue;
+      }
       try {
         const result = await deps.runDelta(parsed.data);
         logProgress(log, parsed.data, result);
@@ -62,12 +75,20 @@ export function createAdapterHandler(deps: {
           batchItemFailures.push({ itemIdentifier: message.messageId });
         }
       } catch (error) {
-        log.error(`[adapter] delta run failed: ${String(error)}`);
+        log.error(`[adapter] delta run failed: ${errorLabel(error)}`);
         batchItemFailures.push({ itemIdentifier: message.messageId });
       }
     }
     return { batchItemFailures };
   };
+}
+
+/**
+ * The error's name only: a fetch or URL error's message can echo a raw resume
+ * link carrying a Graph delta token, so never log its message or stack.
+ */
+function errorLabel(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown error";
 }
 
 /**
@@ -155,6 +176,7 @@ function requiredEnv(name: string): string {
   return value;
 }
 
+const DEFAULT_GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0";
 const DEFAULT_DRIVE_ROOT_DELTA_URL =
   "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id,name,eTag,parentReference,file,folder,deleted";
 
@@ -163,6 +185,10 @@ export function buildDeltaRunner(
 ): (trigger: DeltaTrigger) => Promise<DeltaSyncResult> {
   const log = deps.log ?? consoleLogger;
   return async (trigger) => {
+    const graphBaseUrl = env("GRAPH_BASE_URL", DEFAULT_GRAPH_BASE_URL);
+    if (trigger.resumeLink !== undefined && !isAllowedGraphLink(graphBaseUrl, trigger.resumeLink)) {
+      throw new Error("resumeLink is outside the configured Graph origin");
+    }
     const connection = { userId: trigger.userId, provider: trigger.provider };
     const [clientId, clientSecret] = await Promise.all([
       readSsmParameter(
@@ -202,7 +228,7 @@ export function buildDeltaRunner(
 
     return runDeltaSync({
       client: new MicrosoftGraphClient({
-        baseUrl: env("GRAPH_BASE_URL", "https://graph.microsoft.com/v1.0"),
+        baseUrl: graphBaseUrl,
         resolveAccessToken: (options) =>
           resolver.resolveAccessToken(connection.userId, connection.provider, options),
       }),

@@ -466,4 +466,46 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     expect(result).toMatchObject({ outcome: "completed", pagesCompleted: 1 });
     expect(fetchedUrls()).toEqual([resumeLink]);
   });
+
+  it("resumes from a link on a configured non-default Graph origin", async () => {
+    vi.stubEnv("GRAPH_BASE_URL", "http://127.0.0.1:4321/v1.0");
+    const resumeLink = "http://127.0.0.1:4321/v1.0/me/drive/root/delta?token=page-2";
+    wireDynamo([makeProfile()], {
+      deltaLink: "http://127.0.0.1:4321/v1.0/me/drive/root/delta?token=old-terminal",
+      updatedAt: "2026-09-29T00:00:00.000Z",
+    });
+    mockFetch.mockImplementation(() => {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            value: [],
+            "@odata.deltaLink": "http://127.0.0.1:4321/v1.0/me/drive/root/delta?token=done",
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    const result = await buildDeltaRunner()({
+      ...CONNECTION,
+      profileId: "profile-notes",
+      resumeLink,
+    });
+
+    expect(result).toMatchObject({ outcome: "completed", pagesCompleted: 1 });
+    expect(fetchedUrls()).toEqual([resumeLink]);
+  });
+
+  it("rejects a foreign-origin resumeLink before resolving tokens or fetching", async () => {
+    await expect(
+      buildDeltaRunner()({
+        ...CONNECTION,
+        profileId: "profile-notes",
+        resumeLink: "https://attacker.example/collect?token=secret-exfil",
+      }),
+    ).rejects.toThrow("resumeLink is outside the configured Graph origin");
+    expect(mockSsmSend).not.toHaveBeenCalled();
+    expect(mockDocSend).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
 });
