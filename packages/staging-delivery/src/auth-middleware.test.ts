@@ -1,6 +1,5 @@
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { z } from "zod";
 
 /** The mocked DynamoDB call, typed at the edge so a test can read what was asked. */
 const mockSend = vi.hoisted(() =>
@@ -111,9 +110,10 @@ describe("staging delivery auth middleware", () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ files: [], nextToken: null });
-    const read = z
-      .object({ input: z.object({ Key: z.object({ userId: z.string(), profileId: z.string() }) }) })
-      .parse(mockSend.mock.calls[0]?.[0]);
-    expect(read.input.Key).toEqual({ userId: "user-123", profileId: "p1" });
+    expect(mockSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({ Key: { userId: "user-123", profileId: "p1" } }),
+      }),
+    );
   });
 });

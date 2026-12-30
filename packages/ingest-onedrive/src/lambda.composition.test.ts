@@ -399,8 +399,9 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
         outcome: "completed",
         pagesCompleted: DEFAULT_PAGE_BUDGET,
       });
-      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("delta walk deferred"));
-      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("continuation enqueued"));
+      expect(log.warn).toHaveBeenCalledWith(
+        `[adapter] delta walk deferred for profile profile-notes: ${String(DEFAULT_PAGE_BUDGET)} page(s) completed, more remain — continuation enqueued`,
+      );
       expect(log.error).not.toHaveBeenCalled();
       expect(consoleError).not.toHaveBeenCalled();
     } finally {

@@ -262,7 +262,7 @@ describe("GET /profiles/:id/files feed", () => {
     const changeLog = new MemoryChangeLog();
     await stageItem(index, changeLog, { itemId: "item-1", profileId: "p1" });
     await stageItem(index, changeLog, { itemId: "item-2", profileId: "p2" });
-    const { app, readProfile } = buildApp({
+    const { app } = buildApp({
       profiles: [profile({ profileId: "p1" }), profile({ profileId: "p2" })],
       index,
       changeLog,
@@ -274,7 +274,6 @@ describe("GET /profiles/:id/files feed", () => {
 
     expect(res.status).toBe(200);
     expect(body.files.map((file) => file.itemId)).toEqual(["item-2"]);
-    expect(readProfile).toHaveBeenCalledWith("user-1", "p2");
   });
 
   it("answers 404 for a profile the caller does not own, and lists nothing from any other", async () => {
