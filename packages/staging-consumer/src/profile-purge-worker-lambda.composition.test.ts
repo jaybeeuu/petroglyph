@@ -5,11 +5,11 @@ import type { SQSEvent } from "aws-lambda";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSqsRecord } from "./test-support.js";
 
-const mockDocSend = vi.hoisted(() => vi.fn());
-const mockSqsSend = vi.hoisted(() => vi.fn());
-const mockS3Send = vi.hoisted(() => vi.fn());
-const mockS3Ctor = vi.hoisted(() => vi.fn());
-const mockSqsCtor = vi.hoisted(() => vi.fn());
+const mockDocSend = vi.hoisted(() => vi.fn<(command: unknown) => Promise<unknown>>());
+const mockSqsSend = vi.hoisted(() => vi.fn<(command: unknown) => Promise<unknown>>());
+const mockS3Send = vi.hoisted(() => vi.fn<(command: unknown) => Promise<unknown>>());
+const mockS3Ctor = vi.hoisted(() => vi.fn<(options: unknown) => void>());
+const mockSqsCtor = vi.hoisted(() => vi.fn<(options: unknown) => void>());
 
 vi.mock("@aws-sdk/lib-dynamodb", async (importOriginal) => {
   const actual = await importOriginal();

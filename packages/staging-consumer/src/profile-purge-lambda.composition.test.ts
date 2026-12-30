@@ -2,8 +2,8 @@ import { SendMessageCommand } from "@aws-sdk/client-sqs";
 import type { DynamoDBRecord, DynamoDBStreamEvent } from "aws-lambda";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mockSqsSend = vi.hoisted(() => vi.fn());
-const mockSqsCtor = vi.hoisted(() => vi.fn());
+const mockSqsSend = vi.hoisted(() => vi.fn<(command: unknown) => Promise<unknown>>());
+const mockSqsCtor = vi.hoisted(() => vi.fn<(options: unknown) => void>());
 
 vi.mock("@aws-sdk/client-sqs", async (importOriginal) => {
   const actual = await importOriginal();

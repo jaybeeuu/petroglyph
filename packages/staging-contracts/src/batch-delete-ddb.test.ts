@@ -5,6 +5,7 @@ import {
   type DynamoDBBatchWriteClient,
   type DynamoDBKey,
 } from "./batch-delete-ddb.js";
+import { isRecord } from "./test-support.js";
 
 function createKey(index: number): DynamoDBKey {
   return { profileId: "p1", seq: String(index).padStart(2, "0") };
@@ -16,7 +17,15 @@ function requestKeys(command: unknown): string[] {
   }
   const requests = command.input.RequestItems?.["staged_changes"] ?? [];
   return requests.flatMap((request) => {
-    const key = request.DeleteRequest?.Key?.["seq"];
+    const deleteRequest: unknown = request.DeleteRequest;
+    if (!isRecord(deleteRequest)) {
+      return [];
+    }
+    const keyRecord: unknown = deleteRequest["Key"];
+    if (!isRecord(keyRecord)) {
+      return [];
+    }
+    const key: unknown = keyRecord["seq"];
     return typeof key === "string" ? [key] : [];
   });
 }
