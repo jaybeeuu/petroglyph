@@ -95,7 +95,10 @@ jobs:
             terraform fmt -write=false -diff -recursive || true
           fi
 
-          mapfile -t changed < <(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- '*.tf' 2>/dev/null || true)
+          # Deleted `.tf` files have no path left to check, and `terraform fmt`
+          # exits 2 when asked to format one. Filter them out so a deletion does
+          # not fail this step.
+          mapfile -t changed < <(git diff --name-only --diff-filter=ACMR "origin/${{ github.base_ref }}...HEAD" -- '*.tf' 2>/dev/null || true)
           if [ "${#changed[@]}" -gt 0 ]; then
             terraform fmt -check "${changed[@]}"
           fi
