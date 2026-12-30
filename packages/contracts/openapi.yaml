@@ -340,10 +340,6 @@ paths:
                       maximum: 9007199254740991
                     enabled:
                       type: boolean
-                    active:
-                      type: boolean
-                    initialSyncEnabled:
-                      type: boolean
                     createdAt:
                       type: string
                       minLength: 1
@@ -363,8 +359,6 @@ paths:
                     - sourceFolderPath
                     - pollingIntervalMinutes
                     - enabled
-                    - active
-                    - initialSyncEnabled
                     - createdAt
                     - updatedAt
                   additionalProperties: false
@@ -432,10 +426,6 @@ paths:
                     maximum: 9007199254740991
                   enabled:
                     type: boolean
-                  active:
-                    type: boolean
-                  initialSyncEnabled:
-                    type: boolean
                   createdAt:
                     type: string
                     minLength: 1
@@ -455,8 +445,6 @@ paths:
                   - sourceFolderPath
                   - pollingIntervalMinutes
                   - enabled
-                  - active
-                  - initialSyncEnabled
                   - createdAt
                   - updatedAt
                 additionalProperties: false
@@ -516,10 +504,6 @@ paths:
                     maximum: 9007199254740991
                   enabled:
                     type: boolean
-                  active:
-                    type: boolean
-                  initialSyncEnabled:
-                    type: boolean
                   createdAt:
                     type: string
                     minLength: 1
@@ -539,8 +523,6 @@ paths:
                   - sourceFolderPath
                   - pollingIntervalMinutes
                   - enabled
-                  - active
-                  - initialSyncEnabled
                   - createdAt
                   - updatedAt
                 additionalProperties: false
@@ -598,10 +580,6 @@ paths:
                   maximum: 9007199254740991
                 enabled:
                   type: boolean
-                initialSyncEnabled:
-                  type: boolean
-                active:
-                  type: boolean
               additionalProperties: false
       responses:
         "200":
@@ -629,10 +607,6 @@ paths:
                     maximum: 9007199254740991
                   enabled:
                     type: boolean
-                  active:
-                    type: boolean
-                  initialSyncEnabled:
-                    type: boolean
                   createdAt:
                     type: string
                     minLength: 1
@@ -645,10 +619,6 @@ paths:
                   purgedAt:
                     type: string
                     minLength: 1
-                  deactivatedProfileIds:
-                    type: array
-                    items:
-                      type: string
                 required:
                   - profileId
                   - userId
@@ -656,11 +626,8 @@ paths:
                   - sourceFolderPath
                   - pollingIntervalMinutes
                   - enabled
-                  - active
-                  - initialSyncEnabled
                   - createdAt
                   - updatedAt
-                  - deactivatedProfileIds
                 additionalProperties: false
         "400":
           description: Bad Request
@@ -688,18 +655,6 @@ paths:
                 additionalProperties: false
         "404":
           description: Not Found
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  error:
-                    type: string
-                required:
-                  - error
-                additionalProperties: false
-        "409":
-          description: Conflict
           content:
             application/json:
               schema:
@@ -848,6 +803,32 @@ paths:
                 properties:
                   error:
                     type: string
+                required:
+                  - error
+                additionalProperties: false
+        "409":
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        minLength: 1
+                      message:
+                        type: string
+                        minLength: 1
+                      details:
+                        type: array
+                        items: {}
+                    required:
+                      - code
+                      - message
+                    additionalProperties: false
                 required:
                   - error
                 additionalProperties: false

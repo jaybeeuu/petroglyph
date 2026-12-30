@@ -31,14 +31,16 @@ export interface FilesRouterDependencies {
 }
 
 /**
- * The `/files` query. The cursor is `nextToken`, the same name the response
- * body uses, so a caller can echo the token back without translating it.
- * `.strict()` is deliberate: a zod object otherwise strips an unknown key and
- * a misspelled cursor parameter degrades to "start again at page 1".
+ * The `/files` query. `after` is the change-log sequence to resume after, so
+ * the feed is a pure function of `after` and the named profile. A caller may
+ * pass the bare seq or the opaque `nextToken` the response returned; both name
+ * the same `seq`. `.strict()` is deliberate: a zod object otherwise strips an
+ * unknown key and a misspelled cursor parameter degrades to "start again at
+ * page 1".
  */
 const feedQuerySchema = z
   .object({
-    nextToken: z.string().min(1).optional(),
+    after: z.string().min(1).optional(),
     limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
   })
   .strict();
@@ -61,6 +63,13 @@ const PROFILE_DELETED = {
   error: {
     code: "profile_deleted",
     message: "This profile has been deleted. Stop syncing it.",
+  },
+};
+
+const PROFILE_DISABLED = {
+  error: {
+    code: "profile_inactive",
+    message: "This profile is disabled. Enable it before syncing.",
   },
 };
 
@@ -94,7 +103,7 @@ function parseFeedQuery(query: { [key: string]: string }): FeedQueryResult {
 }
 
 const FEED_QUERY_CONSTRAINTS: { [field: string]: string } = {
-  nextToken: "must be a non-empty string",
+  after: "must be a non-empty string",
   limit: `must be an integer between 1 and ${MAX_PAGE_SIZE}`,
 };
 
@@ -111,25 +120,30 @@ function describeFeedQueryError(error: z.ZodError): string {
 }
 
 /**
- * Pins the whole pagination run to the named profile: a cursor naming any other
- * profile — or one this release cannot decode, including a cursor from an older
- * internal format — is rejected, so a cursor cannot silently re-scope the feed
- * to a profile the caller did not name.
+ * Resolves `after` to a change-log seq for the named profile. A bare positive
+ * safe integer is that seq; an opaque cursor must decode and name the same
+ * profile, so a cursor from another profile or an older format answers 400.
  */
-function resolveFeedScope(query: FeedQuery, profileId: string): FeedScope | null {
-  if (query.nextToken === undefined) {
-    return { profileId };
+function parseAfter(value: string, profileId: string): number | null {
+  if (/^[0-9]+$/.test(value)) {
+    const seq = Number(value);
+    return Number.isSafeInteger(seq) && seq >= 1 ? seq : null;
   }
   let decoded: FeedCursor;
   try {
-    decoded = decodeFeedCursor(query.nextToken);
+    decoded = decodeFeedCursor(value);
   } catch {
     return null;
   }
-  if (decoded.profileId !== profileId) {
-    return null;
+  return decoded.profileId === profileId ? decoded.seq : null;
+}
+
+function resolveFeedScope(query: FeedQuery, profileId: string): FeedScope | null {
+  if (query.after === undefined) {
+    return { profileId };
   }
-  return { profileId, after: decoded.seq };
+  const after = parseAfter(query.after, profileId);
+  return after === null ? null : { profileId, after };
 }
 
 function presignTtlOptions(ttlSeconds: number | undefined): { presignTtlSeconds?: number } {
@@ -147,8 +161,8 @@ type ProfileScope =
  * Resolves the profile named in the path. An unknown profile answers `404`; a
  * soft-deleted one answers `410` from the moment `deletedAt` is written, so a
  * deleted profile is never served as an empty feed — the client's prune step
- * would read that as "every file vanished". `enabled` gates the feed, and a
- * disabled profile serves nothing.
+ * would read that as "every file vanished". `enabled` gates the feed too, and
+ * a disabled profile answers `409`, never an empty page.
  */
 async function resolveProfileScope(
   deps: FilesRouterDependencies,
@@ -192,7 +206,7 @@ export function createFilesRouter(deps: FilesRouterDependencies): Hono<{
       return c.json(PROFILE_DELETED, 410);
     }
     if (profile.kind === "disabled") {
-      return c.json({ files: [], nextToken: null });
+      return c.json(PROFILE_DISABLED, 409);
     }
 
     const query = parseFeedQuery(c.req.query());

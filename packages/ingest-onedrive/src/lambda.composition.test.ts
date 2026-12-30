@@ -104,7 +104,9 @@ function makeTokenRecord(): {
   };
 }
 
-function makeProfile(overrides: Partial<SyncProfile> = {}): SyncProfile {
+function makeProfile(
+  overrides: Partial<SyncProfile> & { [attribute: string]: unknown } = {},
+): SyncProfile {
   return {
     profileId: "profile-notes",
     userId: CONNECTION.userId,
@@ -112,8 +114,6 @@ function makeProfile(overrides: Partial<SyncProfile> = {}): SyncProfile {
     sourceFolderPath: "notes",
     pollingIntervalMinutes: 5,
     enabled: true,
-    active: true,
-    initialSyncEnabled: true,
     createdAt: "2026-09-29T00:00:00.000Z",
     updatedAt: "2026-09-29T00:00:00.000Z",
     ...overrides,
@@ -257,37 +257,29 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     ).toBe(true);
   });
 
-  it("walks only profiles that are both enabled and active", async () => {
+  it("walks an enabled profile carrying legacy active:false and ignores a disabled one", async () => {
     wireDynamo([
-      makeProfile({
-        profileId: "profile-notes",
-        sourceFolderPath: "notes",
-        enabled: true,
-        active: true,
-      }),
       makeProfile({
         profileId: "profile-disabled",
         sourceFolderPath: "disabled",
         enabled: false,
-        active: true,
       }),
       makeProfile({
-        profileId: "profile-inactive",
-        sourceFolderPath: "inactive",
+        profileId: "profile-legacy-active-false",
+        sourceFolderPath: "legacy",
         enabled: true,
         active: false,
+        initialSyncEnabled: true,
       }),
     ]);
-    wireGraph([
-      fileItem("file-notes", "notes"),
-      fileItem("file-disabled", "disabled"),
-      fileItem("file-inactive", "inactive"),
-    ]);
+    wireGraph([fileItem("file-disabled", "disabled"), fileItem("file-legacy", "legacy")]);
 
     const result = await buildDeltaRunner()(CONNECTION);
 
     expect(result).toMatchObject({ outcome: "completed", landed: 1 });
-    expect(landedS3Keys()).toEqual(["staging/v1/profile-notes/notes/file-notes.pdf"]);
+    expect(landedS3Keys()).toEqual([
+      "staging/v1/profile-legacy-active-false/legacy/file-legacy.pdf",
+    ]);
   });
 
   it.each([

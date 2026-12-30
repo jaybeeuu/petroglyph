@@ -31,8 +31,6 @@ export const createProfileEndpoint = defineEndpoint(
     if (!isValidSourceFolderPath(input.body.sourceFolderPath)) {
       return c.json({ error: SOURCE_FOLDER_REQUIRED_MESSAGE }, 400);
     }
-    const existingProfiles = await listProfiles(docClient(), syncProfilesTableName(), userId);
-    const isFirst = existingProfiles.length === 0;
     const now = new Date().toISOString();
     const profile = {
       profileId: randomUUID(),
@@ -41,8 +39,6 @@ export const createProfileEndpoint = defineEndpoint(
       sourceFolderPath: normalizeSourceFolderPath(input.body.sourceFolderPath),
       pollingIntervalMinutes: input.body.pollingIntervalMinutes ?? 5,
       enabled: input.body.enabled ?? true,
-      active: isFirst,
-      initialSyncEnabled: true,
       createdAt: now,
       updatedAt: now,
     };

@@ -212,7 +212,7 @@ export function buildDeltaRunner(
 
     const syncProfilesTable = requiredEnv("SYNC_PROFILES_TABLE");
     const profiles = (await listProfiles(docClient(), syncProfilesTable, connection.userId))
-      .filter((profile) => profile.enabled && profile.active)
+      .filter((profile) => profile.enabled)
       .filter(
         (profile) => trigger.profileId === undefined || profile.profileId === trigger.profileId,
       )

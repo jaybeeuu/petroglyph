@@ -13,8 +13,6 @@ export const syncProfileResponseSchema = z.object({
   sourceFolderPath: z.string().min(1),
   pollingIntervalMinutes: z.number().int().positive(),
   enabled: z.boolean(),
-  active: z.boolean(),
-  initialSyncEnabled: z.boolean(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
   /**

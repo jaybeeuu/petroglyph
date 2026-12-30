@@ -95,19 +95,37 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     });
   }, 30_000);
 
-  it("keeps an out-of-schema attribute when a profile is activated", async () => {
-    const userId = "user-activate";
+  it("tolerates a legacy row carrying active and initialSyncEnabled", async () => {
+    const userId = "user-legacy-profile";
     await putStoredProfile(
-      { profileId: "profile-activate", active: false, retainedFlag: true },
+      {
+        profileId: "profile-legacy",
+        active: false,
+        initialSyncEnabled: true,
+        retainedFlag: true,
+      },
       userId,
     );
 
-    const response = await request("PUT", "/profiles/profile-activate", { active: true }, userId);
+    const readResponse = await request("GET", "/profiles/profile-legacy", undefined, userId);
+    expect(readResponse.status).toBe(200);
+    const readBody = (await readResponse.json()) as StoredProfile;
+    expect(readBody).not.toHaveProperty("active");
+    expect(readBody).not.toHaveProperty("initialSyncEnabled");
 
-    expect(response.status).toBe(200);
-    const stored = await readStoredProfile("profile-activate", userId);
-    expect(stored["active"]).toBe(true);
-    expect(stored["retainedFlag"]).toBe(true);
+    const updateResponse = await request(
+      "PUT",
+      "/profiles/profile-legacy",
+      { name: "Renamed" },
+      userId,
+    );
+    expect(updateResponse.status).toBe(200);
+    expect(await readStoredProfile("profile-legacy", userId)).toMatchObject({
+      name: "Renamed",
+      active: false,
+      initialSyncEnabled: true,
+      retainedFlag: true,
+    });
   }, 30_000);
 
   it("creates a profile with every attribute a new profile needs", async () => {
@@ -129,15 +147,15 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       sourceFolderPath: "Notes",
       pollingIntervalMinutes: 5,
       enabled: true,
-      active: true,
-      initialSyncEnabled: true,
     });
+    expect(stored).not.toHaveProperty("active");
+    expect(stored).not.toHaveProperty("initialSyncEnabled");
     // The destination is the plugin's own state, so the row carries none.
     expect(stored).not.toHaveProperty("destinationVaultPath");
     expect(stored["createdAt"]).toEqual(expect.any(String));
   }, 30_000);
 
-  it("promotes the newest remaining profile without clearing an out-of-schema attribute", async () => {
+  it("does not promote or rewrite a sibling profile when deleting", async () => {
     const userId = "user-delete";
     await putStoredProfile(
       { profileId: "profile-active", active: true, createdAt: "2024-01-01T00:00:00.000Z" },
@@ -156,9 +174,12 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     const response = await request("DELETE", "/profiles/profile-active", undefined, userId);
 
     expect(response.status).toBe(200);
-    const promoted = await readStoredProfile("profile-newest", userId);
-    expect(promoted["active"]).toBe(true);
-    expect(promoted["retainedFlag"]).toBe(true);
+    const sibling = await readStoredProfile("profile-newest", userId);
+    expect(sibling).toMatchObject({
+      active: false,
+      retainedFlag: true,
+      updatedAt: "2024-01-01T00:00:00.000Z",
+    });
   }, 30_000);
 
   it("sets deletedAt and keeps the row instead of removing it", async () => {
@@ -226,50 +247,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     });
   }, 30_000);
 
-  it("answers a flat 410 for a deleted active profile asked to deactivate", async () => {
-    const userId = "user-deleted-active-put";
-    await putStoredProfile(
-      {
-        profileId: "profile-deleted-active",
-        active: true,
-        deletedAt: "2024-04-04T00:00:00.000Z",
-      },
-      userId,
-    );
-
-    const response = await request(
-      "PUT",
-      "/profiles/profile-deleted-active",
-      { active: false },
-      userId,
-    );
-
-    expect(response.status).toBe(410);
-    expect(await response.json()).toEqual({ error: "This profile has been deleted." });
-    expect(await readStoredProfile("profile-deleted-active", userId)).toMatchObject({
-      active: true,
-      deletedAt: "2024-04-04T00:00:00.000Z",
-    });
-  }, 30_000);
-
-  it("refuses to deactivate a live active profile with 409", async () => {
-    const userId = "user-live-active-put";
-    await putStoredProfile({ profileId: "profile-live-active", active: true }, userId);
-
-    const response = await request(
-      "PUT",
-      "/profiles/profile-live-active",
-      { active: false },
-      userId,
-    );
-
-    expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({
-      error: "Cannot deactivate the active profile; activate another profile instead",
-    });
-    expect(await readStoredProfile("profile-live-active", userId)).toMatchObject({ active: true });
-  }, 30_000);
-
   it("converges a retried delete after a partial failure without rewriting deletedAt", async () => {
     const userId = "user-partial-delete";
     await putStoredProfile(
@@ -301,7 +278,9 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     expect(await readStoredProfile("profile-partial", userId)).toMatchObject({
       deletedAt: "2024-03-03T00:00:00.000Z",
     });
-    expect(await readStoredProfile("profile-other", userId)).toMatchObject({ active: true });
+    expect(await readStoredProfile("profile-other", userId)).toMatchObject({
+      updatedAt: "2024-01-01T00:00:00.000Z",
+    });
     const leftover = await dynamo.send(
       new GetCommand({
         TableName: FILE_RECORDS_TABLE,
@@ -353,8 +332,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       sourceFolderPath: "Notes",
       pollingIntervalMinutes: 5,
       enabled: true,
-      active: true,
-      initialSyncEnabled: true,
       createdAt: "2024-01-01T00:00:00.000Z",
       updatedAt: "2024-01-01T00:00:00.000Z",
     };
@@ -392,8 +369,6 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
           sourceFolderPath: "Notes",
           pollingIntervalMinutes: 5,
           enabled: true,
-          active: true,
-          initialSyncEnabled: true,
           createdAt: "2024-01-01T00:00:00.000Z",
           updatedAt: "2024-01-01T00:00:00.000Z",
           ...overrides,

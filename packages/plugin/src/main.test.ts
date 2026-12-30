@@ -1960,7 +1960,7 @@ describe("feed sync", () => {
     expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
   });
 
-  it("stops polling a deleted profile on a deleted drain and adopts the promoted live profile while /status stays 200", async () => {
+  it("stops polling a deleted profile on a deleted drain and selects the remaining live profile while /status stays 200", async () => {
     const setIntervalMock = vi.fn().mockReturnValue(101);
     const clearIntervalMock = vi.fn();
     vi.stubGlobal("window", {
@@ -1978,14 +1978,12 @@ describe("feed sync", () => {
           name: "Deleted",
           sourceFolderPath: "old",
           destinationVaultPath: "old",
-          active: true,
         },
         {
           profileId: "profile-2",
           name: "Live",
           sourceFolderPath: "live",
           destinationVaultPath: "live",
-          active: false,
         },
       ],
       profileDestinations: { "profile-1": "old", "profile-2": "live" },
@@ -1999,9 +1997,7 @@ describe("feed sync", () => {
       }
       if (url.endsWith("/profiles")) {
         return Promise.resolve(
-          jsonResponse([
-            { profileId: "profile-2", name: "Live", sourceFolderPath: "live", active: true },
-          ]),
+          jsonResponse([{ profileId: "profile-2", name: "Live", sourceFolderPath: "live" }]),
         );
       }
       if (url.includes("/profiles/profile-1/files")) {
@@ -2182,7 +2178,7 @@ describe("feed sync", () => {
     expect(mockVault.adapter.write).not.toHaveBeenCalled();
   });
 
-  it("pages through the feed using nextToken", async () => {
+  it("pages through the feed using the after sequence", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
@@ -2246,7 +2242,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=page-2-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=page-2-cursor",
       expect.anything(),
     );
     expect(mockVault.adapter.writeBinary).toHaveBeenCalledTimes(2);
@@ -2268,7 +2264,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/profiles/p2/files?nextToken=after-p2",
+      "https://api.petroglyph.page/profiles/p2/files?after=after-p2",
       expect.anything(),
     );
   });
@@ -2288,7 +2284,7 @@ describe("feed sync", () => {
         return Promise.resolve(new Response(new ArrayBuffer(4)));
       }
       requestedUrls.push(url);
-      if (url.includes("nextToken=stale-cursor")) {
+      if (url.includes("after=stale-cursor")) {
         return Promise.resolve(failureResponse(400));
       }
       return Promise.resolve(
@@ -2324,7 +2320,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=stale-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=stale-cursor",
       "https://api.petroglyph.page/profiles/profile-1/files",
     ]);
     expect(mockVault.adapter.writeBinary).toHaveBeenCalledWith(
@@ -2356,7 +2352,7 @@ describe("feed sync", () => {
         return Promise.resolve(new Response(new ArrayBuffer(4)));
       }
       requestedUrls.push(url);
-      if (url.includes(`nextToken=${legacyCursor}`)) {
+      if (url.includes(`after=${legacyCursor}`)) {
         return Promise.resolve(failureResponse(400));
       }
       return Promise.resolve(jsonResponse(emptyFeed()));
@@ -2365,7 +2361,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      `https://api.petroglyph.page/profiles/profile-1/files?nextToken=${legacyCursor}`,
+      `https://api.petroglyph.page/profiles/profile-1/files?after=${legacyCursor}`,
       "https://api.petroglyph.page/profiles/profile-1/files",
     ]);
     expect(plugin.data.feedCursors?.["profile-1"]).toBeUndefined();
@@ -2409,8 +2405,8 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=old-cursor",
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=old-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=old-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=old-cursor",
     ]);
   });
 
@@ -3024,51 +3020,44 @@ describe("loadProfiles", () => {
     expect(plugin.data.feedCursors?.["p2"]).toBeUndefined();
   });
 
-  it("syncs activeProfileId from the profile returned with active: true", async () => {
+  it("selects the first listed profile when no local selection is stored", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token" });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve([
-          {
-            profileId: "p1",
-            name: "Profile 1",
-            sourceFolderPath: "/src",
-            destinationVaultPath: "/dst",
-            active: false,
-          },
-          {
-            profileId: "p2",
-            name: "Profile 2",
-            sourceFolderPath: "/src2",
-            destinationVaultPath: "/dst2",
-            active: true,
-          },
-        ]),
-    });
+    global.fetch = vi.fn().mockResolvedValue(
+      jsonResponse([
+        { profileId: "p1", name: "Profile 1", sourceFolderPath: "/src" },
+        { profileId: "p2", name: "Profile 2", sourceFolderPath: "/src2" },
+      ]),
+    );
+
+    await plugin.loadProfiles();
+
+    expect(plugin.data.activeProfileId).toBe("p1");
+  });
+
+  it("keeps the local activeProfileId across a list read and ignores a legacy server active flag", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p2" });
+
+    global.fetch = vi.fn().mockResolvedValue(
+      jsonResponse([
+        { profileId: "p1", name: "Profile 1", sourceFolderPath: "/src", active: true },
+        { profileId: "p2", name: "Profile 2", sourceFolderPath: "/src2", active: false },
+      ]),
+    );
 
     await plugin.loadProfiles();
 
     expect(plugin.data.activeProfileId).toBe("p2");
   });
 
-  it("does not overwrite activeProfileId when no profile is active in API response", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p1" });
+  it("switches to a listed profile when the local selection is no longer listed", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p2" });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve([
-          {
-            profileId: "p1",
-            name: "Profile 1",
-            sourceFolderPath: "/src",
-            destinationVaultPath: "/dst",
-            active: false,
-          },
-        ]),
-    });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse([{ profileId: "p1", name: "Profile 1", sourceFolderPath: "/src" }]),
+      );
 
     await plugin.loadProfiles();
 
@@ -3101,7 +3090,6 @@ describe("loadProfiles", () => {
         name: "Profile 1",
         sourceFolderPath: "/src",
         destinationVaultPath: "twiy-proof",
-        active: false,
       },
     ]);
   });
@@ -3141,7 +3129,6 @@ describe("loadProfiles", () => {
         name: "Proofs",
         sourceFolderPath: "onyx/proofs",
         destinationVaultPath: "twiy-proof",
-        active: false,
       },
     ]);
   });
@@ -3189,67 +3176,13 @@ describe("setActiveProfile", () => {
     vi.unstubAllGlobals();
   });
 
-  it("does nothing when no jwt is set", async () => {
-    const { plugin } = await makePlugin();
+  it("stores the local selection and saves without calling the API", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token" });
     global.fetch = vi.fn();
+
     await plugin.setActiveProfile("p1");
+
     expect(global.fetch).not.toHaveBeenCalled();
-  });
-
-  it("PUTs the id a profile loaded from the server carries", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = fetchStub((url: string) => {
-      if (url.endsWith("/profiles")) {
-        return Promise.resolve(
-          jsonResponse([
-            {
-              profileId: "p1",
-              name: "Proofs",
-              sourceFolderPath: "onyx/proofs",
-              destinationVaultPath: "twiy-proof",
-              active: false,
-            },
-          ]),
-        );
-      }
-      return Promise.resolve(jsonResponse({}));
-    });
-
-    await plugin.loadProfiles();
-    const loadedProfileId = plugin.data.profiles?.[0]?.profileId ?? "";
-    await plugin.setActiveProfile(loadedProfileId);
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/profiles/p1"),
-      expect.objectContaining({
-        method: "PUT",
-        body: JSON.stringify({ active: true }),
-      }),
-    );
-    expect(plugin.data.activeProfileId).toBe("p1");
-  });
-
-  it("calls PUT /profiles/{id} with active: true", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue({ ok: true });
-
-    await plugin.setActiveProfile("p1");
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/profiles/p1"),
-      expect.objectContaining({
-        method: "PUT",
-        body: JSON.stringify({ active: true }),
-      }),
-    );
-  });
-
-  it("stores activeProfileId in data and saves", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue({ ok: true });
-
-    await plugin.setActiveProfile("p1");
-
     expect(plugin.data.activeProfileId).toBe("p1");
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(plugin.saveData).toHaveBeenCalledWith(
@@ -3257,54 +3190,23 @@ describe("setActiveProfile", () => {
     );
   });
 
-  it("shows notice on failure", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue({ ok: false });
+  it("works without a JWT because selection is local", async () => {
+    const { plugin } = await makePlugin();
+    global.fetch = vi.fn();
 
     await plugin.setActiveProfile("p1");
 
-    expect(Notice).toHaveBeenCalledWith("Failed to set active profile");
-    expect(plugin.data.activeProfileId).toBeUndefined();
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(plugin.data.activeProfileId).toBe("p1");
   });
 
-  it("shows the server's message, so a 409 reads differently from a 404", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(statusResponse(404, { error: "Profile not found" }))
-      .mockResolvedValueOnce(
-        statusResponse(409, {
-          error: "Cannot deactivate the active profile; activate another profile instead",
-        }),
-      );
+  it("ignores an empty profile id", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p1" });
+    global.fetch = vi.fn();
 
-    await plugin.setActiveProfile("missing");
-    await plugin.setActiveProfile("p1");
+    await plugin.setActiveProfile("");
 
-    const [notFoundNotice, conflictNotice] = Notice.mock.calls.map((call) => call[0]);
-    expect(notFoundNotice).toContain("Profile not found");
-    expect(conflictNotice).toContain("Cannot deactivate the active profile");
-    expect(conflictNotice).not.toBe(notFoundNotice);
-  });
-
-  it("shows a readable message for a 401 instead of the middleware's code", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue(statusResponse(401, { error: "UNAUTHORIZED" }));
-
-    await plugin.setActiveProfile("p1");
-
-    expect(Notice).toHaveBeenCalledWith(
-      "Failed to set active profile: session expired; sign in again",
-    );
-  });
-
-  it("keeps the generic notice when the body is not JSON", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue(unparseableResponse(404));
-
-    await plugin.setActiveProfile("p1");
-
-    expect(Notice).toHaveBeenCalledWith("Failed to set active profile");
+    expect(plugin.data.activeProfileId).toBe("p1");
   });
 });
 
@@ -3496,15 +3398,13 @@ describe("createProfile", () => {
     expect(plugin.data.profiles).toHaveLength(1);
   });
 
-  it("starts the sync poll when the first profile is created", async () => {
+  it("selects and starts the sync poll when the first profile is created", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", oneDriveConnected: true });
     global.fetch = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse({ profileId: "p1" }))
       .mockResolvedValueOnce(
-        jsonResponse([
-          { profileId: "p1", name: "My Profile", sourceFolderPath: "/src", active: true },
-        ]),
+        jsonResponse([{ profileId: "p1", name: "My Profile", sourceFolderPath: "/src" }]),
       );
     const setIntervalSpy = vi.spyOn(window, "setInterval");
 
@@ -3514,30 +3414,30 @@ describe("createProfile", () => {
       destinationVaultPath: "/dst",
     });
 
+    expect(plugin.data.activeProfileId).toBe("p1");
     const syncCalls = setIntervalSpy.mock.calls.filter((call) => call[1] === 5 * 60 * 1000);
     expect(syncCalls).toHaveLength(1);
   });
 
-  it("starts no sync poll when the created profile is not active", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token", oneDriveConnected: true });
+  it("keeps the existing local selection when a second profile is created", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "existing" });
     global.fetch = vi
       .fn()
-      .mockResolvedValueOnce(jsonResponse({ profileId: "p1" }))
+      .mockResolvedValueOnce(jsonResponse({ profileId: "p2" }))
       .mockResolvedValueOnce(
         jsonResponse([
-          { profileId: "p1", name: "My Profile", sourceFolderPath: "/src", active: false },
+          { profileId: "existing", name: "Existing", sourceFolderPath: "/old" },
+          { profileId: "p2", name: "Second", sourceFolderPath: "/new" },
         ]),
       );
-    const setIntervalSpy = vi.spyOn(window, "setInterval");
 
     await plugin.createProfile({
-      name: "My Profile",
-      sourceFolderPath: "/src",
+      name: "Second",
+      sourceFolderPath: "/new",
       destinationVaultPath: "/dst",
     });
 
-    const syncCalls = setIntervalSpy.mock.calls.filter((call) => call[1] === 5 * 60 * 1000);
-    expect(syncCalls).toHaveLength(0);
+    expect(plugin.data.activeProfileId).toBe("existing");
   });
 
   it("shows notice and does not call loadProfiles on API failure", async () => {
@@ -3822,14 +3722,12 @@ describe("deleteProfile", () => {
         name: "P1",
         sourceFolderPath: "src",
         destinationVaultPath: "",
-        active: false,
       },
       {
         profileId: "p2",
         name: "P2",
         sourceFolderPath: "src2",
         destinationVaultPath: "kept",
-        active: false,
       },
     ]);
   });
@@ -3852,6 +3750,20 @@ describe("deleteProfile", () => {
       .fn()
       .mockResolvedValueOnce({ ok: true })
       .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve([]) });
+
+    await plugin.deleteProfile("p1");
+
+    expect(plugin.data.activeProfileId).toBe("p2");
+  });
+
+  it("selects a remaining profile when the locally selected profile is deleted", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p1" });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce(
+        jsonResponse([{ profileId: "p2", name: "P2", sourceFolderPath: "src2" }]),
+      );
 
     await plugin.deleteProfile("p1");
 

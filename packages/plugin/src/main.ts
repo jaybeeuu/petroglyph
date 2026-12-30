@@ -470,10 +470,11 @@ export class PetroglyphPlugin extends Plugin {
 
   /**
    * The profile whose feed cursor and files feed paging are used, or undefined
-   * when no profile is active. Profile ids are UUIDs, so there is no id this
-   * could fall back to: a made-up one would be requested as a real profile and
-   * answer 404 forever. An empty id is as absent as a missing one, so a stored
-   * "" can never pin the drain to a profile that does not exist.
+   * when no profile is selected. Selection is local to this device. Profile ids
+   * are UUIDs, so there is no id this could fall back to: a made-up one would be
+   * requested as a real profile and answer 404 forever. An empty id is as absent
+   * as a missing one, so a stored "" can never pin the drain to a profile that
+   * does not exist.
    */
   private resolveProfileId(): string | undefined {
     return this._data.activeProfileId || undefined;
@@ -548,7 +549,7 @@ export class PetroglyphPlugin extends Plugin {
       if (page >= MAX_FEED_PAGES) return { ok: false, reason: "stalled", synced, failed };
 
       const url = new URL(`${this._data.apiBaseUrl}/profiles/${profileId}/files`);
-      if (cursor !== undefined) url.searchParams.set("nextToken", cursor);
+      if (cursor !== undefined) url.searchParams.set("after", cursor);
 
       let response: Response;
       try {
@@ -990,9 +991,9 @@ export class PetroglyphPlugin extends Plugin {
   }
 
   /**
-   * A drain answered 410 for the active profile. Stop polling that profile,
-   * reload the server's profile list so a promoted live profile becomes the
-   * active target, and restart polling only when a live profile remains. The
+   * A drain answered 410 for the selected profile. Stop polling that profile,
+   * reload the server's profile list so a remaining live profile becomes the
+   * selected target, and restart polling only when a live profile remains. The
    * deleted profile is cleared before the reload so a failed list request cannot
    * leave the next poll hammering its 410 route.
    */
@@ -1148,11 +1149,11 @@ export class PetroglyphPlugin extends Plugin {
     }, LOG_FLUSH_INTERVAL_MS);
   }
 
-  /** Logs one feed request: its URL, the cursor it carried, and the status. */
+  /** Logs one feed request: its URL, the after seq it carried, and the status. */
   private logFeedRequest(url: URL, status: number): void {
     this._log.info("feed", "requested", {
       url: url.toString(),
-      cursor: url.searchParams.get("nextToken") ?? "head",
+      cursor: url.searchParams.get("after") ?? "head",
       status,
     });
   }
@@ -1288,10 +1289,9 @@ export class PetroglyphPlugin extends Plugin {
       if (!response.ok) return;
       const body: unknown = await response.json();
       if (!Array.isArray(body)) return;
-      // The server owns the name, source path and active flag. The destination is
-      // plugin state with a home of its own, so this read only reads it: a list
-      // that omits a profile leaves that destination in place, and the profile
-      // gets it back whenever a list returns it again.
+      // The server owns the name and source path. The destination and the chosen
+      // profile are plugin state: this read only reads the destination, and the
+      // local selection survives a list read as long as the profile remains.
       const profiles = body.filter(isRecord).map((p): SyncProfile => {
         const profileId = typeof p["profileId"] === "string" ? p["profileId"] : "";
         return {
@@ -1299,17 +1299,15 @@ export class PetroglyphPlugin extends Plugin {
           name: typeof p["name"] === "string" ? p["name"] : "",
           sourceFolderPath: typeof p["sourceFolderPath"] === "string" ? p["sourceFolderPath"] : "",
           destinationVaultPath: this.destinationFor(profileId) ?? "",
-          active: p["active"] === true,
         };
       });
-      const activeFromApi = profiles.find((p) => p.active);
-      const activeProfileId =
-        activeFromApi !== undefined ? activeFromApi.profileId : this._data.activeProfileId;
-      this._data = {
-        ...this._data,
-        profiles,
-        ...(activeProfileId !== undefined ? { activeProfileId } : {}),
-      };
+      const activeProfileId = this.selectLocalProfileId(profiles);
+      if (activeProfileId === undefined) {
+        const { activeProfileId: _removed, ...rest } = this._data;
+        this._data = { ...rest, profiles };
+      } else {
+        this._data = { ...this._data, profiles, activeProfileId };
+      }
 
       // Clean up cursors and versions whose profile IDs no longer exist
       if (this._data.feedCursors !== undefined) {
@@ -1357,30 +1355,29 @@ export class PetroglyphPlugin extends Plugin {
     return message === null ? generic : `${generic}: ${message}`;
   }
 
+  /**
+   * Selects the profile this device uses. Activation is local state: nothing
+   * server-side guesses a profile, so this writes no request.
+   */
   async setActiveProfile(id: string): Promise<void> {
-    if (this._data.jwt === undefined) return;
-    try {
-      const response = await fetch(`${this._data.apiBaseUrl}/profiles/${id}`, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${this._data.jwt}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ active: true }),
-      });
-      if (!response.ok) {
-        new Notice(await this.failureNotice("Failed to set active profile", response));
-        return;
+    if (id === "") return;
+    this._data = { ...this._data, activeProfileId: id };
+    await this.savePluginData();
+  }
+
+  /**
+   * Keeps the selected profile while the list still contains it; otherwise
+   * selects the first listed profile, or keeps the current selection when the
+   * list is empty so a just-created profile is not lost before the next read.
+   */
+  private selectLocalProfileId(profiles: readonly SyncProfile[]): string | undefined {
+    const current = this._data.activeProfileId;
+    if (current !== undefined && current !== "") {
+      if (profiles.length === 0 || profiles.some((profile) => profile.profileId === current)) {
+        return current;
       }
-      const profiles = (this._data.profiles ?? []).map((p) => ({
-        ...p,
-        active: p.profileId === id,
-      }));
-      this._data = { ...this._data, activeProfileId: id, profiles };
-      await this.savePluginData();
-    } catch {
-      new Notice("Failed to set active profile: network error");
     }
+    return profiles[0]?.profileId;
   }
 
   async createProfile(data: {
@@ -1412,6 +1409,14 @@ export class PetroglyphPlugin extends Plugin {
     // id leaves that profile without a destination until it is edited.
     const created: unknown = await response.json().catch(() => undefined);
     const profileId = readProfileId(created);
+    if (
+      profileId !== undefined &&
+      (this._data.activeProfileId === undefined || this._data.activeProfileId === "")
+    ) {
+      // The first profile this device creates becomes its local selection; a
+      // later profile leaves the existing selection alone.
+      this._data = { ...this._data, activeProfileId: profileId };
+    }
     try {
       // Record the destination before the list read saves plugin data, so the
       // destination is saved with the created profile. The list read decides
@@ -1431,7 +1436,6 @@ export class PetroglyphPlugin extends Plugin {
             name: data.name,
             sourceFolderPath: data.sourceFolderPath,
             destinationVaultPath: data.destinationVaultPath,
-            active: false,
           });
         }
         await this.savePluginData();
@@ -1441,7 +1445,7 @@ export class PetroglyphPlugin extends Plugin {
     }
     // Connecting first and creating the profile second is the normal flow, so
     // the poll must start here too: the connect callback found no profile and
-    // started nothing. A creation that leaves no active profile still waits.
+    // started nothing. A creation that leaves no local selection still waits.
     if (!this.loadedNoProfiles() && this._data.activeProfileId !== undefined) {
       this.startSyncPolling();
     }

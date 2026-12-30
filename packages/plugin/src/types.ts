@@ -7,17 +7,17 @@ import { z } from "zod";
 export const NO_PROFILES_NOTICE = "No profiles yet - create one to start syncing";
 
 /**
- * A profile as the plugin holds it. The name, source path and active flag mirror
- * the server's profile; `destinationVaultPath` is the plugin's own state, since
- * the server neither accepts nor returns a destination. A stored profile that
- * predates the field has no destination until one is saved.
+ * A profile as the plugin holds it. The name and source path mirror the
+ * server's profile; `destinationVaultPath` is the plugin's own state, since the
+ * server neither accepts nor returns a destination. A stored profile that
+ * predates the field has no destination until one is saved. Which profile this
+ * device uses lives on `PluginData.activeProfileId`, never on the server.
  */
 export const storedProfileSchema = z.object({
   profileId: z.string(),
   name: z.string(),
   sourceFolderPath: z.string(),
   destinationVaultPath: z.string().default(""),
-  active: z.boolean().optional(),
 });
 
 export type SyncProfile = z.infer<typeof storedProfileSchema>;
@@ -75,6 +75,7 @@ export interface PluginData {
    * Cleared with the cursor by Reset Plugin State (local).
    */
   feedEtags?: FeedVersions;
+  /** The profile this device uses; local selection, never sent to the server. */
   activeProfileId?: string;
   profiles?: SyncProfile[];
   profileDestinations?: ProfileDestinations;

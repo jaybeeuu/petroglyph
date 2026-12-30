@@ -156,10 +156,11 @@ describe("profiles CRUD handlers", () => {
       });
     });
 
-    it("writes only the attributes the request names and keeps the rest of the row", async () => {
+    it("writes only the attributes the request names and leaves legacy attributes alone", async () => {
       seedProfile({
         name: "Old Name",
         active: false,
+        initialSyncEnabled: true,
         retainedFlag: true,
         retainedText: "kept across the update",
       });
@@ -167,10 +168,15 @@ describe("profiles CRUD handlers", () => {
       const response = await request("PUT", "/profiles/profile-1", { name: "New Name" });
 
       expect(response.status).toBe(200);
+      const body = (await response.json()) as SyncProfile & { [attribute: string]: unknown };
+      expect(body).not.toHaveProperty("active");
+      expect(body).not.toHaveProperty("initialSyncEnabled");
+      expect(body).not.toHaveProperty("deactivatedProfileIds");
       expect(storedProfile()).toMatchObject({
         name: "New Name",
         sourceFolderPath: "source",
         active: false,
+        initialSyncEnabled: true,
         retainedFlag: true,
         retainedText: "kept across the update",
       });
@@ -226,40 +232,22 @@ describe("profiles CRUD handlers", () => {
       expect(response.status).toBe(400);
     });
 
-    it("stores active: true on the profile when the request activates it", async () => {
+    it("rejects active in the update body and writes nothing", async () => {
       seedProfile({ active: false });
 
       const response = await request("PUT", "/profiles/profile-1", { active: true });
 
-      expect(response.status).toBe(200);
-      expect(storedProfile()).toMatchObject({ active: true });
-      const body = (await response.json()) as SyncProfile & {
-        deactivatedProfileIds: string[];
-      };
-      expect(body.active).toBe(true);
-      expect(body.deactivatedProfileIds).toEqual([]);
-    });
-
-    it("deactivates the previously active profile in the same request", async () => {
-      seedProfile({ profileId: "profile-1", active: false });
-      seedProfile({ profileId: "profile-2", active: true });
-
-      const response = await request("PUT", "/profiles/profile-1", { active: true });
-
-      expect(response.status).toBe(200);
-      expect(storedProfile("profile-1")).toMatchObject({ active: true });
-      expect(storedProfile("profile-2")).toMatchObject({ active: false });
-      const body = (await response.json()) as { deactivatedProfileIds: string[] };
-      expect(body.deactivatedProfileIds).toEqual(["profile-2"]);
+      expect(response.status).toBe(400);
+      expect(storedProfile()).toMatchObject({ active: false });
     });
 
     it("rejects unknown body keys instead of ignoring them", async () => {
-      seedProfile({ active: false });
+      seedProfile();
 
       const response = await request("PUT", "/profiles/profile-1", { actve: true });
 
       expect(response.status).toBe(400);
-      expect(storedProfile()).toMatchObject({ active: false });
+      expect(storedProfile()).toMatchObject({ name: "My Profile" });
     });
 
     it("rejects a destination, because a profile no longer carries one", async () => {
@@ -273,22 +261,12 @@ describe("profiles CRUD handlers", () => {
       expect(storedProfile()).not.toHaveProperty("destinationVaultPath");
     });
 
-    it("rejects deactivating the active profile", async () => {
-      seedProfile({ active: true });
-
-      const response = await request("PUT", "/profiles/profile-1", { active: false });
-
-      expect(response.status).toBe(409);
-      expect(storedProfile()).toMatchObject({ active: true });
-    });
-
     it.each([
       { label: "rename", body: { name: "Renamed" } },
-      { label: "deactivation", body: { active: false } },
       { label: "disable", body: { enabled: false } },
       { label: "invalid source folder", body: { sourceFolderPath: "" } },
-    ])("answers the flat 410 for a deleted active profile on a $label body", async ({ body }) => {
-      seedProfile({ active: true, deletedAt: "2024-03-03T00:00:00.000Z" });
+    ])("answers the flat 410 for a deleted profile on a $label body", async ({ body }) => {
+      seedProfile({ deletedAt: "2024-03-03T00:00:00.000Z" });
 
       const response = await request("PUT", "/profiles/profile-1", body);
 
@@ -296,7 +274,6 @@ describe("profiles CRUD handlers", () => {
       expect(await response.json()).toEqual({ error: "This profile has been deleted." });
       expect(storedProfile()).toMatchObject({
         name: "My Profile",
-        active: true,
         enabled: true,
         sourceFolderPath: "source",
       });
@@ -348,13 +325,12 @@ describe("profiles CRUD handlers", () => {
   });
 
   describe("DELETE /profiles/:id", () => {
-    it("answers 200 for an already deleted profile and leaves another active profile alone", async () => {
+    it("answers 200 for an already deleted profile and leaves a sibling row alone", async () => {
       seedProfile({
         profileId: "profile-1",
         deletedAt: "2024-03-03T00:00:00.000Z",
-        active: true,
       });
-      seedProfile({ profileId: "profile-2", active: true });
+      seedProfile({ profileId: "profile-2" });
 
       const response = await request("DELETE", "/profiles/profile-1");
 
@@ -363,7 +339,6 @@ describe("profiles CRUD handlers", () => {
         deletedAt: "2024-03-03T00:00:00.000Z",
       });
       expect(storedProfile("profile-2")).toMatchObject({
-        active: true,
         updatedAt: "2024-01-01T00:00:00.000Z",
       });
     });
@@ -408,7 +383,7 @@ describe("profiles CRUD handlers", () => {
       });
     });
 
-    it("promotes the most-recently-created other profile to active when deleted profile was active", async () => {
+    it("does not promote or rewrite a sibling profile when deleting", async () => {
       seedProfile({ profileId: "profile-1", active: true });
       seedProfile({
         profileId: "profile-2",
@@ -425,28 +400,12 @@ describe("profiles CRUD handlers", () => {
 
       expect(response.status).toBe(200);
       expect(storedProfile("profile-1")).toHaveProperty("deletedAt");
-      expect(storedProfile("profile-3")).toMatchObject({ active: true });
-      expect(storedProfile("profile-2")).toMatchObject({ active: false });
-    });
-
-    it("does not promote any profile when no other profiles exist", async () => {
-      seedProfile({ active: true });
-
-      const response = await request("DELETE", "/profiles/profile-1");
-
-      expect(response.status).toBe(200);
-      expect(storedProfile()).toHaveProperty("deletedAt");
-    });
-
-    it("does not promote any profile when deleted profile was not active", async () => {
-      seedProfile({ active: false });
-      seedProfile({ profileId: "profile-2", active: true });
-
-      const response = await request("DELETE", "/profiles/profile-1");
-
-      expect(response.status).toBe(200);
+      expect(storedProfile("profile-3")).toMatchObject({
+        active: false,
+        updatedAt: "2024-01-01T00:00:00.000Z",
+      });
       expect(storedProfile("profile-2")).toMatchObject({
-        active: true,
+        active: false,
         updatedAt: "2024-01-01T00:00:00.000Z",
       });
     });
@@ -467,12 +426,7 @@ describe("profiles CRUD handlers", () => {
     });
 
     it("completes legacy record cleanup on a retry after the delete write fails", async () => {
-      seedProfile({ profileId: "profile-1", active: true });
-      seedProfile({
-        profileId: "profile-2",
-        active: false,
-        createdAt: "2024-06-01T00:00:00.000Z",
-      });
+      seedProfile({ profileId: "profile-1" });
       dynamo.seed(FILE_RECORDS_TABLE, { profileId: "profile-1", fileId: "file-a" });
       let failed = false;
       dynamo.intercept((command) => {
@@ -493,36 +447,6 @@ describe("profiles CRUD handlers", () => {
       expect(retriedResponse.status).toBe(200);
       expect(storedProfile("profile-1")).toHaveProperty("deletedAt");
       expect(storedFileRecords("profile-1")).toEqual([]);
-      expect(storedProfile("profile-2")).toMatchObject({ active: true });
-    });
-
-    it("completes active-profile promotion on a retry after the promotion write fails", async () => {
-      seedProfile({ profileId: "profile-1", active: true });
-      seedProfile({
-        profileId: "profile-2",
-        active: false,
-        createdAt: "2024-06-01T00:00:00.000Z",
-      });
-      let failed = false;
-      dynamo.intercept((command) => {
-        if (
-          !failed &&
-          command instanceof UpdateCommand &&
-          command.input.TableName === SYNC_PROFILES_TABLE &&
-          command.input.Key?.["profileId"] === "profile-2"
-        ) {
-          failed = true;
-          throw new Error("UpdateItem failed");
-        }
-      });
-
-      const failedResponse = await request("DELETE", "/profiles/profile-1");
-      const retriedResponse = await request("DELETE", "/profiles/profile-1");
-
-      expect(failedResponse.status).toBe(500);
-      expect(retriedResponse.status).toBe(200);
-      expect(storedProfile("profile-1")).toHaveProperty("deletedAt");
-      expect(storedProfile("profile-2")).toMatchObject({ active: true });
     });
   });
 });

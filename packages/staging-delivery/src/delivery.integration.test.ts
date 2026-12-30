@@ -26,8 +26,6 @@ const profile: SyncProfile = {
   sourceFolderPath: "notes",
   pollingIntervalMinutes: 5,
   enabled: true,
-  active: true,
-  initialSyncEnabled: true,
   createdAt: "2026-09-01T00:00:00.000Z",
   updatedAt: "2026-09-01T00:00:00.000Z",
 };
@@ -116,11 +114,11 @@ describe("delivery surface /profiles/{id}/files against LocalStack S3 + DDB", ()
   async function fetchPage(
     target: Hono<{ Variables: FilesRouterVariables }>,
     profileId: string,
-    nextToken: string | null,
+    after: string | null,
     limit?: number,
   ): Promise<FeedBody> {
     const params = [limit === undefined ? "" : `limit=${String(limit)}`];
-    if (nextToken !== null) params.push(`nextToken=${encodeURIComponent(nextToken)}`);
+    if (after !== null) params.push(`after=${encodeURIComponent(after)}`);
     const query = params.filter((part) => part !== "").join("&");
     const response = await target.request(
       `/profiles/${profileId}/files${query === "" ? "" : `?${query}`}`,

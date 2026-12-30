@@ -57,7 +57,6 @@ describe("/profiles", () => {
     userId: "user-42",
     name: "My Profile",
     sourceFolderPath: "source",
-    active: true,
   });
 
   function seedProfile(overrides: Partial<SyncProfile> = {}): SyncProfile {
@@ -187,19 +186,21 @@ describe("/profiles", () => {
       expect(body.sourceFolderPath).toBe("source");
       expect(body.pollingIntervalMinutes).toBe(5);
       expect(body.enabled).toBe(true);
-      expect(body.active).toBe(true);
+      expect(body).not.toHaveProperty("active");
+      expect(body).not.toHaveProperty("initialSyncEnabled");
       expect(body.createdAt).toBeDefined();
       expect(body.updatedAt).toBeDefined();
-      expect(storedProfile(body.profileId)).toMatchObject({
+      const stored = storedProfile(body.profileId);
+      expect(stored).toMatchObject({
         profileId: body.profileId,
         userId: "user-42",
         name: "My Profile",
         sourceFolderPath: "source",
         pollingIntervalMinutes: 5,
         enabled: true,
-        active: true,
-        initialSyncEnabled: true,
       });
+      expect(stored).not.toHaveProperty("active");
+      expect(stored).not.toHaveProperty("initialSyncEnabled");
     });
 
     it.each(["", "   ", "/", "///", ".", "./"])(
@@ -270,28 +271,7 @@ describe("/profiles", () => {
       });
     });
 
-    it("sets active: true when this is the first profile for the user", async () => {
-      const token = await makeToken({ userId: "user-42" });
-
-      const res = await app.request("/profiles", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          name: "First Profile",
-          sourceFolderPath: "/source",
-        }),
-      });
-
-      expect(res.status).toBe(201);
-      const body = (await res.json()) as SyncProfile;
-      expect(body.active).toBe(true);
-      expect(storedProfile(body.profileId)).toMatchObject({ active: true });
-    });
-
-    it("sets active: false when other profiles already exist", async () => {
+    it("writes no active flag for a second profile either", async () => {
       seedProfile(existingProfile);
       const token = await makeToken({ userId: "user-42" });
 
@@ -309,8 +289,10 @@ describe("/profiles", () => {
 
       expect(res.status).toBe(201);
       const body = (await res.json()) as SyncProfile;
-      expect(body.active).toBe(false);
-      expect(storedProfile(body.profileId)).toMatchObject({ active: false });
+      expect(body).not.toHaveProperty("active");
+      const stored = storedProfile(body.profileId);
+      expect(stored).not.toHaveProperty("active");
+      expect(stored).not.toHaveProperty("initialSyncEnabled");
     });
 
     it("respects optional pollingIntervalMinutes and enabled fields", async () => {

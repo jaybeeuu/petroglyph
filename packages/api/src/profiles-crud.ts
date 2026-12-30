@@ -11,7 +11,6 @@ import {
   isConditionalCheckFailure,
   isDeletedProfile,
   isValidSourceFolderPath,
-  listProfiles,
   normalizeSourceFolderPath,
   softDeleteProfile,
   SOURCE_FOLDER_REQUIRED_MESSAGE,
@@ -36,15 +35,7 @@ type PutProfileBody = EndpointInput<(typeof putProfileOperation)["request"]>["bo
  * parsed profile would delete them.
  */
 type ProfileUpdate = Partial<
-  Pick<
-    SyncProfile,
-    | "name"
-    | "sourceFolderPath"
-    | "pollingIntervalMinutes"
-    | "enabled"
-    | "initialSyncEnabled"
-    | "active"
-  >
+  Pick<SyncProfile, "name" | "sourceFolderPath" | "pollingIntervalMinutes" | "enabled">
 > & { updatedAt: string };
 
 async function deleteFileRecordsForProfile(profileId: string): Promise<void> {
@@ -83,10 +74,6 @@ function profileUpdateFrom(body: PutProfileBody, updatedAt: string): ProfileUpda
       pollingIntervalMinutes: body.pollingIntervalMinutes,
     }),
     ...(body.enabled !== undefined && { enabled: body.enabled }),
-    ...(body.initialSyncEnabled !== undefined && {
-      initialSyncEnabled: body.initialSyncEnabled,
-    }),
-    ...(body.active !== undefined && { active: body.active }),
     updatedAt,
   };
 }
@@ -119,7 +106,7 @@ export const putProfileEndpoint = defineEndpoint(
     // `defineEndpoint` validates the request body before this handler runs, so
     // a malformed PUT body answers 400 even for a deleted profile. Once here, a
     // deleted profile is read only: answer the flat 410 before the source-folder
-    // check or active-profile 409, so no valid body can mutate or mask it.
+    // check, so no valid body can mutate or mask it.
     if (existing !== null && existing.userId === userId && isDeletedProfile(existing)) {
       return c.json({ error: "This profile has been deleted." }, 410);
     }
@@ -131,12 +118,6 @@ export const putProfileEndpoint = defineEndpoint(
     }
     if (existing === null || existing.userId !== userId) {
       return c.json({ error: "Profile not found" }, 404);
-    }
-    if (updates.active === false && existing.active) {
-      return c.json(
-        { error: "Cannot deactivate the active profile; activate another profile instead" },
-        409,
-      );
     }
     const sourceFolderChanged =
       updates.sourceFolderPath !== undefined &&
@@ -154,24 +135,12 @@ export const putProfileEndpoint = defineEndpoint(
       return c.json({ error: "This profile has been deleted." }, 410);
     }
     const updated = mergeProfile(existing, update);
-    const deactivatedProfileIds: string[] = [];
-    if (updates.active === true) {
-      const profiles = await listProfiles(docClient(), syncProfilesTableName(), userId);
-      for (const other of profiles) {
-        if (other.profileId === profileId || !other.active) continue;
-        await updateProfile(docClient(), syncProfilesTableName(), userId, other.profileId, {
-          active: false,
-          updatedAt: new Date().toISOString(),
-        });
-        deactivatedProfileIds.push(other.profileId);
-      }
-    }
-    if (sourceFolderChanged && existing.active) {
+    if (sourceFolderChanged) {
       console.warn(
-        `[profiles-crud] Profile ${profileId} is active and sourceFolderPath changed; Graph subscription update not yet implemented`,
+        `[profiles-crud] Profile ${profileId} sourceFolderPath changed; Graph subscription update not yet implemented`,
       );
     }
-    return c.json({ ...updated, deactivatedProfileIds });
+    return c.json(updated);
   },
 );
 
@@ -185,8 +154,8 @@ export const deleteProfileEndpoint = defineEndpoint(
       return c.json({ error: "Profile not found" }, 404);
     }
     // A repeat delete asks for a state the row is already in, so it succeeds and
-    // writes nothing: the first deletedAt stays. Cleanup and promotion still run
-    // below so a retry after a partial failure converges idempotently.
+    // writes nothing: the first deletedAt stays. Cleanup still runs below so a
+    // retry after a partial failure converges idempotently.
     const outcome = await softDeleteProfile(
       docClient(),
       syncProfilesTableName(),
@@ -198,20 +167,6 @@ export const deleteProfileEndpoint = defineEndpoint(
       return c.json({ error: "Profile not found" }, 404);
     }
     await deleteFileRecordsForProfile(profileId);
-    if (existing.active) {
-      const remaining = await listProfiles(docClient(), syncProfilesTableName(), userId);
-      const others = remaining.filter((p) => p.profileId !== profileId);
-      const hasActiveOther = others.some((p) => p.active);
-      if (!hasActiveOther && others.length > 0) {
-        const newest = others.reduce((best: SyncProfile, p: SyncProfile) =>
-          p.createdAt > best.createdAt ? p : best,
-        );
-        await updateProfile(docClient(), syncProfilesTableName(), userId, newest.profileId, {
-          active: true,
-          updatedAt: new Date().toISOString(),
-        });
-      }
-    }
     return new Response(null, { status: 200 });
   },
 );

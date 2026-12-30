@@ -63,8 +63,6 @@ function createProfileRow(overrides: Partial<{ [key: string]: unknown }> = {}): 
     sourceFolderPath: "notes",
     pollingIntervalMinutes: 5,
     enabled: true,
-    active: true,
-    initialSyncEnabled: true,
     createdAt: "2026-12-29T00:00:00.000Z",
     updatedAt: "2026-12-29T00:00:00.000Z",
     deletedAt: "2026-12-29T00:01:00.000Z",

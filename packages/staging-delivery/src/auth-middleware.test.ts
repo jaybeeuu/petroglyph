@@ -97,8 +97,6 @@ describe("staging delivery auth middleware", () => {
         sourceFolderPath: "notes",
         pollingIntervalMinutes: 5,
         enabled: true,
-        active: true,
-        initialSyncEnabled: true,
         createdAt: "2026-09-01T00:00:00.000Z",
         updatedAt: "2026-09-01T00:00:00.000Z",
       },

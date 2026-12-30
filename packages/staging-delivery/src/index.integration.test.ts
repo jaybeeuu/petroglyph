@@ -31,8 +31,6 @@ const PROFILE: SyncProfile = {
   sourceFolderPath: "notes",
   pollingIntervalMinutes: 5,
   enabled: true,
-  active: true,
-  initialSyncEnabled: true,
   createdAt: "2026-09-01T00:00:00.000Z",
   updatedAt: "2026-09-01T00:00:00.000Z",
 };
@@ -362,7 +360,7 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
       recordedAt: "2026-09-02T00:00:00.000Z",
     });
 
-    const afterCursor = await readPage(`limit=2&nextToken=${encodeURIComponent(cursor)}`);
+    const afterCursor = await readPage(`limit=2&after=${encodeURIComponent(cursor)}`);
     expect(afterCursor.files.map((file) => file.itemId)).toEqual(["item-0-a"]);
     expect(afterCursor.files[0]?.eTag).toBe('"{GUID},22"');
     const downloaded = await fetch(afterCursor.files[0]?.s3PresignedUrl ?? "");

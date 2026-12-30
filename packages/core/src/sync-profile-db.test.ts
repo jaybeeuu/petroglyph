@@ -29,8 +29,6 @@ function createProfile(overrides: Partial<SyncProfile> = {}): SyncProfile {
     sourceFolderPath: "source",
     pollingIntervalMinutes: 5,
     enabled: true,
-    active: false,
-    initialSyncEnabled: true,
     createdAt: "2024-01-01T00:00:00.000Z",
     updatedAt: "2024-01-01T00:00:00.000Z",
     ...overrides,
@@ -220,6 +218,14 @@ describe("getProfile", () => {
     await expect(getProfile(table, TABLE_NAME, "user-1", "missing")).resolves.toBeNull();
   });
 
+  it("tolerates a legacy row carrying active and initialSyncEnabled and drops them", async () => {
+    const table = new InMemoryProfileTable();
+    const profile = createProfile();
+    table.seed({ ...profile, active: true, initialSyncEnabled: true });
+
+    await expect(getProfile(table, TABLE_NAME, "user-1", "prof-1")).resolves.toEqual(profile);
+  });
+
   it("keeps the purge completion marker a purge wrote on a deleted profile", async () => {
     const table = new InMemoryProfileTable();
     table.seed({
@@ -285,7 +291,7 @@ describe("putProfile", () => {
   it("stores the whole profile and replaces an existing row", async () => {
     const table = new InMemoryProfileTable();
     const original = createProfile();
-    const replacement = createProfile({ name: "Replaced", active: true });
+    const replacement = createProfile({ name: "Replaced" });
     table.seed(original);
 
     await putProfile(table, TABLE_NAME, replacement);

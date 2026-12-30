@@ -139,8 +139,6 @@ describe("GET /status against LocalStack DynamoDB", () => {
       sourceFolderPath: "notes",
       pollingIntervalMinutes: 5,
       enabled: true,
-      active: true,
-      initialSyncEnabled: true,
       createdAt: "2026-11-15T00:00:00.000Z",
       updatedAt: "2026-11-15T00:00:00.000Z",
       ...overrides,
