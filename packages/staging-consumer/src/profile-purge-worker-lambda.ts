@@ -2,7 +2,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { SQSClient } from "@aws-sdk/client-sqs";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { markProfilePurged } from "@petroglyph/core";
+import { getProfile, markProfilePurged } from "@petroglyph/core";
 import {
   DynamoDBStagedChangeLog,
   DynamoDBStagedIndexStore,
@@ -41,11 +41,13 @@ function requiredEnv(name: string): string {
 /**
  * Binds the worker to its runtime config. Built once per invocation, so the
  * stores and clients serve the whole batch and missing configuration fails
- * fast at cold start instead of at import.
+ * fast at cold start instead of at import. The profile read is `getProfile`,
+ * which is strongly consistent, so the worker proves `deletedAt` before the
+ * destructive pass.
  */
 function createWorkerDependencies(): Pick<
   ProfilePurgeWorkerDeps,
-  "purge" | "sendContinuation" | "markPurged"
+  "readProfile" | "purge" | "sendContinuation" | "markPurged"
 > {
   const client = docClient();
   const syncProfilesTable = requiredEnv("SYNC_PROFILES_TABLE");
@@ -75,6 +77,8 @@ function createWorkerDependencies(): Pick<
   });
 
   return {
+    readProfile: (profile) =>
+      getProfile(client, syncProfilesTable, profile.userId, profile.profileId),
     purge: (profile) =>
       purgeStagedStorageForProfile(
         { index, objectStore, stagedChanges, eventLog, deltaCursors },

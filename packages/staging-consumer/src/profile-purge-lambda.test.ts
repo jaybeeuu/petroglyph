@@ -4,19 +4,19 @@ import { createProfilePurgeHandler } from "./profile-purge-lambda.js";
 
 function createStreamRecord(options: {
   eventName: "INSERT" | "MODIFY" | "REMOVE";
-  sequenceNumber: string;
+  sequenceNumber?: string;
   newImage?: { [attribute: string]: { S: string } };
   oldImage?: { [attribute: string]: { S: string } };
 }): DynamoDBRecord {
   return {
-    eventID: `event-${options.sequenceNumber}`,
+    eventID: `event-${options.sequenceNumber ?? "missing"}`,
     eventName: options.eventName,
     eventVersion: "1.1",
     eventSource: "aws:dynamodb",
     awsRegion: "eu-west-2",
     dynamodb: {
       ApproximateCreationDateTime: 1_700_000_000,
-      SequenceNumber: options.sequenceNumber,
+      ...(options.sequenceNumber === undefined ? {} : { SequenceNumber: options.sequenceNumber }),
       SizeBytes: 100,
       StreamViewType: "NEW_AND_OLD_IMAGES",
       ...(options.newImage === undefined ? {} : { NewImage: options.newImage }),
@@ -192,6 +192,24 @@ describe("profile purge stream handler", () => {
     );
 
     expect(enqueue).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("acknowledges a record when the enqueue fails and the record has no sequence number", async () => {
+    const enqueue = vi.fn().mockRejectedValue(new Error("SQS unavailable"));
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
+        createStreamRecord({
+          eventName: "MODIFY",
+          oldImage: profileImage(),
+          newImage: profileImage("2024-05-05T00:00:00.000Z"),
+        }),
+      ]),
+    );
+
+    expect(enqueue).toHaveBeenCalledTimes(1);
     expect(response.batchItemFailures).toEqual([]);
   });
 

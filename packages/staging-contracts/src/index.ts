@@ -16,19 +16,14 @@ export { detectType } from "./type.js";
 export type { MimeType } from "./type.js";
 export { stage } from "./stage.js";
 export type { StageInput } from "./stage.js";
-export { S3StagedObjectStore, S3_DELETE_BATCH_LIMIT } from "./object-store.js";
+export { S3StagedObjectStore } from "./object-store.js";
 export type {
   StagedObjectStore,
   StagedObjectStoreGetResult,
   StagedObjectStorePresignGetOptions,
   StagedObjectStorePutResult,
 } from "./object-store.js";
-export { batchDeleteItems, DYNAMODB_BATCH_WRITE_LIMIT } from "./batch-delete-ddb.js";
-export type {
-  BatchDeleteOptions,
-  DynamoDBBatchWriteClient,
-  DynamoDBKey,
-} from "./batch-delete-ddb.js";
+export { batchDeleteItems } from "./batch-delete-ddb.js";
 export { stagedRecordSchema } from "./record.js";
 export type { StagedRecord } from "./record.js";
 export {

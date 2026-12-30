@@ -396,7 +396,7 @@ describe("profile purge against LocalStack staged_records, staged_changes, event
     }
   }, 60_000);
 
-  it("purges an already-empty profile without error", async () => {
+  it("purges an already-empty profile whose delta cursor row is missing without error", async () => {
     const outcome = await purgeStagedStorageForProfile(
       { index, objectStore, stagedChanges: changeLog, eventLog, deltaCursors },
       "profile-empty",

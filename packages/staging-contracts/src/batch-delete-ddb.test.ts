@@ -5,6 +5,7 @@ import {
   type DynamoDBBatchWriteClient,
   type DynamoDBKey,
 } from "./batch-delete-ddb.js";
+import { isRecord } from "./test-support.js";
 
 function createKey(index: number): DynamoDBKey {
   return { profileId: "p1", seq: String(index).padStart(2, "0") };
@@ -14,12 +15,17 @@ function requestKeys(command: unknown): string[] {
   if (!(command instanceof BatchWriteCommand)) {
     throw new Error("expected a BatchWriteCommand");
   }
-  const requestItems = command.input.RequestItems as unknown as {
-    [table: string]: { DeleteRequest?: { Key?: { [attribute: string]: unknown } } }[];
-  };
-  const requests = requestItems["staged_changes"] ?? [];
+  const requests = command.input.RequestItems?.["staged_changes"] ?? [];
   return requests.flatMap((request) => {
-    const key = request.DeleteRequest?.Key?.["seq"];
+    const deleteRequest: unknown = request.DeleteRequest;
+    if (!isRecord(deleteRequest)) {
+      return [];
+    }
+    const keyRecord: unknown = deleteRequest["Key"];
+    if (!isRecord(keyRecord)) {
+      return [];
+    }
+    const key: unknown = keyRecord["seq"];
     return typeof key === "string" ? [key] : [];
   });
 }
@@ -51,10 +57,13 @@ describe("batchDeleteItems", () => {
       .mockImplementationOnce((command: unknown) => {
         const keys = requestKeys(command);
         deleted.push(keys[0] ?? "");
+        if (!(command instanceof BatchWriteCommand)) {
+          return Promise.reject(new Error("expected a BatchWriteCommand"));
+        }
         return Promise.resolve({
           UnprocessedItems: {
-            staged_changes: (command as BatchWriteCommand).input.RequestItems?.["staged_changes"]
-              ?.slice(1)
+            staged_changes: (command.input.RequestItems?.["staged_changes"] ?? [])
+              .slice(1)
               .map((request) => ({ DeleteRequest: request.DeleteRequest ?? { Key: {} } })),
           },
         });

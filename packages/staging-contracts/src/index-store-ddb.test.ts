@@ -219,6 +219,27 @@ describe("DynamoDBStagedIndexStore", () => {
     });
   });
 
+  it("lists a profile with a strongly consistent query", async () => {
+    const record = createRecord();
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({ Items: [record] });
+    const store = new DynamoDBStagedIndexStore({
+      ...options,
+      client: { send },
+    });
+
+    const result = await store.listByProfile("p1", { limit: 10, cursor: "item-1" });
+
+    expect(inputAt(send, 0)).toMatchObject({
+      TableName: "petroglyph-file-records",
+      KeyConditionExpression: "profileId = :profileId",
+      ExpressionAttributeValues: { ":profileId": "p1" },
+      Limit: 10,
+      ConsistentRead: true,
+      ExclusiveStartKey: { profileId: "p1", itemId: "item-1" },
+    });
+    expect(result).toEqual({ records: [record] });
+  });
+
   it("lists records under a path and removes them in one sweep", async () => {
     const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({});
     const store = new DynamoDBStagedIndexStore({

@@ -9,7 +9,7 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 /** S3 DeleteObjects accepts at most 1000 keys in one request. */
-export const S3_DELETE_BATCH_LIMIT = 1000;
+const S3_DELETE_BATCH_LIMIT = 1000;
 
 export interface StagedObjectStorePutResult {
   versionId?: string;

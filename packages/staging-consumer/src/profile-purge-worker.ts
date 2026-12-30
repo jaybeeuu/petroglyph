@@ -1,10 +1,11 @@
-import type { ProfilePurgeCompletion } from "@petroglyph/core";
+import type { ProfilePurgeCompletion, SyncProfile } from "@petroglyph/core";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import { errorLabel } from "./error-label.js";
 import { profilePurgeMessageSchema, type ProfileRef } from "./profile-purge-message.js";
 import type { PurgeOutcome } from "./profile-purge.js";
 
 export interface ProfilePurgeWorkerDeps {
+  readProfile: (profile: ProfileRef) => Promise<SyncProfile | null>;
   purge: (profile: ProfileRef) => Promise<PurgeOutcome>;
   sendContinuation: (profile: ProfileRef) => Promise<void>;
   markPurged: (profile: ProfileRef) => Promise<ProfilePurgeCompletion>;
@@ -23,12 +24,14 @@ function parseMessage(body: string): ProfileRef | undefined {
 }
 
 /**
- * The profile-purge worker: consumes one purge message per profile, runs one
- * bounded purge pass, and either enqueues a continuation when work remains or
- * writes `purgedAt` and returns success. A malformed message, a failed pass, a
- * failed continuation send, or an abnormal `markProfilePurged` outcome (missing
- * row or live row) reports that message as a batch item failure so SQS retries
- * it and moves it to the DLQ after `maxReceiveCount = 3`.
+ * The profile-purge worker: consumes one purge message per profile, reads the
+ * profile strongly to prove it is deleted, runs one bounded purge pass, and
+ * either enqueues a continuation when work remains or writes `purgedAt` and
+ * returns success. A missing or live profile never reaches the destructive
+ * pass and fails the message so SQS retries it and moves it to the DLQ after
+ * `maxReceiveCount = 3`. A malformed message, a failed pass, a failed
+ * continuation send, or an abnormal `markProfilePurged` outcome reports that
+ * message as a batch item failure too.
  *
  * Duplicate delivery and duplicate continuation are harmless: the purge
  * re-reads what remains, and marking an already-purged profile returns
@@ -51,6 +54,22 @@ export function createProfilePurgeWorkerHandler(
       }
 
       try {
+        const profileRow = await deps.readProfile(profile);
+        if (profileRow === null) {
+          log(
+            `[profile-purge] profile missing before purge profileId=${profile.profileId}; reporting failure`,
+          );
+          batchItemFailures.push({ itemIdentifier: record.messageId });
+          continue;
+        }
+        if (profileRow.deletedAt === undefined) {
+          log(
+            `[profile-purge] profile not deleted before purge profileId=${profile.profileId}; reporting failure`,
+          );
+          batchItemFailures.push({ itemIdentifier: record.messageId });
+          continue;
+        }
+
         const outcome = await deps.purge(profile);
         if (outcome.status === "exhausted") {
           await deps.sendContinuation(profile);

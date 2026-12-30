@@ -1,24 +1,25 @@
 import {
   deriveStagingPrefix,
-  S3_DELETE_BATCH_LIMIT,
   type StagedIndexStore,
   type StagedObjectStore,
   type StagedRecord,
 } from "@petroglyph/staging-contracts";
 
 /**
- * Staged rows read per page. One page becomes at most two S3 DeleteObjects
- * calls and at most forty BatchWriteItem calls of 25 rows, which keeps one
+ * Staged rows read per page. One page becomes at most one S3 DeleteObjects
+ * call and at most forty BatchWriteItem calls of 25 rows, which keeps one
  * invocation well inside the Lambda's 60-second timeout.
  */
 export const PURGE_PAGE_SIZE = 1000;
 
 /**
- * Objects one invocation deletes before handing the rest to a continuation
- * message. One S3 DeleteObjects call deletes up to 1000 objects, so this is
- * one object batch plus the row batches that follow it. When the budget runs
- * out the worker enqueues a continuation message and returns success; the next
- * pass re-reads what rows remain.
+ * Staged rows and objects one invocation deletes before handing the rest to a
+ * continuation message. One S3 DeleteObjects call deletes up to 1000 objects,
+ * so this is one object batch plus the row batches that follow it. A staged
+ * row whose key sits outside the profile prefix is deleted row-only and still
+ * counts against this budget. When the budget runs out the worker enqueues a
+ * continuation message and returns success; the next pass re-reads what rows
+ * remain.
  */
 export const PURGE_OBJECT_BUDGET = 1000;
 
@@ -85,7 +86,9 @@ export interface ProfilePurgeOptions {
  * itemId, its object is left alone, and the row is deleted anyway. The row is
  * unreachable garbage either way, and keeping it would hold the pass short of
  * zero for ever — the layout version is part of the key, so a version bump
- * alone puts every older row in this state.
+ * alone puts every older row in this state. Row-only deletes share the staged
+ * budget, so a mismatch-heavy profile still hands off a continuation instead of
+ * looping across every page in one invocation.
  */
 export async function purgeStagedStorageForProfile(
   options: ProfilePurgeOptions,
@@ -110,7 +113,7 @@ export async function purgeStagedStorageForProfile(
 
   await options.deltaCursors.delete(profileId);
 
-  let deletedObjects = 0;
+  let stagedRowsRemoved = 0;
   let cursor: string | undefined;
   for (;;) {
     const page = await options.index.listByProfile(profileId, {
@@ -126,6 +129,10 @@ export async function purgeStagedStorageForProfile(
     let budgetHit = false;
 
     for (const record of page.records) {
+      if (stagedRowsRemoved + objectDeletes.length + rowOnlyDeletes.length >= objectBudget) {
+        budgetHit = true;
+        break;
+      }
       if (!record.s3Key.startsWith(prefix)) {
         log(
           `[profile-purge] key outside prefix for profileId=${profileId} itemId=${record.itemId}; deleting the row only`,
@@ -133,18 +140,12 @@ export async function purgeStagedStorageForProfile(
         rowOnlyDeletes.push(record);
         continue;
       }
-      if (deletedObjects + objectDeletes.length >= objectBudget) {
-        budgetHit = true;
-        break;
-      }
       objectDeletes.push(record);
     }
 
-    for (let start = 0; start < objectDeletes.length; start += S3_DELETE_BATCH_LIMIT) {
-      const batch = objectDeletes.slice(start, start + S3_DELETE_BATCH_LIMIT);
-      await options.objectStore.deleteMany(batch.map((record) => record.s3Key));
+    if (objectDeletes.length > 0) {
+      await options.objectStore.deleteMany(objectDeletes.map((record) => record.s3Key));
     }
-    deletedObjects += objectDeletes.length;
 
     const rowsToDelete = [...objectDeletes, ...rowOnlyDeletes];
     if (rowsToDelete.length > 0) {
@@ -152,6 +153,7 @@ export async function purgeStagedStorageForProfile(
         profileId,
         rowsToDelete.map((record) => record.itemId),
       );
+      stagedRowsRemoved += rowsToDelete.length;
     }
 
     if (budgetHit) {
@@ -159,6 +161,9 @@ export async function purgeStagedStorageForProfile(
     }
     if (page.nextCursor === undefined) {
       return { status: "complete" };
+    }
+    if (stagedRowsRemoved >= objectBudget) {
+      return { status: "exhausted" };
     }
     cursor = page.nextCursor;
   }

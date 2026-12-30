@@ -134,6 +134,7 @@ export class DynamoDBStagedIndexStore implements StagedIndexStore {
         KeyConditionExpression: "profileId = :profileId",
         ExpressionAttributeValues: { ":profileId": profileId },
         Limit: options.limit ?? 1000,
+        ConsistentRead: true,
         ...(options.cursor === undefined
           ? {}
           : { ExclusiveStartKey: { profileId, itemId: options.cursor } }),

@@ -13,7 +13,7 @@ import {
   SQSClient,
 } from "@aws-sdk/client-sqs";
 import type { DynamoDBStreamEvent, SQSBatchResponse, SQSEvent, SQSRecord } from "aws-lambda";
-import { markProfilePurged } from "@petroglyph/core";
+import { getProfile, markProfilePurged } from "@petroglyph/core";
 import {
   DynamoDBStagedChangeLog,
   DynamoDBStagedIndexStore,
@@ -328,6 +328,8 @@ describe("profile purge SQS handoff, continuation and DLQ against LocalStack", (
     const queue = createProfilePurgeQueue({ client: sqs, queueUrl: options.queueUrl });
     const markTime = options.markTime ?? (() => PURGED_AT);
     return createProfilePurgeWorkerHandler({
+      readProfile: (profile) =>
+        getProfile(documentClient, SYNC_PROFILES_TABLE, profile.userId, profile.profileId),
       purge: (profile) =>
         purgeStagedStorageForProfile(
           {
@@ -385,6 +387,7 @@ describe("profile purge SQS handoff, continuation and DLQ against LocalStack", (
       throw new Error("expected the stream handler to enqueue a purge message");
     }
     expect(JSON.parse(requireString(message.Body, "a message body"))).toEqual(profile);
+    expect(await receiveMessage(queueUrl)).toBeUndefined();
 
     const worker = createWorker({ queueUrl });
     const workerResponse = await worker({ Records: [toSqsRecord(message)] });
@@ -518,11 +521,79 @@ describe("profile purge SQS handoff, continuation and DLQ against LocalStack", (
     expect(await index.listByProfile(profile.profileId)).toEqual({ records: [] });
   }, 60_000);
 
+  it("hands off a continuation for a mismatch-heavy profile instead of looping in one pass", async () => {
+    const profile: ProfileRef = { userId: "user-1", profileId: "profile-mismatch" };
+    const foreignProfile = "profile-foreign";
+    const { queueUrl } = await createQueuePair("purge-handoff-mismatch");
+    await documentClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: createProfileRow({ profileId: profile.profileId }),
+      }),
+    );
+    const records = ["a", "b", "c"].map((suffix) => ({
+      ...createStagedRecord(profile.profileId, suffix),
+      s3Key: `staging/v1/${foreignProfile}/notes/${suffix}.pdf`,
+    }));
+    for (const record of records) {
+      await index.upsert(record);
+      await objectStore.put(record.s3Key, PDF_BYTES, { contentType: "application/pdf" });
+    }
+    await sendMessage(queueUrl, profile);
+    const worker = createWorker({ queueUrl, objectBudget: 2 });
+
+    const firstMessage = await receiveMessage(queueUrl);
+    if (firstMessage === undefined) {
+      throw new Error("expected the initial purge message");
+    }
+    const firstResponse = await worker({ Records: [toSqsRecord(firstMessage)] });
+    await ackMessage(queueUrl, firstMessage);
+
+    expect(firstResponse.batchItemFailures).toEqual([]);
+    expect((await index.listByProfile(profile.profileId)).records).toHaveLength(1);
+    const beforeFinal = await documentClient.send(
+      new GetCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Key: { userId: profile.userId, profileId: profile.profileId },
+      }),
+    );
+    expect(beforeFinal.Item?.["purgedAt"]).toBeUndefined();
+
+    const continuation = await receiveMessage(queueUrl);
+    if (continuation === undefined) {
+      throw new Error("expected the worker to enqueue a continuation");
+    }
+    expect(JSON.parse(requireString(continuation.Body, "a continuation body"))).toEqual(profile);
+    const secondResponse = await worker({ Records: [toSqsRecord(continuation)] });
+    await ackMessage(queueUrl, continuation);
+
+    expect(secondResponse.batchItemFailures).toEqual([]);
+    expect((await index.listByProfile(profile.profileId)).records).toEqual([]);
+    const afterFinal = await documentClient.send(
+      new GetCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Key: { userId: profile.userId, profileId: profile.profileId },
+      }),
+    );
+    expect(afterFinal.Item?.["purgedAt"]).toBe(PURGED_AT);
+    for (const record of records) {
+      expect(await objectStore.get(record.s3Key)).not.toBeNull();
+    }
+  }, 60_000);
+
   it("moves a message to the real DLQ after maxReceiveCount 3 receives", async () => {
     const profile: ProfileRef = { userId: "user-1", profileId: "profile-poison" };
     const { queueUrl, dlqUrl } = await createQueuePair("purge-handoff-dlq");
+    await documentClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: createProfileRow({ profileId: profile.profileId }),
+      }),
+    );
     await sendMessage(queueUrl, profile);
     const failingWorker = createProfilePurgeWorkerHandler({
+      readProfile: (candidate) =>
+        getProfile(documentClient, SYNC_PROFILES_TABLE, candidate.userId, candidate.profileId),
       purge: () => Promise.reject(new Error("storage unavailable")),
       sendContinuation: () => Promise.resolve(),
       markPurged: () => Promise.resolve("purged"),
