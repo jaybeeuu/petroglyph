@@ -28,6 +28,7 @@ export {
 export type {
   ProfileAttributeValue,
   ProfileChanges,
+  ProfileDocumentClient,
   ProfileIndexDocumentClient,
   ProfileScanDocumentClient,
   ProfileSoftDelete,
