@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import type { UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import {
   getProfile,
   listProfiles,
@@ -38,6 +39,10 @@ function createProfile(overrides: Partial<SyncProfile> = {}): SyncProfile {
 
 type StoredRow = { [attribute: string]: unknown };
 
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
 /**
  * A small DynamoDB document-client double for the profile table. It evaluates
  * the condition and update expressions the real adapter sends, so a test
@@ -51,8 +56,8 @@ class InMemoryProfileTable implements ProfileDocumentClient {
 
   seed(...profiles: StoredRow[]): void {
     for (const profile of profiles) {
-      const userId = String(profile["userId"]);
-      const profileId = String(profile["profileId"]);
+      const userId = stringValue(profile["userId"]);
+      const profileId = stringValue(profile["profileId"]);
       this.#rows.set(this.#key(userId, profileId), { ...profile });
     }
   }
@@ -70,7 +75,7 @@ class InMemoryProfileTable implements ProfileDocumentClient {
     this.#queryPageSize = size;
   }
 
-  async send(command: GetCommand | PutCommand | QueryCommand | UpdateCommand): Promise<{
+  send(command: GetCommand | PutCommand | QueryCommand | UpdateCommand): Promise<{
     Item?: { [key: string]: unknown };
     Items?: { [key: string]: unknown }[];
     LastEvaluatedKey?: { [key: string]: unknown };
@@ -78,22 +83,24 @@ class InMemoryProfileTable implements ProfileDocumentClient {
     const failure = this.#nextFailure;
     if (failure !== undefined) {
       this.#nextFailure = undefined;
-      throw failure;
+      return Promise.reject(failure);
     }
 
     if (command instanceof GetCommand) {
       const key = command.input.Key;
-      const row = this.#rows.get(this.#key(String(key?.["userId"]), String(key?.["profileId"])));
-      return row === undefined ? {} : { Item: { ...row } };
+      const row = this.#rows.get(
+        this.#key(stringValue(key?.["userId"]), stringValue(key?.["profileId"])),
+      );
+      return Promise.resolve(row === undefined ? {} : { Item: { ...row } });
     }
 
     if (command instanceof PutCommand) {
       const item = command.input.Item;
       if (item === undefined) {
-        throw new Error("PutCommand carried no Item");
+        return Promise.reject(new Error("PutCommand carried no Item"));
       }
       this.seed({ ...item });
-      return {};
+      return Promise.resolve({});
     }
 
     if (command instanceof QueryCommand) {
@@ -101,52 +108,56 @@ class InMemoryProfileTable implements ProfileDocumentClient {
       const input = command.input;
       const keyMatch = /(\w+)\s*=\s*(:\w+)/.exec(input.KeyConditionExpression ?? "");
       if (keyMatch === null) {
-        throw new Error(`unexpected key condition ${String(input.KeyConditionExpression)}`);
+        return Promise.reject(
+          new Error(`unexpected key condition ${String(input.KeyConditionExpression)}`),
+        );
       }
       const keyAttribute = keyMatch[1] ?? "";
       const keyPlaceholder = keyMatch[2] ?? "";
-      const keyValue = input.ExpressionAttributeValues?.[keyPlaceholder];
+      const keyValue: unknown = input.ExpressionAttributeValues?.[keyPlaceholder];
       const matching = [...this.#rows.values()]
         .filter((row) => row[keyAttribute] === keyValue)
         .filter((row) => this.#filterHolds(input.FilterExpression, row))
         .sort((left, right) =>
-          String(left["profileId"] ?? "").localeCompare(String(right["profileId"] ?? "")),
+          stringValue(left["profileId"]).localeCompare(stringValue(right["profileId"])),
         );
 
-      const start = input.ExclusiveStartKey?.["profileId"];
+      const startValue: unknown = input.ExclusiveStartKey?.["profileId"];
       const remaining =
-        start === undefined
+        typeof startValue !== "string"
           ? matching
-          : matching.filter((row) => String(row["profileId"] ?? "") > String(start));
+          : matching.filter((row) => stringValue(row["profileId"]) > startValue);
       const pageSize = this.#queryPageSize;
       if (pageSize === undefined) {
-        return { Items: remaining.map((row) => ({ ...row })) };
+        return Promise.resolve({ Items: remaining.map((row) => ({ ...row })) });
       }
       const page = remaining.slice(0, pageSize);
       const last = page.at(-1);
       const hasMore = remaining.length > page.length;
-      return {
+      return Promise.resolve({
         Items: page.map((row) => ({ ...row })),
         ...(hasMore && last !== undefined
           ? { LastEvaluatedKey: { userId: last["userId"], profileId: last["profileId"] } }
           : {}),
-      };
+      });
     }
 
     // UpdateCommand
     const key = command.input.Key;
-    const userId = String(key?.["userId"]);
-    const profileId = String(key?.["profileId"]);
+    const userId = stringValue(key?.["userId"]);
+    const profileId = stringValue(key?.["profileId"]);
     const storageKey = this.#key(userId, profileId);
     const existing = this.#rows.get(storageKey);
     if (!this.#conditionHolds(command.input.ConditionExpression, existing)) {
-      throw createConditionalCheckFailure();
+      return Promise.reject(createConditionalCheckFailure());
     }
     if (existing === undefined) {
-      throw new Error("an update without a stored row should have failed its condition");
+      return Promise.reject(
+        new Error("an update without a stored row should have failed its condition"),
+      );
     }
     this.#applyUpdate(existing, command);
-    return {};
+    return Promise.resolve({});
   }
 
   #key(userId: string, profileId: string): string {
@@ -193,7 +204,7 @@ class InMemoryProfileTable implements ProfileDocumentClient {
     const removeMatch = /REMOVE\s+(.+?)(?=\s+SET\b|$)/.exec(expression);
     if (removeMatch !== null) {
       for (const namePart of (removeMatch[1] ?? "").split(",")) {
-        delete row[resolveName(namePart.trim())];
+        Reflect.deleteProperty(row, resolveName(namePart.trim()));
       }
     }
   }

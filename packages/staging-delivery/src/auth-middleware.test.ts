@@ -110,10 +110,8 @@ describe("staging delivery auth middleware", () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ files: [], nextToken: null });
-    expect(mockSend).toHaveBeenCalledWith(
-      expect.objectContaining({
-        input: expect.objectContaining({ Key: { userId: "user-123", profileId: "p1" } }),
-      }),
-    );
+    expect(mockSend.mock.calls[0]?.[0]).toMatchObject({
+      input: { Key: { userId: "user-123", profileId: "p1" } },
+    });
   });
 });

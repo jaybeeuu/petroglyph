@@ -154,10 +154,18 @@ async function makePluginWithDestination(destinationVaultPath: string): Promise<
  * A fetch stub for the URLs one sync touches: the sync trigger, GET /files and
  * the presigned download, so one test can drive the whole write path.
  */
+function fetchRequestUrl(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
+
 function fetchStub(
   implementation: (url: string) => Promise<Response>,
 ): ReturnType<typeof vi.fn<typeof fetch>> {
-  return vi.fn<typeof fetch>().mockImplementation((input) => implementation(String(input)));
+  return vi
+    .fn<typeof fetch>()
+    .mockImplementation((input) => implementation(fetchRequestUrl(input)));
 }
 
 function stubSyncFetch(files: FeedEntry[]): typeof fetch {
@@ -712,19 +720,17 @@ describe("openOneDriveAuthUrl", () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
     vi.stubGlobal("window", { open: vi.fn() });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ url: "https://onedrive.auth.url" }),
-    });
+    const fetchMock = fetchStub(() =>
+      Promise.resolve(jsonResponse({ url: "https://onedrive.auth.url" })),
+    );
+    global.fetch = fetchMock;
 
     await plugin.openOneDriveAuthUrl();
 
-    expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/onedrive/auth-url",
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: "Bearer jwt-token" }),
-      }),
-    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.petroglyph.page/onedrive/auth-url");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      headers: { Authorization: "Bearer jwt-token" },
+    });
     expect(window.open).toHaveBeenCalledWith("https://onedrive.auth.url", "_blank");
   });
 
@@ -788,18 +794,17 @@ describe("handleOneDriveCallback", () => {
   it("calls POST /onedrive/connect with JWT Bearer and params", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
 
-    global.fetch = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    const fetchMock = fetchStub(() => Promise.resolve(jsonResponse({})));
+    global.fetch = fetchMock;
 
     await plugin.handleOneDriveCallback({ code: "abc", state: "xyz" });
 
-    expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/onedrive/connect",
-      expect.objectContaining({
-        method: "POST",
-        headers: expect.objectContaining({ Authorization: "Bearer jwt-token" }),
-        body: JSON.stringify({ code: "abc", state: "xyz" }),
-      }),
-    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.petroglyph.page/onedrive/connect");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: "POST",
+      headers: { Authorization: "Bearer jwt-token" },
+      body: JSON.stringify({ code: "abc", state: "xyz" }),
+    });
   });
 
   it("prompts for a profile and starts no sync poll when the list is empty", async () => {
@@ -875,19 +880,17 @@ describe("pollStatus", () => {
   it("calls GET /status with JWT Bearer", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ oneDrive: { connected: true } }),
-    });
+    const fetchMock = fetchStub(() =>
+      Promise.resolve(jsonResponse({ oneDrive: { connected: true } })),
+    );
+    global.fetch = fetchMock;
 
     await plugin.pollStatus();
 
-    expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/status",
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: "Bearer jwt-token" }),
-      }),
-    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.petroglyph.page/status");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      headers: { Authorization: "Bearer jwt-token" },
+    });
   });
 
   it("updates oneDriveConnected from response and saves data", async () => {

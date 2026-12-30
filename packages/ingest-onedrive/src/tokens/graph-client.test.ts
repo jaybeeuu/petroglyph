@@ -33,12 +33,10 @@ describe("MicrosoftGraphClient", () => {
 
     expect(result.status).toBe(200);
     expect(fetchFn).toHaveBeenCalledTimes(1);
-    expect(fetchFn).toHaveBeenCalledWith(
-      "https://graph.microsoft.com/v1.0/me/drive/root/delta",
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: "Bearer tok-1" }),
-      }),
-    );
+    expect(fetchFn.mock.calls[0]?.[0]).toBe("https://graph.microsoft.com/v1.0/me/drive/root/delta");
+    expect(fetchFn.mock.calls[0]?.[1]).toMatchObject({
+      headers: { Authorization: "Bearer tok-1" },
+    });
   });
 
   it("on 401 force-refreshes once, retries once with the fresh token, then surfaces a repeated 401", async () => {

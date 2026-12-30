@@ -3,8 +3,10 @@ import type { SyncProfile } from "@petroglyph/core";
 
 const testState = vi.hoisted(() => ({
   dynamo: {
-    send: (_command: unknown): Promise<unknown> =>
-      Promise.reject(new Error("test client not initialised")),
+    send: (command: unknown): Promise<unknown> => {
+      void command;
+      return Promise.reject(new Error("test client not initialised"));
+    },
   },
 }));
 

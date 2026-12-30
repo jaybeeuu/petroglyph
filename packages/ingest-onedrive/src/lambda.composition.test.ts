@@ -200,12 +200,12 @@ function cursorLinksWritten(): string[] {
   for (const [command] of mockDocSend.mock.calls) {
     if (command instanceof TransactWriteCommand) {
       for (const item of command.input.TransactItems ?? []) {
-        const link = item.Update?.ExpressionAttributeValues?.[":deltaLink"];
+        const link: unknown = item.Update?.ExpressionAttributeValues?.[":deltaLink"];
         if (typeof link === "string") links.push(link);
       }
     }
     if (command instanceof UpdateCommand && command.input.TableName === TABLES.deltaTokens) {
-      const link = command.input.ExpressionAttributeValues?.[":deltaLink"];
+      const link: unknown = command.input.ExpressionAttributeValues?.[":deltaLink"];
       if (typeof link === "string") links.push(link);
     }
   }

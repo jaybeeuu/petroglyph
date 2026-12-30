@@ -10,6 +10,10 @@ import type { SyncProfile } from "@petroglyph/core";
 
 type StoredRow = { [attribute: string]: unknown };
 
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
 interface TableConfig {
   partitionKey: string;
   sortKey?: string;
@@ -75,6 +79,7 @@ export class InMemoryDynamo {
     Items?: StoredRow[];
     LastEvaluatedKey?: StoredRow;
   }> {
+    await Promise.resolve();
     this.#interceptor?.(command, this);
 
     if (command instanceof GetCommand) {
@@ -109,14 +114,15 @@ export class InMemoryDynamo {
       }
       const attribute = match[1] ?? "";
       const placeholder = match[2] ?? "";
-      const expected = input.ExpressionAttributeValues?.[placeholder];
+      const expected: unknown = input.ExpressionAttributeValues?.[placeholder];
+      const sortKey = config.sortKey;
       const rows = [...this.#tableRows(tableName).values()]
         .filter((row) => row[attribute] === expected)
         .filter((row) => this.#conditionHolds(input.FilterExpression, row, input))
         .sort((left, right) =>
-          config.sortKey === undefined
+          sortKey === undefined
             ? 0
-            : String(left[config.sortKey] ?? "").localeCompare(String(right[config.sortKey] ?? "")),
+            : stringValue(left[sortKey]).localeCompare(stringValue(right[sortKey])),
         );
       return { Items: rows.map((row) => ({ ...row })) };
     }
@@ -216,7 +222,7 @@ export class InMemoryDynamo {
     const removeMatch = /REMOVE\s+(.+?)(?=\s+SET\b|$)/.exec(expression);
     if (removeMatch !== null) {
       for (const namePart of (removeMatch[1] ?? "").split(",")) {
-        delete row[resolveName(namePart.trim())];
+        Reflect.deleteProperty(row, resolveName(namePart.trim()));
       }
     }
   }
