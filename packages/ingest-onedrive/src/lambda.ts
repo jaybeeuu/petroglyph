@@ -23,6 +23,7 @@ import { OAuthTokenClient } from "./tokens/token-client.js";
 import { isAllowedGraphLink, MicrosoftGraphClient } from "./tokens/graph-client.js";
 import { DynamoDBDeltaCursorStore } from "./delta/delta-cursor-store-ddb.js";
 import { runDeltaSync, type DeltaSyncResult } from "./adapter/sync.js";
+import { errorLabel } from "./error-label.js";
 
 /**
  * The 6ra adapter lambda shell: one bell/Sync-Now message per connection →
@@ -81,14 +82,6 @@ export function createAdapterHandler(deps: {
     }
     return { batchItemFailures };
   };
-}
-
-/**
- * The error's name only: a fetch or URL error's message can echo a raw resume
- * link carrying a Graph delta token, so never log its message or stack.
- */
-function errorLabel(error: unknown): string {
-  return error instanceof Error ? error.name : "unknown error";
 }
 
 /**

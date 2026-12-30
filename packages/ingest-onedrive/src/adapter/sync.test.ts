@@ -458,7 +458,10 @@ describe("runDeltaSync — adapter driver", () => {
     expect(harness.documents.map((document) => document.id)).toEqual(["p1:item-1:file"]);
     // A missing eTag breaks the page contract and silences the next update, so
     // the line names the item and stays above an operator's WARN filter.
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining("no eTag"));
+    expect(log.error).toHaveBeenCalledWith(
+      "[adapter] item item-1 has no eTag; emission id p1:item-1:file is unversioned and a later update will be suppressed as a duplicate",
+    );
+    expect(log.error).toHaveBeenCalledTimes(1);
     expect(log.warn).not.toHaveBeenCalled();
   });
 
@@ -575,11 +578,10 @@ describe("runDeltaSync — adapter driver", () => {
       log,
     });
 
+    expect(log.error).toHaveBeenCalledTimes(1);
     expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining("delta walk failed for profile p1"),
+      "[adapter] delta walk failed for profile p1 after 0 page(s): reason=page-status status=500 unresolved=0",
     );
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining("after 0 page(s)"));
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining("status=500"));
     expect(log.warn).not.toHaveBeenCalled();
     expect(log.info).not.toHaveBeenCalled();
   });
@@ -606,8 +608,10 @@ describe("runDeltaSync — adapter driver", () => {
       log,
     });
 
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("1 page(s) completed"));
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("continuation enqueued"));
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith(
+      "[adapter] delta walk deferred for profile p1: 1 page(s) completed, more remain — continuation enqueued",
+    );
     expect(requestContinuation).toHaveBeenCalledWith({
       connection: { userId: "u1", provider: "onedrive" },
       profileId: "p1",
@@ -858,6 +862,51 @@ describe("runDeltaSync — adapter driver", () => {
     expect(log.info).toHaveBeenCalledWith("[adapter] delta walk stopped for deleted profile p1");
   });
 
+  it("enqueues no continuation bell when the profile is deleted after the walk's last page check, before the continuation send", async () => {
+    const guard = { tableName: "sync-profiles", userId: "u1", profileId: "p1" };
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.nextLink": SECOND_PAGE }));
+      },
+    };
+    let checks = 0;
+    const continuations: DeltaContinuation[] = [];
+    const log = createLoggerStub();
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: makeDeltaCursorStore(),
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [{ ...profile, guard }],
+      isProfileLive: () => {
+        checks += 1;
+        // The walk checks before requesting the page and after handling it; the
+        // third check is the adapter's re-check immediately before the send.
+        return Promise.resolve(checks <= 2);
+      },
+      initialUrl: INITIAL_URL,
+      pageBudget: 1,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+      log,
+    });
+
+    expect(requested).toEqual([INITIAL_URL]);
+    expect(continuations).toEqual([]);
+    expect(result).toMatchObject({
+      outcome: "completed",
+      pagesCompleted: 1,
+      pagesRemaining: 0,
+    });
+    expect(log.info).toHaveBeenCalledWith("[adapter] delta walk stopped for deleted profile p1");
+  });
+
   it("does not fan out a continuation bell for a remaining profile already deleted", async () => {
     const liveGuard = { tableName: "sync-profiles", userId: "u1", profileId: "p1" };
     const deletedGuard = { tableName: "sync-profiles", userId: "u1", profileId: "p2" };
@@ -898,6 +947,7 @@ describe("runDeltaSync — adapter driver", () => {
       expect.objectContaining({ deltaLink: DELTA_LINK }),
       liveGuard,
     );
+    expect(log.info).toHaveBeenCalledTimes(1);
     expect(log.info).toHaveBeenCalledWith("[adapter] skipped continuation for deleted profile p2");
     expect(result.outcome).toBe("completed");
   });

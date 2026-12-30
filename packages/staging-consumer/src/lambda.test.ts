@@ -74,7 +74,7 @@ describe("forwarder lambda handler", () => {
     const queue = queueSpy();
     queue.send.mockRejectedValueOnce(new Error("queue unavailable"));
 
-    const handler = createForwarderHandler({ queue });
+    const handler = createForwarderHandler({ queue, log: () => undefined });
 
     const response = await handler({
       Records: [
@@ -87,6 +87,28 @@ describe("forwarder lambda handler", () => {
     });
 
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "100001" }]);
+  });
+
+  it("logs only the error name when forwarding a row fails, never the raw error message", async () => {
+    const queue = queueSpy();
+    queue.send.mockRejectedValueOnce(
+      Object.assign(new Error("SQS denied for https://sqs.example/?token=secret-forward"), {
+        name: "AccessDeniedException",
+      }),
+    );
+    const logged: string[] = [];
+    const handler = createForwarderHandler({
+      queue,
+      log: (message) => {
+        logged.push(message);
+      },
+    });
+
+    const response = await handler({ Records: [createStreamEvent()] });
+
+    expect(response.batchItemFailures).toEqual([{ itemIdentifier: "100001" }]);
+    expect(logged).toEqual(["[forwarder] failed to forward row: AccessDeniedException"]);
+    expect(logged.join("\n")).not.toContain("secret-forward");
   });
 
   it("ignores MODIFY/REMOVE rows on the immutable log without failing them", async () => {

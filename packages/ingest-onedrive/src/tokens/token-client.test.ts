@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { ZodError } from "zod";
 import { OAuthTokenClient } from "./token-client.js";
 
 const okResponse = (body: unknown, status = 200): Response =>
@@ -56,7 +57,9 @@ describe("OAuthTokenClient", () => {
     const fetchFn = vi.fn().mockResolvedValue(okResponse({ error: "server_error" }, 502));
     const client = new OAuthTokenClient({ ...options, fetchFn });
 
-    await expect(client.requestTokens("refresh-1")).rejects.toThrow();
+    await expect(client.requestTokens("refresh-1")).rejects.toThrow(
+      "Token request failed with status 502",
+    );
   });
 
   it("rejects a malformed success body via zod", async () => {
@@ -67,13 +70,13 @@ describe("OAuthTokenClient", () => {
       );
     const client = new OAuthTokenClient({ ...options, fetchFn });
 
-    await expect(client.requestTokens("refresh-1")).rejects.toThrow();
+    await expect(client.requestTokens("refresh-1")).rejects.toThrow(ZodError);
   });
 
   it("rejects a non-JSON body on success", async () => {
     const fetchFn = vi.fn().mockResolvedValue(new Response("<html>oops</html>", { status: 200 }));
     const client = new OAuthTokenClient({ ...options, fetchFn });
 
-    await expect(client.requestTokens("refresh-1")).rejects.toThrow();
+    await expect(client.requestTokens("refresh-1")).rejects.toThrow(SyntaxError);
   });
 });
