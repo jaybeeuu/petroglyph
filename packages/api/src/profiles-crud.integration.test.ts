@@ -25,7 +25,7 @@ interface StoredProfile {
 }
 
 describe("profiles CRUD against LocalStack DynamoDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let dynamo: DynamoDBDocumentClient;
   let privateKey: CryptoKey;
 
@@ -65,7 +65,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
     resetKeyCache();
   }, 30_000);
@@ -93,7 +93,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       retainedFlag: true,
       retainedText: "kept across the update",
     });
-  });
+  }, 30_000);
 
   it("keeps an out-of-schema attribute when a profile is activated", async () => {
     const userId = "user-activate";
@@ -108,7 +108,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     const stored = await readStoredProfile("profile-activate", userId);
     expect(stored["active"]).toBe(true);
     expect(stored["retainedFlag"]).toBe(true);
-  });
+  }, 30_000);
 
   it("creates a profile with every attribute a new profile needs", async () => {
     const newUserId = "user-without-profiles";
@@ -135,7 +135,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     // The destination is the plugin's own state, so the row carries none.
     expect(stored).not.toHaveProperty("destinationVaultPath");
     expect(stored["createdAt"]).toEqual(expect.any(String));
-  });
+  }, 30_000);
 
   it("promotes the newest remaining profile without clearing an out-of-schema attribute", async () => {
     const userId = "user-delete";
@@ -159,7 +159,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     const promoted = await readStoredProfile("profile-newest", userId);
     expect(promoted["active"]).toBe(true);
     expect(promoted["retainedFlag"]).toBe(true);
-  });
+  }, 30_000);
 
   it("sets deletedAt and keeps the row instead of removing it", async () => {
     const userId = "user-soft-delete";
@@ -171,7 +171,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     const stored = await findStoredProfile("profile-soft", userId);
     expect(stored).not.toBeNull();
     expect(stored?.["deletedAt"]).toEqual(expect.any(String));
-  });
+  }, 30_000);
 
   it("answers a repeat delete with 200 and keeps the first deletedAt", async () => {
     const userId = "user-repeat-delete";
@@ -188,7 +188,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     expect((await readStoredProfile("profile-repeat", userId))["deletedAt"]).toBe(
       "2024-03-03T00:00:00.000Z",
     );
-  });
+  }, 30_000);
 
   it("keeps a deleted profile out of the list but readable by id", async () => {
     const userId = "user-reader-guard";
@@ -208,7 +208,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       profileId: "profile-deleted",
       deletedAt: "2024-05-05T00:00:00.000Z",
     });
-  });
+  }, 30_000);
 
   it("refuses a mutation on a deleted profile and leaves its attributes alone", async () => {
     const userId = "user-frozen";
@@ -224,7 +224,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       name: "Before",
       deletedAt: "2024-04-04T00:00:00.000Z",
     });
-  });
+  }, 30_000);
 
   it("answers a flat 410 for a deleted active profile asked to deactivate", async () => {
     const userId = "user-deleted-active-put";
@@ -250,7 +250,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       active: true,
       deletedAt: "2024-04-04T00:00:00.000Z",
     });
-  });
+  }, 30_000);
 
   it("refuses to deactivate a live active profile with 409", async () => {
     const userId = "user-live-active-put";
@@ -268,7 +268,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       error: "Cannot deactivate the active profile; activate another profile instead",
     });
     expect(await readStoredProfile("profile-live-active", userId)).toMatchObject({ active: true });
-  });
+  }, 30_000);
 
   it("converges a retried delete after a partial failure without rewriting deletedAt", async () => {
     const userId = "user-partial-delete";
@@ -309,7 +309,29 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
       }),
     );
     expect(leftover.Item).toBeUndefined();
-  });
+  }, 30_000);
+
+  it("rejects a direct update of a soft-deleted row without changing it", async () => {
+    const userId = "user-deleted-direct";
+    await putStoredProfile(
+      {
+        profileId: "profile-deleted-direct",
+        name: "Before",
+        deletedAt: "2024-04-04T00:00:00.000Z",
+      },
+      userId,
+    );
+
+    await expect(
+      updateProfile(dynamo, SYNC_PROFILES_TABLE, userId, "profile-deleted-direct", {
+        name: "After",
+      }),
+    ).rejects.toMatchObject({ name: "ConditionalCheckFailedException" });
+    expect(await readStoredProfile("profile-deleted-direct", userId)).toMatchObject({
+      name: "Before",
+      deletedAt: "2024-04-04T00:00:00.000Z",
+    });
+  }, 30_000);
 
   it("refuses a profile update when the row is not there instead of writing a partial row", async () => {
     const userId = "user-missing-row";
@@ -321,7 +343,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     ).rejects.toMatchObject({ name: "ConditionalCheckFailedException" });
 
     expect(await findStoredProfile("profile-absent", userId)).toBeNull();
-  });
+  }, 30_000);
 
   it("creates a profile row that does not exist yet", async () => {
     const profile: SyncProfile = {
@@ -340,7 +362,7 @@ describe("profiles CRUD against LocalStack DynamoDB", () => {
     await putProfile(dynamo, SYNC_PROFILES_TABLE, profile);
 
     expect(await findStoredProfile("profile-put", "user-put")).toEqual(profile);
-  });
+  }, 30_000);
 
   async function request(
     method: string,

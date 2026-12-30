@@ -1,4 +1,7 @@
-import { ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
+import {
+  ConditionalCheckFailedException,
+  ResourceNotFoundException,
+} from "@aws-sdk/client-dynamodb";
 import {
   BatchWriteCommand,
   DeleteCommand,
@@ -293,5 +296,20 @@ describe("POST /sync/reset", () => {
     expect(response.status).toBe(200);
     expect(deltaTokenUpdates()).toHaveLength(1);
     expect(deltaRowDeletes()).toHaveLength(0);
+  });
+
+  it("succeeds when the delta-token table is gone", async () => {
+    mockTables({
+      profiles: [{ profileId: PROFILE_ONE, userId: "user-42" }],
+      deltaTokenUpdateError: new ResourceNotFoundException({
+        message: "The table is not found",
+        $metadata: {},
+      }),
+    });
+
+    const response = await postReset("server");
+
+    expect(response.status).toBe(200);
+    expect(deltaTokenUpdates()).toHaveLength(1);
   });
 });
