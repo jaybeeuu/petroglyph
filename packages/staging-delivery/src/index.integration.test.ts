@@ -99,7 +99,7 @@ function apiGatewayEvent(
 }
 
 describe("delivery app handler against LocalStack S3 + staged records", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let handler: ReturnType<typeof handle>;
   let authorization: string;
   let authorization2: string;
@@ -219,7 +219,7 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
   }, 30_000);
 
@@ -369,16 +369,20 @@ describe("delivery app handler against LocalStack S3 + staged records", () => {
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(reuploadedBytes);
   }, 60_000);
 
-  it("answers 410 for a soft-deleted profile and 404 for an unknown one", async () => {
+  it("answers 410 for a soft-deleted profile", async () => {
     const deleted = await handler(
       apiGatewayEvent("GET", `/profiles/${DELETED_PROFILE_ID}/files`, authorization),
     );
+
     expect(deleted.statusCode).toBe(410);
     expect(JSON.parse(deleted.body)).toMatchObject({ error: { code: "profile_deleted" } });
+  }, 60_000);
 
+  it("answers 404 for an unknown profile", async () => {
     const unknown = await handler(
       apiGatewayEvent("GET", "/profiles/no-such-profile/files", authorization),
     );
+
     expect(unknown.statusCode).toBe(404);
   }, 60_000);
 });
