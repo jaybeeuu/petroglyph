@@ -858,6 +858,51 @@ describe("runDeltaSync — adapter driver", () => {
     expect(log.info).toHaveBeenCalledWith("[adapter] delta walk stopped for deleted profile p1");
   });
 
+  it("enqueues no continuation bell when the profile is deleted after the walk's last page check, before the continuation send", async () => {
+    const guard = { tableName: "sync-profiles", userId: "u1", profileId: "p1" };
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.nextLink": SECOND_PAGE }));
+      },
+    };
+    let checks = 0;
+    const continuations: DeltaContinuation[] = [];
+    const log = createLoggerStub();
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: makeDeltaCursorStore(),
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [{ ...profile, guard }],
+      isProfileLive: () => {
+        checks += 1;
+        // The walk checks before requesting the page and after handling it; the
+        // third check is the adapter's re-check immediately before the send.
+        return Promise.resolve(checks <= 2);
+      },
+      initialUrl: INITIAL_URL,
+      pageBudget: 1,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+      log,
+    });
+
+    expect(requested).toEqual([INITIAL_URL]);
+    expect(continuations).toEqual([]);
+    expect(result).toMatchObject({
+      outcome: "completed",
+      pagesCompleted: 1,
+      pagesRemaining: 0,
+    });
+    expect(log.info).toHaveBeenCalledWith("[adapter] delta walk stopped for deleted profile p1");
+  });
+
   it("does not fan out a continuation bell for a remaining profile already deleted", async () => {
     const liveGuard = { tableName: "sync-profiles", userId: "u1", profileId: "p1" };
     const deletedGuard = { tableName: "sync-profiles", userId: "u1", profileId: "p2" };

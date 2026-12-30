@@ -220,6 +220,13 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   }
 
   if (walk.resumeLink !== undefined) {
+    // Re-read liveness immediately before the continuation send: a delete can
+    // land after the walk's post-page check. A delete in the remaining gap still
+    // has an unavoidable window, but the bell it leaves is a single no-op whose
+    // invocation re-checks liveness and writes nothing.
+    if (!(await isLiveProfile(profile.guard, options.isProfileLive))) {
+      return reportCancelled(profile.profileId);
+    }
     // A deferred walk leaves the cursor row untouched: the row holds only the
     // terminal `@odata.deltaLink` of a finished walk, and the continuation bell
     // carries this walk's transient `@odata.nextLink`. Every change this
