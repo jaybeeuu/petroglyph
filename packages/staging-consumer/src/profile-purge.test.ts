@@ -346,6 +346,31 @@ describe("purgeStagedStorageForProfile", () => {
     expect(fixture.remainingRows("p1")).toEqual([]);
   });
 
+  it("bounds prefix-mismatched row deletes to the budget and hands off the rest", async () => {
+    const foreignKeys = ["a", "b", "c"].map((name) => `staging/v1/p2/notes/${name}.pdf`);
+    const fixture = createPurgeFixture(
+      foreignKeys.map((s3Key, position) =>
+        createStagedRecord({ profileId: "p1", itemId: `item-${position + 1}`, s3Key }),
+      ),
+      foreignKeys,
+    );
+
+    const firstPass = await purgeStagedStorageForProfile({ ...fixture, objectBudget: 2 }, "p1");
+
+    expect(firstPass).toEqual({ status: "exhausted" });
+    expect(fixture.remainingRows("p1").map((record) => record.itemId)).toEqual(["item-3"]);
+    expect(fixture.objectKeys()).toEqual(foreignKeys);
+    expect(
+      fixture.operations.filter((operation) => operation.startsWith("delete-objects:")),
+    ).toEqual([]);
+
+    const secondPass = await purgeStagedStorageForProfile({ ...fixture, objectBudget: 2 }, "p1");
+
+    expect(secondPass).toEqual({ status: "complete" });
+    expect(fixture.remainingRows("p1")).toEqual([]);
+    expect(fixture.objectKeys()).toEqual(foreignKeys);
+  });
+
   it("removes staged changes, event-log rows and the delta cursor before staged objects and rows", async () => {
     const fixture = createPurgeFixture(
       [
