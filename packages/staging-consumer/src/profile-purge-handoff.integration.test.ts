@@ -13,7 +13,7 @@ import {
   SQSClient,
 } from "@aws-sdk/client-sqs";
 import type { DynamoDBStreamEvent, SQSBatchResponse, SQSEvent, SQSRecord } from "aws-lambda";
-import { markProfilePurged } from "@petroglyph/core";
+import { getProfile, markProfilePurged } from "@petroglyph/core";
 import {
   DynamoDBStagedChangeLog,
   DynamoDBStagedIndexStore,
@@ -328,6 +328,8 @@ describe("profile purge SQS handoff, continuation and DLQ against LocalStack", (
     const queue = createProfilePurgeQueue({ client: sqs, queueUrl: options.queueUrl });
     const markTime = options.markTime ?? (() => PURGED_AT);
     return createProfilePurgeWorkerHandler({
+      readProfile: (profile) =>
+        getProfile(documentClient, SYNC_PROFILES_TABLE, profile.userId, profile.profileId),
       purge: (profile) =>
         purgeStagedStorageForProfile(
           {
@@ -521,8 +523,16 @@ describe("profile purge SQS handoff, continuation and DLQ against LocalStack", (
   it("moves a message to the real DLQ after maxReceiveCount 3 receives", async () => {
     const profile: ProfileRef = { userId: "user-1", profileId: "profile-poison" };
     const { queueUrl, dlqUrl } = await createQueuePair("purge-handoff-dlq");
+    await documentClient.send(
+      new PutCommand({
+        TableName: SYNC_PROFILES_TABLE,
+        Item: createProfileRow({ profileId: profile.profileId }),
+      }),
+    );
     await sendMessage(queueUrl, profile);
     const failingWorker = createProfilePurgeWorkerHandler({
+      readProfile: (candidate) =>
+        getProfile(documentClient, SYNC_PROFILES_TABLE, candidate.userId, candidate.profileId),
       purge: () => Promise.reject(new Error("storage unavailable")),
       sendContinuation: () => Promise.resolve(),
       markPurged: () => Promise.resolve("purged"),

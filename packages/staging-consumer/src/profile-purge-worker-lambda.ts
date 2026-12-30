@@ -2,7 +2,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { SQSClient } from "@aws-sdk/client-sqs";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { markProfilePurged } from "@petroglyph/core";
+import { getProfile, markProfilePurged } from "@petroglyph/core";
 import {
   DynamoDBStagedChangeLog,
   DynamoDBStagedIndexStore,
@@ -45,7 +45,7 @@ function requiredEnv(name: string): string {
  */
 function createWorkerDependencies(): Pick<
   ProfilePurgeWorkerDeps,
-  "purge" | "sendContinuation" | "markPurged"
+  "readProfile" | "purge" | "sendContinuation" | "markPurged"
 > {
   const client = docClient();
   const syncProfilesTable = requiredEnv("SYNC_PROFILES_TABLE");
@@ -75,6 +75,8 @@ function createWorkerDependencies(): Pick<
   });
 
   return {
+    readProfile: (profile) =>
+      getProfile(client, syncProfilesTable, profile.userId, profile.profileId),
     purge: (profile) =>
       purgeStagedStorageForProfile(
         { index, objectStore, stagedChanges, eventLog, deltaCursors },
