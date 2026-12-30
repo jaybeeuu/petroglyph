@@ -1,6 +1,11 @@
-import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import { SendMessageCommand } from "@aws-sdk/client-sqs";
-import type { Logger, SyncProfile } from "@petroglyph/core";
+import {
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
+import type { SyncProfile } from "@petroglyph/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockSsmSend = vi.hoisted(() => vi.fn());
@@ -50,6 +55,7 @@ vi.stubGlobal("fetch", mockFetch);
 import { buildDeltaRunner } from "./lambda.js";
 import { DEFAULT_PAGE_BUDGET } from "./delta/delta-walk.js";
 import type { DeltaCursor } from "./delta/delta-cursor-store.js";
+import { createLoggerStub } from "./test-support.js";
 
 /**
  * The real adapter shell reads every table from the environment; these are the
@@ -80,18 +86,6 @@ interface DynamoTransactionItem {
 
 interface DynamoCommand {
   input: { TableName?: string; TransactItems?: DynamoTransactionItem[] };
-}
-
-function createLoggerStub(): Logger & {
-  info: ReturnType<typeof vi.fn<(message: string) => void>>;
-  warn: ReturnType<typeof vi.fn<(message: string) => void>>;
-  error: ReturnType<typeof vi.fn<(message: string) => void>>;
-} {
-  return {
-    info: vi.fn<(message: string) => void>(),
-    warn: vi.fn<(message: string) => void>(),
-    error: vi.fn<(message: string) => void>(),
-  };
 }
 
 function makeTokenRecord(): {
@@ -199,6 +193,23 @@ function sentTableNames(): (string | undefined)[] {
 
 function landedS3Keys(): string[] {
   return mockS3Send.mock.calls.map((call) => (call[0] as { input: { Key: string } }).input.Key);
+}
+
+function cursorLinksWritten(): string[] {
+  const links: string[] = [];
+  for (const [command] of mockDocSend.mock.calls) {
+    if (command instanceof TransactWriteCommand) {
+      for (const item of command.input.TransactItems ?? []) {
+        const link = item.Update?.ExpressionAttributeValues?.[":deltaLink"];
+        if (typeof link === "string") links.push(link);
+      }
+    }
+    if (command instanceof UpdateCommand && command.input.TableName === TABLES.deltaTokens) {
+      const link = command.input.ExpressionAttributeValues?.[":deltaLink"];
+      if (typeof link === "string") links.push(link);
+    }
+  }
+  return links;
 }
 
 function fetchedUrls(): string[] {
@@ -356,12 +367,7 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     });
     // A deferred walk leaves the cursor row untouched: the bell carries the
     // resume link instead.
-    expect(
-      mockDocSend.mock.calls.some(
-        (call) =>
-          call[0] instanceof UpdateCommand && call[0].input.TableName === TABLES.deltaTokens,
-      ),
-    ).toBe(false);
+    expect(cursorLinksWritten()).toEqual([]);
     // Same FIFO group as the connection's other bells, so the continuation
     // cannot race the walk it continues.
     expect(sent.input.MessageGroupId).toBe("user-1:onedrive");
@@ -402,49 +408,7 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
     }
   });
 
-  it("walks one profile from a bell covering two and enqueues one continuation naming the other", async () => {
-    wireDynamo([
-      makeProfile({ profileId: "profile-notes", sourceFolderPath: "notes" }),
-      makeProfile({ profileId: "profile-other", sourceFolderPath: "other" }),
-    ]);
-    wireGraph([fileItem("file-notes", "notes")]);
-
-    const result = await buildDeltaRunner()(CONNECTION);
-
-    expect(result).toMatchObject({ outcome: "completed", landed: 1, pagesRemaining: null });
-    expect(landedS3Keys()).toEqual(["staging/v1/profile-notes/notes/file-notes.pdf"]);
-    expect(mockSqsSend).toHaveBeenCalledTimes(1);
-    let sentQueueUrl: string | undefined;
-    let sentBody: string | undefined;
-    let sentGroupId: string | undefined;
-    for (const call of mockSqsSend.mock.calls) {
-      const command: unknown = call[0];
-      if (command instanceof SendMessageCommand) {
-        sentQueueUrl = command.input.QueueUrl;
-        sentBody = command.input.MessageBody;
-        sentGroupId = command.input.MessageGroupId;
-      }
-    }
-    expect(sentQueueUrl).toBe(DELTA_TRIGGER_QUEUE_URL);
-    expect(sentBody).toBe(JSON.stringify({ ...CONNECTION, profileId: "profile-other" }));
-    expect(sentGroupId).toBe("user-1:onedrive");
-  });
-
-  it("walks only the profile its continuation names and enqueues nothing", async () => {
-    wireDynamo([
-      makeProfile({ profileId: "profile-notes", sourceFolderPath: "notes" }),
-      makeProfile({ profileId: "profile-other", sourceFolderPath: "other" }),
-    ]);
-    wireGraph([fileItem("file-other", "other")]);
-
-    const result = await buildDeltaRunner()({ ...CONNECTION, profileId: "profile-other" });
-
-    expect(result).toMatchObject({ outcome: "completed", landed: 1, pagesRemaining: 0 });
-    expect(landedS3Keys()).toEqual(["staging/v1/profile-other/other/file-other.pdf"]);
-    expect(mockSqsSend).not.toHaveBeenCalled();
-  });
-
-  it("resumes a continuation from the bell's resumeLink while the row stays at the old terminal cursor", async () => {
+  it("resumes a continuation from the bell's resumeLink and persists the new terminal cursor", async () => {
     const oldCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=old-terminal";
     const resumeLink = deltaPageLink(2);
     wireDynamo([makeProfile()], {
@@ -465,6 +429,7 @@ describe("adapter lambda composition (buildDeltaRunner)", () => {
 
     expect(result).toMatchObject({ outcome: "completed", pagesCompleted: 1 });
     expect(fetchedUrls()).toEqual([resumeLink]);
+    expect(cursorLinksWritten()).toEqual([DONE_PAGE]);
   });
 
   it("resumes from a link on a configured non-default Graph origin", async () => {

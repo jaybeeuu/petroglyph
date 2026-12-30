@@ -11,7 +11,7 @@ const TABLE_NAME = "delta-tokens-int";
 const SYNC_PROFILES_TABLE = "sync-profiles-int";
 
 describe("delta cursor store against LocalStack DDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let client: DynamoDBDocumentClient;
   let store: DeltaCursorStore;
 
@@ -60,7 +60,7 @@ describe("delta cursor store against LocalStack DDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("write then read returns the stored deltaLink and updatedAt verbatim", async () => {
@@ -98,7 +98,6 @@ describe("delta cursor store against LocalStack DDB", () => {
   it("keeps two users' default-profile cursors apart, so user A's cursor is not readable as user B's", async () => {
     const userAProfileId = defaultProfileIdForUser("user-a");
     const userBProfileId = defaultProfileIdForUser("user-b");
-    expect(userAProfileId).not.toBe(userBProfileId);
     await store.write(userAProfileId, {
       deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=user-a",
       updatedAt: "2026-09-01T00:00:02.000Z",

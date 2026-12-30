@@ -1,23 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Logger } from "@petroglyph/core";
 import type { CloudEvent, EventLogWriter } from "@petroglyph/events";
 import type { StagedObjectStore, StagedObjectStorePutResult } from "@petroglyph/staging-contracts";
 import type { DeltaCursor, DeltaCursorStore } from "../delta/delta-cursor-store.js";
 import type { GraphClient } from "../tokens/graph-client.js";
+import { createLoggerStub } from "../test-support.js";
 import { runDeltaSync, type DeltaContinuation } from "./sync.js";
-
-/** The three levels as separate spies, so a test asserts the level, not just the text. */
-function createLoggerStub(): Logger & {
-  info: ReturnType<typeof vi.fn<(message: string) => void>>;
-  warn: ReturnType<typeof vi.fn<(message: string) => void>>;
-  error: ReturnType<typeof vi.fn<(message: string) => void>>;
-} {
-  return {
-    info: vi.fn<(message: string) => void>(),
-    warn: vi.fn<(message: string) => void>(),
-    error: vi.fn<(message: string) => void>(),
-  };
-}
 
 const INITIAL_URL = "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id,name";
 const DELTA_LINK = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=done";
@@ -76,7 +63,11 @@ function typedEventLog(overrides: Partial<EventLogWriter> = {}): EventLogWriter 
 }
 
 type ReadCursor = (profileId: string) => Promise<DeltaCursor | null>;
-type WriteCursor = (profileId: string, cursor: DeltaCursor) => Promise<void>;
+type WriteCursor = (
+  profileId: string,
+  cursor: DeltaCursor,
+  guard?: Parameters<DeltaCursorStore["write"]>[2],
+) => Promise<void>;
 type ClearCursor = (profileId: string) => Promise<void>;
 
 interface DeltaCursorFake extends DeltaCursorStore {
@@ -157,11 +148,20 @@ function makeHarness(deltaItems: unknown[]): {
   };
 }
 
-function makeDeltaCursorStore(): DeltaCursorFake {
+function makeDeltaCursorStore(initial: { [profileId: string]: DeltaCursor } = {}): DeltaCursorFake {
+  const cursors = new Map<string, DeltaCursor>(Object.entries(initial));
   return {
-    read: vi.fn<ReadCursor>().mockResolvedValue(null),
-    write: vi.fn<WriteCursor>().mockResolvedValue(undefined),
-    clear: vi.fn<ClearCursor>().mockResolvedValue(undefined),
+    read: vi
+      .fn<ReadCursor>()
+      .mockImplementation((profileId) => Promise.resolve(cursors.get(profileId) ?? null)),
+    write: vi.fn<WriteCursor>().mockImplementation((profileId, cursor) => {
+      cursors.set(profileId, { ...cursor });
+      return Promise.resolve();
+    }),
+    clear: vi.fn<ClearCursor>().mockImplementation((profileId) => {
+      cursors.delete(profileId);
+      return Promise.resolve();
+    }),
   };
 }
 const SECOND_PAGE = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=page-2";
@@ -247,6 +247,7 @@ describe("runDeltaSync — adapter driver", () => {
     const written = harness.deltaCursor.write.mock.calls[0];
     expect(written?.[0]).toBe("p1");
     expect(written?.[1]).toMatchObject({ deltaLink: DELTA_LINK });
+    await expect(harness.deltaCursor.read("p1")).resolves.toMatchObject({ deltaLink: DELTA_LINK });
     expect(harness.log.error).not.toHaveBeenCalled();
     expect(harness.log.warn).not.toHaveBeenCalled();
   });
@@ -306,7 +307,7 @@ describe("runDeltaSync — adapter driver", () => {
     expect(result.pagesRemaining).toBeNull();
   });
 
-  it("walks only its named profile and enqueues nothing when a continuation hands one profile over", async () => {
+  it("walks a single handed-over profile and enqueues no continuation", async () => {
     const otherCursor = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=other";
     const requested: string[] = [];
     const client: GraphClient = {
@@ -590,10 +591,12 @@ describe("runDeltaSync — adapter driver", () => {
 
     await runDeltaSync({
       client,
-      store: {
-        put: vi.fn().mockResolvedValue({ versionId: "v1" }),
-      } as unknown as StagedObjectStore,
-      eventLog: { putIfAbsent: vi.fn().mockResolvedValue(true) } as unknown as EventLogWriter,
+      store: typedStagedObjectStore({
+        put: vi.fn<StagedObjectStore["put"]>().mockResolvedValue({ versionId: "v1" }),
+      }),
+      eventLog: typedEventLog({
+        putIfAbsent: vi.fn<EventLogWriter["putIfAbsent"]>().mockResolvedValue(true),
+      }),
       deltaCursorStore: makeDeltaCursorStore(),
       connection: { userId: "u1", provider: "onedrive" },
       profiles: [profile],
@@ -695,10 +698,8 @@ describe("runDeltaSync — adapter driver", () => {
         return Promise.resolve(jsonResponse({ value: [], "@odata.nextLink": nextAfterResume }));
       },
     };
-    const deltaCursor = makeDeltaCursorStore();
-    deltaCursor.read.mockResolvedValue({
-      deltaLink: oldCursor,
-      updatedAt: "2026-09-01T00:00:00.000Z",
+    const deltaCursor = makeDeltaCursorStore({
+      p1: { deltaLink: oldCursor, updatedAt: "2026-09-01T00:00:00.000Z" },
     });
     const continuations: DeltaContinuation[] = [];
 

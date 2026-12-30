@@ -14,9 +14,13 @@ function scriptedResolver(outcomes: ResolveOutcome[]): {
 
 const response = (status: number): Response => new Response(null, { status });
 
+function createFetchMock(): ReturnType<typeof vi.fn<typeof fetch>> {
+  return vi.fn<typeof fetch>();
+}
+
 describe("MicrosoftGraphClient", () => {
   it("sends every request with a Bearer token from the resolver", async () => {
-    const fetchFn = vi.fn().mockResolvedValue(response(200));
+    const fetchFn = createFetchMock().mockResolvedValue(response(200));
     const { resolveAccessToken } = scriptedResolver([{ kind: "success", accessToken: "tok-1" }]);
 
     const client = new MicrosoftGraphClient({
@@ -29,14 +33,16 @@ describe("MicrosoftGraphClient", () => {
 
     expect(result.status).toBe(200);
     expect(fetchFn).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchFn.mock.calls[0] as [string, { headers: { [key: string]: string } }];
-    expect(url).toBe("https://graph.microsoft.com/v1.0/me/drive/root/delta");
-    expect(init.headers["Authorization"]).toBe("Bearer tok-1");
+    expect(fetchFn).toHaveBeenCalledWith(
+      "https://graph.microsoft.com/v1.0/me/drive/root/delta",
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: "Bearer tok-1" }),
+      }),
+    );
   });
 
   it("on 401 force-refreshes once, retries once with the fresh token, then surfaces a repeated 401", async () => {
-    const fetchFn = vi
-      .fn()
+    const fetchFn = createFetchMock()
       .mockResolvedValueOnce(response(401))
       .mockResolvedValueOnce(response(200));
     const { resolveAccessToken, calls } = scriptedResolver([
@@ -54,14 +60,15 @@ describe("MicrosoftGraphClient", () => {
 
     expect(result.status).toBe(200);
     expect(fetchFn).toHaveBeenCalledTimes(2);
-    const retryInit = fetchFn.mock.calls[1]?.[1] as { headers: { [key: string]: string } };
-    expect(retryInit.headers["Authorization"]).toBe("Bearer fresh-tok");
+    expect(fetchFn.mock.calls[1]?.[1]).toMatchObject({
+      headers: { Authorization: "Bearer fresh-tok" },
+    });
     // first resolve = guard path, second = explicit force-refresh
     expect(calls()).toEqual([{ force: undefined }, { force: true }]);
   });
 
   it("surfaces the 401 without retrying when force-refresh lands on reconnect-required", async () => {
-    const fetchFn = vi.fn().mockResolvedValue(response(401));
+    const fetchFn = createFetchMock().mockResolvedValue(response(401));
     const { resolveAccessToken, calls } = scriptedResolver([
       { kind: "success", accessToken: "stale-tok" },
       { kind: "reconnect-required" },
@@ -81,7 +88,7 @@ describe("MicrosoftGraphClient", () => {
   });
 
   it("uses an absolute URL verbatim (deltaLink/nextLink from Graph are absolute)", async () => {
-    const fetchFn = vi.fn().mockResolvedValue(response(200));
+    const fetchFn = createFetchMock().mockResolvedValue(response(200));
     const { resolveAccessToken } = scriptedResolver([{ kind: "success", accessToken: "tok-1" }]);
 
     const client = new MicrosoftGraphClient({
@@ -95,12 +102,11 @@ describe("MicrosoftGraphClient", () => {
 
     expect(result.status).toBe(200);
     expect(fetchFn).toHaveBeenCalledTimes(1);
-    const [url] = fetchFn.mock.calls[0] as [string];
-    expect(url).toBe(absolute);
+    expect(fetchFn.mock.calls[0]?.[0]).toBe(absolute);
   });
 
   it("fetches an absolute URL on a configured non-default Graph origin", async () => {
-    const fetchFn = vi.fn().mockResolvedValue(response(200));
+    const fetchFn = createFetchMock().mockResolvedValue(response(200));
     const { resolveAccessToken } = scriptedResolver([{ kind: "success", accessToken: "tok-1" }]);
 
     const client = new MicrosoftGraphClient({
@@ -114,12 +120,11 @@ describe("MicrosoftGraphClient", () => {
 
     expect(result.status).toBe(200);
     expect(fetchFn).toHaveBeenCalledTimes(1);
-    const [url] = fetchFn.mock.calls[0] as [string];
-    expect(url).toBe(absolute);
+    expect(fetchFn.mock.calls[0]?.[0]).toBe(absolute);
   });
 
   it("rejects an absolute URL on a foreign origin without resolving a token or fetching", async () => {
-    const fetchFn = vi.fn();
+    const fetchFn = createFetchMock();
     const { resolveAccessToken, calls } = scriptedResolver([
       { kind: "success", accessToken: "tok-1" },
     ]);
@@ -138,7 +143,7 @@ describe("MicrosoftGraphClient", () => {
   });
 
   it("rejects an http URL when the configured Graph base is https", async () => {
-    const fetchFn = vi.fn();
+    const fetchFn = createFetchMock();
     const { resolveAccessToken, calls } = scriptedResolver([
       { kind: "success", accessToken: "tok-1" },
     ]);
@@ -157,7 +162,7 @@ describe("MicrosoftGraphClient", () => {
   });
 
   it("returns an immediate 401 and never calls Graph when the resolver fast-fails at entry", async () => {
-    const fetchFn = vi.fn();
+    const fetchFn = createFetchMock();
     const { resolveAccessToken } = scriptedResolver([{ kind: "reconnect-required" }]);
 
     const client = new MicrosoftGraphClient({
@@ -181,7 +186,7 @@ describe("MicrosoftGraphClient", () => {
       },
     });
     const contentResponse = new Response(body, { status: 200 });
-    const fetchFn = vi.fn().mockResolvedValue(contentResponse);
+    const fetchFn = createFetchMock().mockResolvedValue(contentResponse);
     const { resolveAccessToken } = scriptedResolver([{ kind: "success", accessToken: "tok-1" }]);
 
     const client = new MicrosoftGraphClient({

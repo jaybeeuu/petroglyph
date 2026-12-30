@@ -87,13 +87,20 @@ function deltaTriggerEvent(body: {
 }
 
 describe("adapter handler against LocalStack S3 + event log", () => {
-  let container: StartedTestContainer;
-  let graph: { server: Server; baseUrl: string };
+  let container: StartedTestContainer | undefined;
+  let graph: { server: Server; baseUrl: string } | undefined;
   let dynamo: DynamoDBDocumentClient;
   let s3: S3Client;
   let sqs: SQSClient;
   let deltaTriggerQueueUrl: string;
   let handler: (event: SQSEvent) => Promise<SQSBatchResponse>;
+
+  function graphBaseUrl(): string {
+    if (graph === undefined) {
+      throw new Error("graph stub was not started");
+    }
+    return graph.baseUrl;
+  }
 
   beforeAll(async () => {
     container = await new GenericContainer("localstack/localstack:3.8.1")
@@ -192,16 +199,18 @@ describe("adapter handler against LocalStack S3 + event log", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
-    await new Promise<void>((resolve, reject) => {
-      graph.server.close((error) => {
-        if (error === undefined) {
-          resolve();
-        } else {
-          reject(error);
-        }
+    await container?.stop();
+    if (graph !== undefined) {
+      await new Promise<void>((resolve, reject) => {
+        graph?.server.close((error) => {
+          if (error === undefined) {
+            resolve();
+          } else {
+            reject(error);
+          }
+        });
       });
-    });
+    }
     vi.unstubAllEnvs();
   }, 30_000);
 
@@ -243,7 +252,7 @@ describe("adapter handler against LocalStack S3 + event log", () => {
       new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: PROFILE.profileId } }),
     );
     expect(cursor.Item).toMatchObject({
-      deltaLink: `${graph.baseUrl}/me/drive/root/delta?token=next`,
+      deltaLink: `${graphBaseUrl()}/me/drive/root/delta?token=next`,
     });
   }, 60_000);
 
@@ -285,7 +294,7 @@ describe("adapter handler against LocalStack S3 + event log", () => {
       new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: "p2-a" } }),
     );
     expect(cursorA.Item).toMatchObject({
-      deltaLink: `${graph.baseUrl}/me/drive/root/delta?token=next`,
+      deltaLink: `${graphBaseUrl()}/me/drive/root/delta?token=next`,
     });
     const cursorB = await dynamo.send(
       new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: "p2-b" } }),
@@ -315,7 +324,7 @@ describe("adapter handler against LocalStack S3 + event log", () => {
       new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId: "p2-b" } }),
     );
     expect(cursorBAfter.Item).toMatchObject({
-      deltaLink: `${graph.baseUrl}/me/drive/root/delta?token=next`,
+      deltaLink: `${graphBaseUrl()}/me/drive/root/delta?token=next`,
     });
     const extraMessages = await sqs.send(
       new ReceiveMessageCommand({ QueueUrl: deltaTriggerQueueUrl, MaxNumberOfMessages: 10 }),
