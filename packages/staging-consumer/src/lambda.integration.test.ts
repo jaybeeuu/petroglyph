@@ -89,7 +89,7 @@ async function readStreamRecords(
 }
 
 describe("forwarder handler against LocalStack event-log stream + FIFO SQS", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let streams: DynamoDBStreamsClient;
   let eventLog: DynamoDBEventLogWriter;
   let sqs: SQSClient;
@@ -156,7 +156,7 @@ describe("forwarder handler against LocalStack event-log stream + FIFO SQS", () 
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
   }, 30_000);
 

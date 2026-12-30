@@ -405,6 +405,26 @@ describe("profile purge against LocalStack staged_records, staged_changes, event
     expect(outcome).toEqual({ status: "complete" });
   }, 60_000);
 
+  it("purges a staged row whose object is already absent", async () => {
+    const missingKey = "staging/v1/profile-missing-object/notes/missing.pdf";
+    await index.upsert(
+      createStagedRecord({
+        profileId: "profile-missing-object",
+        itemId: "item-1",
+        s3Key: missingKey,
+      }),
+    );
+
+    const outcome = await purgeStagedStorageForProfile(
+      { index, objectStore, stagedChanges: changeLog, eventLog, deltaCursors },
+      "profile-missing-object",
+    );
+
+    expect(outcome).toEqual({ status: "complete" });
+    expect((await index.listByProfile("profile-missing-object")).records).toEqual([]);
+    expect(await objectStore.get(missingKey)).toBeNull();
+  }, 60_000);
+
   it("deletes a staged row whose s3Key is outside the profile prefix but leaves the foreign object alone", async () => {
     const foreignKey = "staging/v1/profile-foreign/notes/item-1.pdf";
     await index.upsert(

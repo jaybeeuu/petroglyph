@@ -63,7 +63,7 @@ describe("profile purge stream handler", () => {
     expect(response.batchItemFailures).toEqual([]);
   });
 
-  it("does not enqueue on a rename, an edit or a later change to a deleted profile", async () => {
+  it("does not enqueue on a rename of a live profile", async () => {
     const enqueue = vi.fn().mockResolvedValue(undefined);
     const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
@@ -75,6 +75,38 @@ describe("profile purge stream handler", () => {
           oldImage: profileImage(),
           newImage: { ...profileImage(), name: { S: "Renamed" } },
         }),
+      ]),
+    );
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("does not enqueue on an edit of a live profile that leaves deletedAt unset", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
+        createStreamRecord({
+          eventName: "MODIFY",
+          sequenceNumber: "1",
+          oldImage: profileImage(),
+          newImage: { ...profileImage(), sourceFolderPath: { S: "other" } },
+        }),
+      ]),
+    );
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("does not enqueue on a later change to an already-deleted profile", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
         createStreamRecord({
           eventName: "MODIFY",
           sequenceNumber: "2",
@@ -88,13 +120,26 @@ describe("profile purge stream handler", () => {
     expect(response.batchItemFailures).toEqual([]);
   });
 
-  it("ignores an INSERT and a REMOVE of a profile row", async () => {
+  it("ignores an INSERT of a profile row", async () => {
     const enqueue = vi.fn().mockResolvedValue(undefined);
     const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
     const response = await handler(
       createStreamEvent([
         createStreamRecord({ eventName: "INSERT", sequenceNumber: "1", newImage: profileImage() }),
+      ]),
+    );
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("ignores a REMOVE of a profile row", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
         createStreamRecord({
           eventName: "REMOVE",
           sequenceNumber: "2",

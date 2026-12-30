@@ -1,25 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { SQSEvent, SQSRecord } from "aws-lambda";
+import type { SQSEvent } from "aws-lambda";
 import { createProfilePurgeWorkerHandler } from "./profile-purge-worker.js";
-
-function createSqsRecord(body: string, messageId: string): SQSRecord {
-  return {
-    messageId,
-    receiptHandle: `receipt-${messageId}`,
-    body,
-    attributes: {
-      ApproximateReceiveCount: "1",
-      SentTimestamp: "1",
-      SenderId: "sender",
-      ApproximateFirstReceiveTimestamp: "1",
-    },
-    messageAttributes: {},
-    md5OfBody: "md5",
-    eventSource: "aws:sqs",
-    eventSourceARN: "arn:aws:sqs:eu-west-2:000000000000:petroglyph-profile-purge-test",
-    awsRegion: "eu-west-2",
-  };
-}
+import { createSqsRecord } from "./test-support.js";
 
 function createEvent(body: string, messageId = "message-1"): SQSEvent {
   return { Records: [createSqsRecord(body, messageId)] };

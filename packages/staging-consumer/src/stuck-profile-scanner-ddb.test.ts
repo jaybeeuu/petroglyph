@@ -1,19 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import type { ScanCommand } from "@aws-sdk/lib-dynamodb";
 import type { ProfileScanDocumentClient } from "@petroglyph/core";
 import { DynamoDBStuckProfileScanner } from "./stuck-profile-scanner-ddb.js";
 
-interface ScanInput {
-  TableName?: string;
-  FilterExpression?: string;
-  ProjectionExpression?: string;
-  ExpressionAttributeNames?: { [key: string]: string };
-  ExclusiveStartKey?: { [key: string]: unknown };
-}
-
-function scanInput(command: ScanCommand): ScanInput {
-  return command.input as ScanInput;
-}
+type ScanInput = ScanCommand["input"];
 
 interface Page {
   Items?: { [key: string]: unknown }[];
@@ -27,7 +18,7 @@ function createClient(pages: Page[]): {
   const inputs: ScanInput[] = [];
   const client: ProfileScanDocumentClient = {
     send(command) {
-      inputs.push(scanInput(command));
+      inputs.push(command.input);
       return Promise.resolve(pages.shift() ?? {});
     },
   };
@@ -90,6 +81,6 @@ describe("DynamoDBStuckProfileScanner", () => {
 
     await expect(
       new DynamoDBStuckProfileScanner({ client, tableName: "sync-profiles" }).scanPurgeCandidates(),
-    ).rejects.toThrow();
+    ).rejects.toBeInstanceOf(z.ZodError);
   });
 });

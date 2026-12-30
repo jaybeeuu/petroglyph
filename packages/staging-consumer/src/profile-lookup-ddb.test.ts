@@ -1,20 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import type { QueryCommand } from "@aws-sdk/lib-dynamodb";
 import type { ProfileIndexDocumentClient } from "@petroglyph/core";
 import { LiveProfileLookup } from "./profile-lookup-ddb.js";
 
-interface QueryInput {
-  TableName?: string;
-  IndexName?: string;
-  KeyConditionExpression?: string;
-  ProjectionExpression?: string;
-  ExpressionAttributeValues?: { [key: string]: unknown };
-  ExclusiveStartKey?: { [key: string]: unknown };
-}
-
-function queryInput(command: QueryCommand): QueryInput {
-  return command.input as QueryInput;
-}
+type QueryInput = QueryCommand["input"];
 
 interface Page {
   Items?: { [key: string]: unknown }[];
@@ -28,7 +18,7 @@ function createClient(pages: Page[]): {
   const inputs: QueryInput[] = [];
   const client: ProfileIndexDocumentClient = {
     send(command) {
-      inputs.push(queryInput(command));
+      inputs.push(command.input);
       return Promise.resolve(pages.shift() ?? {});
     },
   };
@@ -94,6 +84,6 @@ describe("LiveProfileLookup", () => {
 
     await expect(
       new LiveProfileLookup({ client, tableName: "sync-profiles" }).find("p1"),
-    ).rejects.toThrow();
+    ).rejects.toBeInstanceOf(z.ZodError);
   });
 });
