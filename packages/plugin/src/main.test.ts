@@ -1350,6 +1350,25 @@ describe("syncNow", () => {
     expect(recorder.files).toEqual([]);
   });
 
+  it("shows the server message and does not drain when the profile is disabled", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      profileDestinations: { "profile-1": "handwritten" },
+    });
+    const message = "This profile is disabled. Enable it before syncing.";
+    const recorder = stubTriggerFetch(
+      statusResponse(409, { error: { code: "profile_inactive", message } }),
+      () => Promise.resolve(jsonResponse(emptyFeed())),
+    );
+
+    await plugin.syncNow();
+
+    expect(Notice).toHaveBeenCalledWith(message);
+    expect(recorder.files).toEqual([]);
+  });
+
   it("shows the not-connected notice and does not drain when the trigger answers 401", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
@@ -1901,6 +1920,30 @@ describe("syncNow", () => {
     expect(feedRequests).toBe(2);
     expect(plugin.data.feedCursors?.["profile-1"]).toBe("stale-cursor");
   });
+
+  it("stops on a 409 profile_inactive without pruning or clearing the stored cursor", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      profileDestinations: { "profile-1": "handwritten" },
+      feedCursors: { "profile-1": "cursor-1" },
+    });
+    const recorder = stubTriggerFetch(queuedTrigger(), (url) => {
+      if (!url.includes("/files")) return Promise.resolve(bytesResponse());
+      return Promise.resolve(
+        statusResponse(409, {
+          error: { code: "profile_inactive", message: "This profile is disabled." },
+        }),
+      );
+    });
+
+    await plugin.syncNow();
+
+    expect(Notice).toHaveBeenCalledWith("Sync stopped: this profile is disabled");
+    expect(recorder.files).toHaveLength(1);
+    expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
+  });
 });
 
 describe("feed sync", () => {
@@ -1957,6 +2000,30 @@ describe("feed sync", () => {
     // Profile ids are UUIDs, so there is no id to fall back to: a request for
     // "default" would answer 404 on every interval, so no request is made.
     expect(global.fetch).not.toHaveBeenCalled();
+    expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
+  });
+
+  it("surfaces a disabled profile once on a poll and keeps its cursor", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      profileDestinations: { "profile-1": "handwritten" },
+      feedCursors: { "profile-1": "cursor-1" },
+    });
+    global.fetch = fetchStub(() =>
+      Promise.resolve(
+        statusResponse(409, {
+          error: { code: "profile_inactive", message: "This profile is disabled." },
+        }),
+      ),
+    );
+
+    await plugin.performSync();
+    await plugin.performSync();
+
+    expect(Notice).toHaveBeenCalledTimes(1);
+    expect(Notice).toHaveBeenCalledWith("Sync stopped: this profile is disabled");
     expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
   });
 
@@ -4479,16 +4546,19 @@ describe("version reconciliation", () => {
     });
     const vault = makeVaultStub();
     attachVault(plugin, vault);
+    let feedRequests = 0;
+    let downloadRequests = 0;
     global.fetch = (input) => {
       const url = requestUrl(input);
       if (url.includes("/files")) {
-        const afterCursor = new URL(url).searchParams.get("nextToken");
+        feedRequests += 1;
+        const afterCursor = new URL(url).searchParams.get("after");
         if (afterCursor === null) {
           return Promise.resolve(
             new Response(
               JSON.stringify({
                 files: [makeFeedEntry({ itemId: "item-1", eTag: OLD_VERSION })],
-                nextToken: "seq-2",
+                nextToken: "2",
               }),
             ),
           );
@@ -4502,11 +4572,14 @@ describe("version reconciliation", () => {
           ),
         );
       }
+      downloadRequests += 1;
       return Promise.resolve(new Response("failed", { status: 500 }));
     };
 
     await plugin.performSync();
 
+    expect(feedRequests).toBe(2);
+    expect(downloadRequests).toBe(1);
     expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
       "item-later": recordedVersion(OLD_VERSION, "handwritten/later.pdf"),
@@ -4563,7 +4636,7 @@ describe("version reconciliation", () => {
     });
   });
 
-  it("clears every profile's cursor and recorded versions on Full Reset", async () => {
+  it("clears only the selected profile's cursor and recorded versions on Full Reset", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
@@ -4575,14 +4648,14 @@ describe("version reconciliation", () => {
         "profile-2": { "item-2": recordedVersion(OLD_VERSION) },
       },
     });
-    global.fetch = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(statusResponse(200, { resetToken: true }));
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
 
     await plugin.fullReset();
 
-    expect(plugin.data.feedCursors).toEqual({});
-    expect(plugin.data.feedEtags).toEqual({});
+    expect(plugin.data.feedCursors).toEqual({ "profile-2": "cursor-2" });
+    expect(plugin.data.feedEtags).toEqual({
+      "profile-2": { "item-2": recordedVersion(OLD_VERSION) },
+    });
   });
 
   it("re-compares bytes for a non-default profile on the drain after Reset Plugin State", async () => {
