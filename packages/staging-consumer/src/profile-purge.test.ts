@@ -542,7 +542,7 @@ describe("purgeStagedStorageForProfile", () => {
     expect(fixture.objectKeys()).toEqual([]);
   });
 
-  it("completes on an empty profile and treats the missing delta cursor row as success", async () => {
+  it("completes an empty profile and issues the delta cursor delete", async () => {
     const fixture = createPurgeFixture([], []);
 
     const outcome = await purgeStagedStorageForProfile(fixture, "p1");

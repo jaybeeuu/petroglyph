@@ -236,7 +236,7 @@ describe("applyStaged", () => {
           mimeType: "application/pdf",
         },
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("Staged event key outside prefix for profileId=p1 itemId=item-1");
 
     expect(index.records).toEqual([]);
     expect(changeLog.changes).toEqual([]);
