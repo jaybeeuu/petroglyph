@@ -458,7 +458,10 @@ describe("runDeltaSync — adapter driver", () => {
     expect(harness.documents.map((document) => document.id)).toEqual(["p1:item-1:file"]);
     // A missing eTag breaks the page contract and silences the next update, so
     // the line names the item and stays above an operator's WARN filter.
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining("no eTag"));
+    expect(log.error).toHaveBeenCalledWith(
+      "[adapter] item item-1 has no eTag; emission id p1:item-1:file is unversioned and a later update will be suppressed as a duplicate",
+    );
+    expect(log.error).toHaveBeenCalledTimes(1);
     expect(log.warn).not.toHaveBeenCalled();
   });
 
@@ -575,11 +578,10 @@ describe("runDeltaSync — adapter driver", () => {
       log,
     });
 
+    expect(log.error).toHaveBeenCalledTimes(1);
     expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining("delta walk failed for profile p1"),
+      "[adapter] delta walk failed for profile p1 after 0 page(s): reason=page-status status=500 unresolved=0",
     );
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining("after 0 page(s)"));
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining("status=500"));
     expect(log.warn).not.toHaveBeenCalled();
     expect(log.info).not.toHaveBeenCalled();
   });
@@ -606,8 +608,10 @@ describe("runDeltaSync — adapter driver", () => {
       log,
     });
 
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("1 page(s) completed"));
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("continuation enqueued"));
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith(
+      "[adapter] delta walk deferred for profile p1: 1 page(s) completed, more remain — continuation enqueued",
+    );
     expect(requestContinuation).toHaveBeenCalledWith({
       connection: { userId: "u1", provider: "onedrive" },
       profileId: "p1",
@@ -943,6 +947,7 @@ describe("runDeltaSync — adapter driver", () => {
       expect.objectContaining({ deltaLink: DELTA_LINK }),
       liveGuard,
     );
+    expect(log.info).toHaveBeenCalledTimes(1);
     expect(log.info).toHaveBeenCalledWith("[adapter] skipped continuation for deleted profile p2");
     expect(result.outcome).toBe("completed");
   });

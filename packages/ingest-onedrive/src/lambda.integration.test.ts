@@ -439,7 +439,7 @@ describe("adapter handler against LocalStack S3 + event log", () => {
         s3.send(
           new GetObjectCommand({ Bucket: BUCKET, Key: `staging/v1/${profileId}/notes/a.pdf` }),
         ),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ name: "NoSuchKey" });
       const received = await sqs.send(
         new ReceiveMessageCommand({ QueueUrl: deltaTriggerQueueUrl, MaxNumberOfMessages: 10 }),
       );

@@ -400,7 +400,9 @@ describe("processChange", () => {
   it("fetch 5xx surfaces as a failure: no partial event, caller retries the job", async () => {
     const harness = makeHarness(() => bytesResponse(new Uint8Array(0), 503));
 
-    await expect(harness.run(created)).rejects.toThrow();
+    await expect(harness.run(created)).rejects.toThrow(
+      "Content fetch for item-1 failed with status 503",
+    );
     expect(harness.put).not.toHaveBeenCalled();
     expect(harness.putIfAbsent).not.toHaveBeenCalled();
   });
