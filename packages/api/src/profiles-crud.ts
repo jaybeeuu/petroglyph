@@ -1,5 +1,6 @@
 import { DeleteCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
+import { z } from "zod";
 import {
   deleteProfile as deleteProfileOperation,
   getProfile as getProfileOperation,
@@ -38,6 +39,11 @@ type ProfileUpdate = Partial<
   Pick<SyncProfile, "name" | "sourceFolderPath" | "pollingIntervalMinutes" | "enabled">
 > & { updatedAt: string };
 
+const fileRecordKeySchema = z.object({
+  profileId: z.string().min(1),
+  fileId: z.string().min(1),
+});
+
 async function deleteFileRecordsForProfile(profileId: string): Promise<void> {
   let lastEvaluatedKey: { [key: string]: unknown } | undefined;
   do {
@@ -51,12 +57,14 @@ async function deleteFileRecordsForProfile(profileId: string): Promise<void> {
       }),
     );
     for (const item of result.Items ?? []) {
-      const itemProfileId = item["profileId"] as string;
-      const fileId = item["fileId"] as string;
+      const parsedKey = fileRecordKeySchema.safeParse(item);
+      if (!parsedKey.success) {
+        continue;
+      }
       await docClient().send(
         new DeleteCommand({
           TableName: fileRecordsTableName(),
-          Key: { profileId: itemProfileId, fileId },
+          Key: parsedKey.data,
         }),
       );
     }

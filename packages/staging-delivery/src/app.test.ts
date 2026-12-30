@@ -452,9 +452,7 @@ describe("GET /profiles/:id/files feed", () => {
     const res = await app.request(`/profiles/p1/files?nextToken=${encodeURIComponent(cursor)}`);
 
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      error: "Invalid files query: nextToken is not a supported parameter",
-    });
+    expect(await res.json()).toMatchObject({ error: "Invalid files query" });
   });
 
   it("rejects a cursor from the old itemId-watermark format, so the client resets once", async () => {
@@ -548,8 +546,9 @@ describe("GET /profiles/:id/files feed", () => {
 
     const res = await app.request("/profiles/p1/files?limit=0");
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      error: "Invalid files query: limit must be an integer between 1 and 100",
+    expect(await res.json()).toMatchObject({
+      error: "Invalid files query",
+      details: [expect.objectContaining({ path: ["limit"] })],
     });
   });
 
@@ -562,8 +561,9 @@ describe("GET /profiles/:id/files feed", () => {
 
     const res = await app.request("/profiles/p1/files?after=");
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      error: "Invalid files query: after must be a non-empty string",
+    expect(await res.json()).toMatchObject({
+      error: "Invalid files query",
+      details: [expect.objectContaining({ path: ["after"] })],
     });
   });
 

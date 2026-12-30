@@ -66,19 +66,31 @@ Two consequences are worth knowing:
   rejection. Reading the body directly keeps the answer the route gave before it
   had a schema.
 
-Coverage is partial. Seven operations declare request schemas. The path parameters
-of `getProfile` and `deleteProfile` are still unvalidated, and
-`/auth/url` and `/onedrive/auth-url` still hand-parse their query — the generated
-spec omits those parameters to match.
+Coverage is partial. Seven operations declare request schemas: `createProfile`,
+`putProfile`, `connectOnedrive`, `postProfileSyncTrigger`, `resetSync`,
+`listFiles` (path parameters and the `after`/`limit` query) and `getFile`.
+`getProfile` and `deleteProfile` still read their path id without a schema.
+`/auth/url` (`returnUri`), `/auth/callback` (`code`, `state`),
+`/onedrive/connect` (`GET`: `code`, `state`, `error`, `error_description`),
+`/onedrive/auth-url` (`harnessCallbackUri`) and `/onedrive/lifecycle`
+(`validationToken`) still hand-parse their query, while `/auth/refresh` and
+`/onedrive/lifecycle` hand-parse their body — the generated spec omits those
+parameters and bodies to match.
+
+The named profile answers before the `/profiles/{id}/files` query schema runs, so
+a deleted profile still answers `410`—and a disabled profile `409`—even when the
+query is malformed; the handler then reads the validated `after`/`limit` values.
+The feed `limit` defaults to 25 and is capped at 100, and an unknown query key is
+rejected rather than stripped.
 
 ## Responses are validated from the contract
 
 Each operation declares the bodies it answers with in `responses`, keyed by HTTP
 status. `defineEndpoint` holds the handler's response to the schema declared for
 that status, after the handler ran. All 18 operations declare `responses` today.
-Only a status that writes a body is declared: a 302 redirect and a delete's 200
-carry none, so a schema for them would describe something the handler never
-writes.
+Only a status that writes a body is declared: a 302 redirect, a delete's 200 and
+the profile sync reset's 200 carry none, so a schema for them would describe
+something the handler never writes.
 
 One switch decides what a body that violates its schema is allowed to do:
 `responseValidationMode()`, in
@@ -140,13 +152,17 @@ Every JWT-protected route inherits it, including routes that otherwise follow th
 so a client must branch on the 401 status until that middleware returns
 `{ "error": { "code": "unauthorized", "message": … } }`.
 
-`profile_deleted` reaches a client from the profile-scoped files and sync-trigger routes. `PUT /profiles/:id`
-and `GET /status` answer `410` with the legacy flat `{ "error": "This profile has been deleted." }`
-for a deleted profile instead, so branch on the status there until those routes return the envelope.
+`profile_deleted` reaches a client from the profile-scoped files and sync-trigger routes. `PUT /profiles/:id`,
+`POST /profiles/:id/sync/reset` and `GET /status` answer `410` with the legacy flat
+`{ "error": "This profile has been deleted." }` for a deleted profile instead, so branch on the status there
+until those routes return the envelope. `POST /profiles/:id/sync/reset` also
+answers `404` for an unknown or not-owned profile; unlike the feed and trigger,
+it allows a disabled profile because it only clears that profile's server state.
 
 `POST /profiles/:id/sync-trigger` and `GET /profiles/:id/files` answer `409` with structured
 `profile_inactive` when the named profile is disabled. The trigger enqueues nothing and the feed
-serves no empty page, and neither falls back to another profile on the connection. A live Sync Now
+serves no empty page, and neither falls back to another profile on the connection. The plugin
+stops a disabled profile's sync without pruning vault files or clearing its stored cursor. A live Sync Now
 bell carries the requested `profileId`, and its FIFO dedupe identity includes that id, so triggers
 for two profiles on one connection do not collapse.
 
