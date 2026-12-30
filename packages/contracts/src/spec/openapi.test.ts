@@ -217,6 +217,20 @@ describe("response schemas in the document", () => {
 });
 
 describe("the document generated from the registry", () => {
+  it("describes purgedAt and deletedAt as optional fields of the profile response", () => {
+    const document = buildOpenApiDocument(operations, openApiInfo);
+    const schema =
+      document.paths["/profiles/{id}"]?.get?.responses?.["200"]?.content?.["application/json"]
+        ?.schema;
+
+    expect(schema?.["properties"]).toMatchObject({
+      purgedAt: { type: "string", minLength: 1 },
+      deletedAt: { type: "string", minLength: 1 },
+    });
+    expect(schema?.["required"]).not.toContain("purgedAt");
+    expect(schema?.["required"]).not.toContain("deletedAt");
+  });
+
   it("gives every operation a response schema", () => {
     const document = buildOpenApiDocument(operations, openApiInfo);
     const withoutSchema = Object.values(document.paths).flatMap((pathItem) =>

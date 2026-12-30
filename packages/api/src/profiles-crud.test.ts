@@ -123,6 +123,19 @@ describe("profiles CRUD handlers", () => {
       expect(await response.json()).toEqual(profile);
     });
 
+    it("returns a purged profile with its deletedAt and purgedAt markers", async () => {
+      const profile = makeProfile({
+        deletedAt: "2024-03-03T00:00:00.000Z",
+        purgedAt: "2024-03-03T01:00:00.000Z",
+      });
+      mockGetProfile.mockResolvedValue(profile);
+
+      const response = await request("GET", "/profiles/profile-1");
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(profile);
+    });
+
     it("returns 404 when the profile does not exist", async () => {
       mockGetProfile.mockResolvedValue(null);
 
