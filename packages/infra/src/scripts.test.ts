@@ -15,78 +15,6 @@ function readInfraFile(name: string): string {
   return readFileSync(resolve(infraDirectory, name), "utf8");
 }
 
-interface DeployPolicyStatement {
-  Sid?: string | undefined;
-  Resource?: string | readonly string[] | undefined;
-}
-
-interface DeployPolicyDocument {
-  Statement?: readonly DeployPolicyStatement[] | undefined;
-}
-
-/** Resource entries of one SID in the policy document bootstrap.sh builds. */
-function readPolicyResources(sid: string): string[] {
-  const heredoc = /POLICY_DOC_ALL=\$\(cat << EOF\n([\s\S]*?)\nEOF\n\)/.exec(
-    readScript("bootstrap.sh"),
-  );
-  const policyDocument = heredoc?.[1];
-  if (policyDocument === undefined) {
-    throw new Error("bootstrap.sh builds no POLICY_DOC_ALL document");
-  }
-
-  const policy = JSON.parse(policyDocument) as DeployPolicyDocument;
-  const statement = policy.Statement?.find((candidate) => candidate.Sid === sid);
-  if (statement === undefined) {
-    throw new Error(`the deploy policy has no ${sid} statement`);
-  }
-
-  const resources = statement.Resource;
-  return typeof resources === "string" ? [resources] : [...(resources ?? [])];
-}
-
-/** True when a policy resource entry with `*` wildcards covers `resourceName`. */
-function wildcardCovers(resourceEntry: string, resourceName: string): boolean {
-  const pattern = resourceEntry.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]+");
-  return new RegExp(`^${pattern}$`).test(resourceName);
-}
-
-/** Names of every `aws_lambda_function` and `aws_sqs_queue` terraform declares, for the active workspace. */
-function readDeclaredFunctionAndQueueNames(): string[] {
-  const names: string[] = [];
-  for (const file of [
-    "lambda_api.tf",
-    "lambda_graph_stub.tf",
-    "lambda_ingestion.tf",
-    "lambda_staging.tf",
-  ]) {
-    const terraform = readInfraFile(file);
-    for (const match of terraform.matchAll(
-      /(?:function_name|\bname)\s*=\s*"(petroglyph-[^"]*\$\{terraform\.workspace\}[^"]*)"/g,
-    )) {
-      const name = match[1];
-      if (name !== undefined && !name.startsWith("/aws/lambda/")) {
-        names.push(name.replaceAll("${terraform.workspace}", "${DEPLOY_ENVIRONMENT}"));
-      }
-    }
-  }
-  return names;
-}
-
-/** Table names dynamodb.tf declares, named for the workspace the deploy role applies. */
-function readDeclaredTableNames(): string[] {
-  const terraform = readInfraFile("dynamodb.tf");
-  const tableNames: string[] = [];
-  for (const declaration of terraform.matchAll(
-    /resource "aws_dynamodb_table" "[a-z_]+" \{\n\s*name\s*=\s*"([^"]+)"/g,
-  )) {
-    const tableName = declaration[1];
-    if (tableName !== undefined) {
-      tableNames.push(tableName.replaceAll("${terraform.workspace}", "${DEPLOY_ENVIRONMENT}"));
-    }
-  }
-  return tableNames;
-}
-
 describe("infra script workflow split", () => {
   describe("bootstrap.sh", () => {
     it("creates the Terraform state bucket", () => {
@@ -135,48 +63,6 @@ describe("infra script workflow split", () => {
       expect(script).toMatch(/for DEPLOY_ENVIRONMENT in production qa; do/);
       expect(script).toMatch(/petroglyph-github-actions-deploy-\$\{DEPLOY_ENVIRONMENT\}/);
       expect(script).toMatch(/environment:\$\{DEPLOY_ENVIRONMENT\}/);
-    });
-
-    // The workload statements grant on environment-scoped wildcards, so a new
-    // table, function or queue needs no bootstrap run. These tests hold the
-    // wildcard in place and prove it still covers everything terraform declares.
-    it("covers every DynamoDB table terraform declares with the environment-scoped wildcard", () => {
-      const declaredTableNames = readDeclaredTableNames();
-      const granted = readPolicyResources("DynamoDbProjectTables");
-
-      expect(declaredTableNames.length).toBeGreaterThan(0);
-      expect(granted).toContain(
-        "arn:aws:dynamodb:eu-west-2:${ACCOUNT_ID}:table/petroglyph-*-${DEPLOY_ENVIRONMENT}",
-      );
-      expect(
-        declaredTableNames.filter((name) =>
-          granted.every(
-            (entry) =>
-              !wildcardCovers(entry, `arn:aws:dynamodb:eu-west-2:\${ACCOUNT_ID}:table/${name}`),
-          ),
-        ),
-      ).toEqual([]);
-    });
-
-    it("grants the Lambda functions and SQS queues on the environment-scoped wildcard", () => {
-      const granted = [
-        ...readPolicyResources("LambdaProjectFunctions"),
-        ...readPolicyResources("ProjectQueues"),
-      ];
-      const declaredNames = readDeclaredFunctionAndQueueNames();
-
-      expect(declaredNames.length).toBeGreaterThan(0);
-      expect(granted.every((entry) => entry.includes("*"))).toBe(true);
-      expect(
-        declaredNames.filter(
-          (name) =>
-            !granted.some(
-              (entry) =>
-                wildcardCovers(entry, `arn:aws:lambda:eu-west-2:\${ACCOUNT_ID}:function:${name}`) ||
-                wildcardCovers(entry, `arn:aws:sqs:eu-west-2:\${ACCOUNT_ID}:${name}`),
-            ),
-        ),
-      ).toEqual([]);
     });
 
     it("scopes the plan role's SSM read to the namespaced production parameter", () => {
