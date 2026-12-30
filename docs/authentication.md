@@ -327,9 +327,7 @@ interface SyncProfile {
   name: string; // e.g. "Work Notes"
   sourceFolderPath: string; // e.g. "OnyxBoox/Work", canonical form
   pollingIntervalMinutes: number; // default 5
-  enabled: boolean; // participates in the delivery feed
-  active: boolean; // walked by the legacy catch-up sweep
-  initialSyncEnabled: boolean;
+  enabled: boolean; // walked by the adapter and served by the delivery feed
   createdAt: string; // ISO 8601
   updatedAt: string;
   deletedAt?: string; // ISO 8601; set by DELETE, read only
@@ -353,15 +351,15 @@ Profiles can be created, edited, and deleted from the plugin's Obsidian settings
 
 A connected user with no profile is a normal state, because connect establishes the connection only. The settings panel and a manual sync both show `No profiles yet - create one to start syncing`, and the plugin syncs nothing until the user creates a profile.
 
-On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is called. This ordering is deliberate: `loadProfiles()` uses the locally-stored ID as a fallback when the API returns no `active: true` profile, so clearing it first ensures the deleted profile is not silently re-applied by the fallback path.
+On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is called. `loadProfiles()` then keeps a local selection while its profile is listed, selects the first listed profile when the selection is absent or gone, and keeps the local value when the list is empty so a just-created profile is not lost before the next read.
 
 ### Device Behaviour
 
-- Each plugin instance selects **one active profile** from the user's profile list (Phase 1).
-- The active profile ID is persisted in plugin-local settings but the API is the authoritative source. On every `loadProfiles()` call, if any profile carries `active: true` from the server, that value overwrites the locally-stored ID. The local value is used only as a fallback when the API returns no active profile.
-- Profile _definitions_ (source and settings) are always read from the cloud API, ensuring changes propagate across devices without manual reconfiguration. The destination is the exception: it stays on the device that set it, so two devices can write into different vault folders.
+- Each plugin instance selects **one profile** from the user's profile list in its own vault data (`activeProfileId`). Selection is local to the device; no server-side field records or overrides it.
+- Creating the first profile selects it locally; a later create keeps the existing selection. Deleting the selected profile clears it and `loadProfiles()` selects a remaining listed profile.
+- Profile _definitions_ (source and settings) are always read from the cloud API, ensuring changes propagate across devices without manual reconfiguration. The destination and profile selection are the exceptions: they stay on the device, so two devices can write into different vault folders.
 - `loadProfiles()` also cleans up any locally-stored `feedCursors` and `feedEtags` whose profile IDs no longer appear in the API response — a profile that has been deleted server-side will have its feed cursor and recorded file versions removed locally on the next load. Destinations do not take part in this cleanup; see [Destination](#destination).
-- Future phases may allow multiple active profiles per vault.
+- Future phases may allow multiple selected profiles per vault.
 
 ---
 
@@ -429,8 +427,7 @@ The store reads a row with no `deltaLink` as no cursor: a legacy row holds a tok
 | `name`                   | String      | Human-readable profile name                                                                       |
 | `sourceFolderPath`       | String      | OneDrive folder path to watch, in canonical form — see [glossary](glossary.md#terms)              |
 | `pollingIntervalMinutes` | Number      | How often to poll for changes (default: `5`)                                                      |
-| `enabled`                | Boolean     | Whether the profile participates in sync runs (default: `true`)                                   |
-| `active`                 | Boolean     | Legacy server-side selection flag — see [Profile selection](glossary.md#profile-selection)        |
+| `enabled`                | Boolean     | Whether the profile participates in sync runs and the delivery feed (default: `true`)             |
 | `createdAt`              | String      | ISO 8601                                                                                          |
 | `updatedAt`              | String      | ISO 8601                                                                                          |
 | `deletedAt`              | String?     | ISO 8601; set by soft delete, never cleared                                                       |

@@ -12,17 +12,18 @@ translation wins: the contracts package gives each operation an exact response
 schema, so nesting would relocate the same information.
 
 ```json
-GET  /profiles                                        [ { "profileId": "3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c", "active": true } ]
-GET  /profiles/3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c   { "profileId": "3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c", "active": true }
-GET  /files                { "files": [ … ], "nextToken": "eyJwcm9maWxl…" }
+GET  /profiles                                        [ { "profileId": "3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c", "enabled": true } ]
+GET  /profiles/3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c   { "profileId": "3f2a9c1e-6b7d-4c8e-9a1b-2d3e4f5a6b7c", "enabled": true }
+GET  /profiles/{id}/files?after=7   { "files": [ … ], "nextToken": "eyJwcm9maWxl…" }
 ```
 
 ## Collections carry an opaque continuation token
 
-`{ <resources>: [ … ], nextToken: string | null }`. Resume by sending the token
-back verbatim as `?nextToken=`; never parse it, never derive it. `nextToken` keeps
-its name — it is already implemented, the token is opaque, and renaming it to
-`next_page_token` would be a client change for no gain.
+`{ <resources>: [ … ], nextToken: string | null }`. The profile files feed resumes
+with `?after=<seq>`, where `seq` is the change-log sequence the client read last;
+the response `nextToken` is the opaque cursor carrying that same seq, and a client
+may send it back verbatim as `after`. Never parse the opaque cursor, never derive
+it.
 
 For the `/files` feed the token carries the last `seq` the client read from the staging
 change log, not a provider token and not an `itemId`. Three consequences follow:
@@ -120,17 +121,17 @@ spec with no response schema.
 
 Codes in use:
 
-| code                 | status | meaning                                               |
-| -------------------- | ------ | ----------------------------------------------------- |
-| `unauthorized`       | 401    | missing or invalid credentials                        |
-| `invalid_request`    | 400    | body/query/params failed validation (with `details`)  |
-| `not_found`          | 404    | no such resource, or not visible to this user         |
-| `conflict`           | 409    | the request contradicts current state                 |
-| `no_connection`      | 409    | no stored connection for this user/provider           |
-| `reconnect_required` | 409    | the grant is dead; a human must reconnect             |
-| `profile_inactive`   | 409    | the profile is disabled or inactive; cannot be walked |
-| `profile_deleted`    | 410    | the profile is soft-deleted; stop, never prune        |
-| `provider_error`     | 502    | the upstream provider failed                          |
+| code                 | status | meaning                                              |
+| -------------------- | ------ | ---------------------------------------------------- |
+| `unauthorized`       | 401    | missing or invalid credentials                       |
+| `invalid_request`    | 400    | body/query/params failed validation (with `details`) |
+| `not_found`          | 404    | no such resource, or not visible to this user        |
+| `conflict`           | 409    | the request contradicts current state                |
+| `no_connection`      | 409    | no stored connection for this user/provider          |
+| `reconnect_required` | 409    | the grant is dead; a human must reconnect            |
+| `profile_inactive`   | 409    | the profile is disabled; cannot be walked or served  |
+| `profile_deleted`    | 410    | the profile is soft-deleted; stop, never prune       |
+| `provider_error`     | 502    | the upstream provider failed                         |
 
 The `unauthorized` row is the target, not what ships today. The shared JWT middleware
 (`packages/api/src/auth-middleware.ts`) still emits the pre-conventions shape:
@@ -143,11 +144,11 @@ so a client must branch on the 401 status until that middleware returns
 and `GET /status` answer `410` with the legacy flat `{ "error": "This profile has been deleted." }`
 for a deleted profile instead, so branch on the status there until those routes return the envelope.
 
-`POST /profiles/:id/sync-trigger` answers `409` with structured `profile_inactive` when the named
-profile is disabled or inactive under the adapter's `enabled && active` walk rule. It enqueues nothing
-and never falls back to another profile on the connection. A live Sync Now bell carries the requested
-`profileId`, and its FIFO dedupe identity includes that id, so triggers for two profiles on one
-connection do not collapse.
+`POST /profiles/:id/sync-trigger` and `GET /profiles/:id/files` answer `409` with structured
+`profile_inactive` when the named profile is disabled. The trigger enqueues nothing and the feed
+serves no empty page, and neither falls back to another profile on the connection. A live Sync Now
+bell carries the requested `profileId`, and its FIFO dedupe identity includes that id, so triggers
+for two profiles on one connection do not collapse.
 
 ### Deleted-profile `/status` contract
 

@@ -18,7 +18,7 @@ For how these terms behave in the flow, see [sync-lifecycle.md](sync-lifecycle.m
 | **User**               | A Petroglyph account holder; the layer-1 identity.                                                                                                                                                                                            | `userId` is the JWT `sub` (e.g. `github\|12345`). Internal to Petroglyph — **not** a provider account identifier. Old code misnamed it `tokenHash`.                                                                                                                                                                                                                                                                                                                 |
 | **Provider**           | A file source Petroglyph can act on a user's behalf against (today: OneDrive; future: GDrive/Dropbox).                                                                                                                                        | Stable string identifier (`onedrive`); appears as the `source` URI prefix.                                                                                                                                                                                                                                                                                                                                                                                          |
 | **Connection**         | A user's authorised grant against one provider ("jay's authorised Microsoft account").                                                                                                                                                        | One per `(userId, provider)` today. Owns the OAuth token lifecycle and `reconnectRequired`; its existence means connect completed. Revisit trigger: multi-account-per-provider would promote it to a `connectionId` entity that profiles reference.                                                                                                                                                                                                                 |
-| **Profile**            | A sync job: source provider + source directory, running over one connection, with `active`/`enabled`.                                                                                                                                         | Keyed `profileId` (`{profileId, userId, source, active, enabled, config?}`); emits events with `source: onedrive://profiles/<profileId>`. Multiple profiles share one connection's tokens.                                                                                                                                                                                                                                                                          |
+| **Profile**            | A sync job: source provider + source directory, running over one connection, with `enabled`.                                                                                                                                                  | Keyed `profileId` (`{profileId, userId, source, enabled, config?}`); emits events with `source: onedrive://profiles/<profileId>`. Multiple profiles share one connection's tokens.                                                                                                                                                                                                                                                                                  |
 | **Source folder path** | The provider folder a profile syncs from, stored as `sourceFolderPath`.                                                                                                                                                                       | Stored in canonical form — no leading or trailing slash, no repeated slashes (`/notes/a/` → `notes/a`). `/` is the whole drive, `""` is rejected; a leading slash can never match a delta `relativePath`, which is always relative to the drive root.                                                                                                                                                                                                               |
 | **Destination**        | The vault folder a profile syncs into, held per profile in the plugin's data file as `profileDestinations`.                                                                                                                                   | Plugin state, not profile state: the API neither accepts nor returns one, so devices can write into different folders. Only `createProfile`, `editProfile` and a device-confirmed `deleteProfile` write it, never a profile list read.                                                                                                                                                                                                                              |
 | **Grant**              | The OAuth credential (access + refresh + expiry) held for a connection.                                                                                                                                                                       | Microsoft rotates refresh tokens on **every** refresh — a rotated-out copy is dead (`invalid_grant`). Tokens are keyed by connection, never per profile.                                                                                                                                                                                                                                                                                                            |
@@ -39,33 +39,27 @@ For how these terms behave in the flow, see [sync-lifecycle.md](sync-lifecycle.m
 
 ## Profile selection
 
-Two stored flags answer two different questions.
-
-- `active` marks a profile the server has picked for legacy selection and ingest. Today
-  `POST /profiles` sets the first profile active (`packages/api/src/profiles.ts`),
-  `PUT /profiles/:id` rejects deactivating the active profile and deactivates siblings, and
-  `DELETE /profiles/:id` promotes the newest remaining profile (`packages/api/src/profiles-crud.ts`).
-  The ingest walk runs every profile that is both `active` and `enabled`
-  (`packages/ingest-onedrive/src/lambda.ts`); it walks the drive root and filters by each profile's
-  `sourceFolderPath` (`packages/ingest-onedrive/src/delta/delta-walk.ts`). The settled design
-  removes server-side `active` (not yet implemented: `petroglyph-n20i.17`; see
-  [sync-lifecycle.md](sync-lifecycle.md) invariant 6).
-- `enabled` marks the profile the delivery feed serves.
-
-Every files and sync request names its profile in the path — `GET /profiles/{id}/files`,
+There is no server-side active profile. The server never guesses which profile a request means:
+every files and sync request names its profile in the path — `GET /profiles/{id}/files`,
 `GET /profiles/{id}/files/{itemId}`, `POST /profiles/{id}/sync-trigger` — so the server resolves the
-named row and never picks one. The answer separates the three cases a client must tell apart:
+named row. The plugin holds the profile this device uses in its own data (`activeProfileId`), and
+each device can select a different profile; that choice is never sent to the server.
+
+`enabled` is the only profile gate on the server: the adapter's delta walk runs every enabled
+profile, and the delivery feed serves an enabled profile. A profile request answer separates the
+cases a client must tell apart:
 
 - an unknown profile, or one the caller does not own, answers `404`
 - a profile carrying `deletedAt` answers `410 profile_deleted`, from the moment the field is written
-- a disabled profile answers `{ files: [], nextToken: null }` on the list and `404` on the download
+- a disabled profile answers `409 profile_inactive` on the list and sync-trigger, and `404` on the
+  download
 
 A deleted profile is absent from `GET /profiles` but still readable at `GET /profiles/:id`, which
 returns it with `deletedAt` set. That asymmetry is deliberate: a profile-scoped route resolves the
 row so it can answer `410`, and a read that hid the row would turn every `410` into a `404`.
 
-`410` is not an empty page. A client that pruned on an empty feed would delete every file it had
-written for a profile that is gone, so a deleted profile must never look empty.
+`410` is not an empty page, and neither is `409`. A client that pruned on an empty feed would delete
+every file it had written for a profile that is gone or disabled, so neither may look empty.
 
 ## Keyed-by facts
 
