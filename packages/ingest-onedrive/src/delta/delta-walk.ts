@@ -3,6 +3,7 @@ import { normalizeSourceFolderPath } from "@petroglyph/core";
 import { eTagSchema, type LiveProfileGuard } from "@petroglyph/staging-contracts";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { DeltaCursorStore } from "./delta-cursor-store.js";
+import { isLiveProfile, type ProfileLivenessCheck } from "../liveness.js";
 
 /**
  * A parsed driveItem carrying the `file` facet. `name` and `mimeType` are
@@ -265,7 +266,7 @@ export interface DeltaWalkOptions {
    * its profile is soft-deleted. Only consulted when the profile carries a
    * guard.
    */
-  isProfileLive?: (guard: LiveProfileGuard) => Promise<boolean>;
+  isProfileLive?: ProfileLivenessCheck;
 }
 
 /**
@@ -381,12 +382,6 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
   let pagesCompleted = 0;
 
   const profileGuard = profile.guard;
-  const profileIsLive = async (): Promise<boolean> => {
-    if (profileGuard === undefined || options.isProfileLive === undefined) {
-      return true;
-    }
-    return options.isProfileLive(profileGuard);
-  };
 
   /**
    * Request a page and apply the reset rule once: a rejected token clears the
@@ -444,7 +439,7 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
   let requestUrl = options.resumeLink ?? stored?.deltaLink ?? options.initialUrl;
 
   while (true) {
-    if (!(await profileIsLive())) {
+    if (!(await isLiveProfile(profileGuard, options.isProfileLive))) {
       return cancelled();
     }
     const page = await requestPage(requestUrl);
@@ -480,7 +475,7 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
     // before the next page exists, and the token below moves only once they are
     // handled (petroglyph-63vq).
     await options.handlePage(dedupePage(classified.events));
-    if (!(await profileIsLive())) {
+    if (!(await isLiveProfile(profileGuard, options.isProfileLive))) {
       // The profile can be deleted while its page is handled. Re-reading here
       // stops the walk before it commits a terminal cursor or schedules a
       // continuation for a profile that no longer exists.

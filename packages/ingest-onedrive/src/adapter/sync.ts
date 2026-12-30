@@ -1,7 +1,8 @@
 import { consoleLogger, type Logger } from "@petroglyph/core";
 import type { EventLogWriter } from "@petroglyph/events";
-import type { LiveProfileGuard, StagedObjectStore } from "@petroglyph/staging-contracts";
+import type { StagedObjectStore } from "@petroglyph/staging-contracts";
 import type { DeltaCursorStore } from "../delta/delta-cursor-store.js";
+import { isLiveProfile, type ProfileLivenessCheck } from "../liveness.js";
 import {
   type DeltaWalkProfile,
   type FileChangeEvent,
@@ -50,7 +51,7 @@ export interface RunDeltaSyncOptions {
   connection: { userId: string; provider: string };
   profiles: DeltaWalkProfile[];
   /** Strong read of the profile row, checked before landing each file. */
-  isProfileLive?: (guard: LiveProfileGuard) => Promise<boolean>;
+  isProfileLive?: ProfileLivenessCheck;
   /** First-call (no token) full-enumeration URL, and the reset URL after a 410. */
   initialUrl: string;
   /**
@@ -133,7 +134,7 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   // continuation names one profile, so its invocation walks only that profile.
   // A profile deleted since the bell listing was read is not scheduled at all.
   for (const remaining of remainingProfiles) {
-    if (!(await profileIsLive(remaining, options.isProfileLive))) {
+    if (!(await isLiveProfile(remaining.guard, options.isProfileLive))) {
       log.info(`[adapter] skipped continuation for deleted profile ${remaining.profileId}`);
       continue;
     }
@@ -246,17 +247,6 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   }
 
   return completedResult(scheduledContinuations > 0 ? null : 0);
-}
-
-/** True when the profile has no guard or the guarded row is still live. */
-async function profileIsLive(
-  profile: DeltaWalkProfile,
-  check: RunDeltaSyncOptions["isProfileLive"],
-): Promise<boolean> {
-  if (profile.guard === undefined || check === undefined) {
-    return true;
-  }
-  return check(profile.guard);
 }
 
 /**

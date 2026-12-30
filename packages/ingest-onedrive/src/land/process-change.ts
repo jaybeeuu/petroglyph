@@ -12,6 +12,7 @@ import { passesPreDownloadFilter } from "./gate.js";
 import { landBytes } from "./land.js";
 import { emitFileDeleted, emitFileStaged } from "./emit.js";
 import { errorLabel } from "../error-label.js";
+import { isLiveProfile, type ProfileLivenessCheck } from "../liveness.js";
 
 export type ProcessChangeOutcome =
   | "landed"
@@ -35,16 +36,8 @@ export interface ProcessChangeDeps {
    * deletion. The transactional condition check on the event-log write remains
    * authoritative.
    */
-  isProfileLive?: (guard: LiveProfileGuard) => Promise<boolean>;
+  isProfileLive?: ProfileLivenessCheck;
   log?: Logger;
-}
-
-/** True when no guard is configured or the guarded profile row is still live. */
-async function profileIsLive(deps: ProcessChangeDeps): Promise<boolean> {
-  if (deps.guard === undefined || deps.isProfileLive === undefined) {
-    return true;
-  }
-  return deps.isProfileLive(deps.guard);
 }
 
 /**
@@ -99,7 +92,7 @@ export async function processChange(
   const log = deps.log ?? consoleLogger;
 
   if (change.kind === "deleted") {
-    if (!(await profileIsLive(deps))) {
+    if (!(await isLiveProfile(deps.guard, deps.isProfileLive))) {
       return "profile-deleted";
     }
     const written = await emitFileDeleted(deps.eventLog, {
@@ -144,7 +137,7 @@ export async function processChange(
     return "gate-rejected";
   }
 
-  if (!(await profileIsLive(deps))) {
+  if (!(await isLiveProfile(deps.guard, deps.isProfileLive))) {
     return "profile-deleted";
   }
   const { s3Key } = await landBytes(deps.store, { ...change, name }, fetched.bytes, detected);
