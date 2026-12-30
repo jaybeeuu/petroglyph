@@ -39,9 +39,21 @@ stored-key read path, and the profile-scoped files, download, sync-trigger and s
 `410`. Cleanup is therefore a storage-hygiene job. It is never a correctness race: no reader can be
 serving a key the janitor is about to delete.
 
-A concurrent stage is the one write that could outlive the delete. The dispatch apply path checks
-that the profile is live (`attribute_exists(userId)` and `attribute_not_exists(deletedAt)`) before
-it writes a staged row, so a walk still in flight does not write for a deleted profile.
+## Walk cancellation and guarded writes
+
+An in-flight walk re-reads its profile row with a strongly consistent read before each page is
+fetched and again after the page is handled. If `deletedAt` is set, the walk stops with outcome
+`cancelled`: it requests no further page, writes no terminal cursor, and enqueues no continuation
+bell. A deleted profile is also skipped when a multi-profile bell fans out its remaining profiles
+and when a queued continuation is picked up. This is a clean stop, not a failure, so SQS does not
+redeliver the bell; the cancellation log line names only the `profileId`.
+
+The dispatch apply path independently checks that the profile is live
+(`attribute_exists(userId)` and `attribute_not_exists(deletedAt)`) before it writes a staged row,
+and every staged index, change-log, event-log and cursor write is conditional on the same
+condition. An S3 landing is prechecked against liveness, and a failed guarded event-log write after
+it deletes the just-landed object. A crash between the S3 put and the guarded event-log write can
+still leave one orphan object.
 
 ## The janitor owns the cleanup
 
@@ -252,7 +264,5 @@ consistent, so a row written moments before a sweep waits until the next one.
   hourly reconciler. No reconciler exists here, so historical orphans stay until that lands.
 - **The Graph subscription drop.** The same stream record drives the subscription consumer; it is a
   separate bead, not part of this purge lambda.
-- **Walk cancellation.** Each page re-reading the profile row and stopping is a separate bead; this
-  branch's apply guard closes the staged-write window only.
 - **Change-log retention for live profiles.** Purge removes the deleted profile's partition; the
   retention policy for live change-log rows and markers is separate work.

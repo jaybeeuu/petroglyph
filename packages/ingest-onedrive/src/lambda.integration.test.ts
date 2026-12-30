@@ -4,7 +4,13 @@ import type { AddressInfo } from "node:net";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { CreateBucketCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { CreateTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  ScanCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import {
   CreateQueueCommand,
@@ -88,7 +94,15 @@ function deltaTriggerEvent(body: {
 
 describe("adapter handler against LocalStack S3 + event log", () => {
   let container: StartedTestContainer | undefined;
-  let graph: { server: Server; baseUrl: string } | undefined;
+  let graph:
+    | {
+        server: Server;
+        baseUrl: string;
+        requestedPaths: string[];
+        setContentHook: (hook: (() => Promise<void>) | undefined) => void;
+        setDeltaResponse: (respond: ((path: string) => unknown) | undefined) => void;
+      }
+    | undefined;
   let dynamo: DynamoDBDocumentClient;
   let s3: S3Client;
   let sqs: SQSClient;
@@ -331,6 +345,112 @@ describe("adapter handler against LocalStack S3 + event log", () => {
     );
     expect(extraMessages.Messages ?? []).toEqual([]);
   }, 120_000);
+
+  it("stops a walk when its profile is deleted mid-walk, leaving no event, object, cursor or continuation", async () => {
+    const userId = "user-3";
+    const profileId = "p3-deleted";
+    const secondPage = `${graphBaseUrl()}/me/drive/root/delta?token=page-2`;
+    const deletedAt = "2026-09-02T00:00:00.000Z";
+    if (graph === undefined) throw new Error("graph stub was not started");
+    const graphStub = graph;
+
+    await dynamo.send(
+      new PutCommand({
+        TableName: TOKEN_VAULT_TABLE,
+        Item: {
+          userId,
+          provider: "onedrive",
+          accessToken: "access-token",
+          refreshToken: "refresh-token",
+          expirySeconds: Math.floor(Date.now() / 1000) + 3600,
+          updatedAt: "2026-09-01T00:00:00.000Z",
+          reconnectRequired: false,
+        },
+      }),
+    );
+    await dynamo.send(
+      new PutCommand({
+        TableName: PROFILES_TABLE,
+        Item: {
+          ...PROFILE,
+          userId,
+          profileId,
+          name: "Deleted mid-walk",
+          sourceFolderPath: "notes",
+        },
+      }),
+    );
+    const requestedBefore = graphStub.requestedPaths.length;
+    graphStub.setDeltaResponse((path) =>
+      path.includes("token=page-2")
+        ? {
+            value: [],
+            "@odata.deltaLink": `${graphStub.baseUrl}/me/drive/root/delta?token=done`,
+          }
+        : {
+            value: [
+              {
+                id: ITEM_ID,
+                name: "a.pdf",
+                eTag: "etag-deleted-mid-walk",
+                parentReference: { path: "/drive/root:/notes" },
+                file: { mimeType: "application/pdf" },
+              },
+            ],
+            "@odata.nextLink": secondPage,
+          },
+    );
+    graphStub.setContentHook(async () => {
+      await dynamo.send(
+        new UpdateCommand({
+          TableName: PROFILES_TABLE,
+          Key: { userId, profileId },
+          UpdateExpression: "SET deletedAt = :deletedAt",
+          ExpressionAttributeValues: { ":deletedAt": deletedAt },
+        }),
+      );
+    });
+
+    try {
+      const response = await handler(
+        deltaTriggerEvent({ userId, provider: "onedrive", profileId }),
+      );
+
+      expect(response.batchItemFailures).toEqual([]);
+      expect(
+        graphStub.requestedPaths
+          .slice(requestedBefore)
+          .some((path) => path.includes("token=page-2")),
+      ).toBe(false);
+      const rows = await dynamo.send(new ScanCommand({ TableName: EVENT_LOG_TABLE }));
+      const profileRows = (rows.Items ?? []).filter((item) => {
+        const parsed: unknown = JSON.parse(String(item["doc"]));
+        return (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          "source" in parsed &&
+          parsed.source === `onedrive://profiles/${profileId}`
+        );
+      });
+      expect(profileRows).toEqual([]);
+      const cursor = await dynamo.send(
+        new GetCommand({ TableName: DELTA_CURSOR_TABLE, Key: { profileId } }),
+      );
+      expect(cursor.Item).toBeUndefined();
+      await expect(
+        s3.send(
+          new GetObjectCommand({ Bucket: BUCKET, Key: `staging/v1/${profileId}/notes/a.pdf` }),
+        ),
+      ).rejects.toThrow();
+      const received = await sqs.send(
+        new ReceiveMessageCommand({ QueueUrl: deltaTriggerQueueUrl, MaxNumberOfMessages: 10 }),
+      );
+      expect(received.Messages ?? []).toEqual([]);
+    } finally {
+      graphStub.setContentHook(undefined);
+      graphStub.setDeltaResponse(undefined);
+    }
+  }, 60_000);
 });
 
 function createTable(
@@ -365,22 +485,45 @@ function createTable(
     .then(() => undefined);
 }
 
-async function startGraphStub(): Promise<{ server: Server; baseUrl: string }> {
+async function startGraphStub(): Promise<{
+  server: Server;
+  baseUrl: string;
+  requestedPaths: string[];
+  setContentHook: (hook: (() => Promise<void>) | undefined) => void;
+  setDeltaResponse: (respond: ((path: string) => unknown) | undefined) => void;
+}> {
   let baseUrl = "http://127.0.0.1";
-  const server = createServer((request, response) => {
+  let contentHook: (() => Promise<void>) | undefined;
+  let deltaResponse: ((path: string) => unknown) | undefined;
+  const requestedPaths: string[] = [];
+  const server = createServer(async (request, response) => {
     const path = request.url ?? "/";
+    requestedPaths.push(path);
     if (path.includes(`/me/drive/items/${ITEM_ID}/content`)) {
+      await contentHook?.();
       response.writeHead(200, { "content-type": "application/pdf" });
       response.end(PDF_BYTES);
       return;
     }
     response.writeHead(200, { "content-type": "application/json" });
-    response.end(deltaPage(baseUrl));
+    response.end(
+      deltaResponse === undefined ? deltaPage(baseUrl) : JSON.stringify(deltaResponse(path)),
+    );
   });
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", resolve);
   });
   const { port } = server.address() as AddressInfo;
   baseUrl = `http://127.0.0.1:${port}/v1.0`;
-  return { server, baseUrl };
+  return {
+    server,
+    baseUrl,
+    requestedPaths,
+    setContentHook: (hook) => {
+      contentHook = hook;
+    },
+    setDeltaResponse: (respond) => {
+      deltaResponse = respond;
+    },
+  };
 }

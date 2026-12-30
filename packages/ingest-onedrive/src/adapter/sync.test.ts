@@ -734,6 +734,7 @@ describe("runDeltaSync — adapter driver", () => {
   });
   it("writes no object, event-log row or cursor for a profile deleted while the walk runs", async () => {
     let live = true;
+    const continuations: DeltaContinuation[] = [];
     const client: GraphClient = {
       request(path) {
         if (path === "/me/drive/items/item-1/content") {
@@ -790,13 +791,153 @@ describe("runDeltaSync — adapter driver", () => {
       ],
       isProfileLive: () => Promise.resolve(live),
       initialUrl: INITIAL_URL,
-      requestContinuation: () => Promise.resolve(),
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
     });
 
-    expect(result).toMatchObject({ outcome: "completed", landed: 0, deleted: 0, skipped: 2 });
+    expect(result).toMatchObject({
+      outcome: "completed",
+      landed: 0,
+      deleted: 0,
+      skipped: 2,
+      pagesCompleted: 1,
+      pagesRemaining: 0,
+    });
     expect(put).not.toHaveBeenCalled();
     expect(putIfAbsent).not.toHaveBeenCalled();
     expect(cursorWrites).toEqual([]);
+    expect(continuations).toEqual([]);
+  });
+
+  it("enqueues no continuation bell when the profile is deleted while its last budgeted page is handled", async () => {
+    const guard = { tableName: "sync-profiles", userId: "u1", profileId: "p1" };
+    let live = true;
+    const { client: twoPage } = twoPageClient();
+    const client: GraphClient = {
+      request(path) {
+        if (path === "/me/drive/items/item-1/content") {
+          live = false;
+          return Promise.resolve(new Response(pdfBytes, { status: 200 }));
+        }
+        return twoPage.request(path);
+      },
+    };
+    const deltaCursor = makeDeltaCursorStore();
+    const continuations: DeltaContinuation[] = [];
+    const log = createLoggerStub();
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: deltaCursor,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [{ ...profile, guard }],
+      isProfileLive: () => Promise.resolve(live),
+      initialUrl: INITIAL_URL,
+      pageBudget: 1,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+      log,
+    });
+
+    expect(result).toMatchObject({
+      outcome: "completed",
+      landed: 0,
+      deleted: 0,
+      skipped: 1,
+      pagesCompleted: 1,
+      pagesRemaining: 0,
+    });
+    expect(continuations).toEqual([]);
+    expect(deltaCursor.write).not.toHaveBeenCalled();
+    expect(log.info).toHaveBeenCalledWith("[adapter] delta walk stopped for deleted profile p1");
+  });
+
+  it("does not fan out a continuation bell for a remaining profile already deleted", async () => {
+    const liveGuard = { tableName: "sync-profiles", userId: "u1", profileId: "p1" };
+    const deletedGuard = { tableName: "sync-profiles", userId: "u1", profileId: "p2" };
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.deltaLink": DELTA_LINK }));
+      },
+    };
+    const deltaCursor = makeDeltaCursorStore();
+    const continuations: DeltaContinuation[] = [];
+    const log = createLoggerStub();
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: deltaCursor,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [
+        { profileId: "p1", rootPath: "notes", guard: liveGuard },
+        { profileId: "p2", rootPath: "other", guard: deletedGuard },
+      ],
+      isProfileLive: (guard) => Promise.resolve(guard.profileId !== "p2"),
+      initialUrl: INITIAL_URL,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+      log,
+    });
+
+    expect(continuations).toEqual([]);
+    expect(requested).toEqual([INITIAL_URL]);
+    expect(deltaCursor.write).toHaveBeenCalledWith(
+      "p1",
+      expect.objectContaining({ deltaLink: DELTA_LINK }),
+      liveGuard,
+    );
+    expect(log.info).toHaveBeenCalledWith("[adapter] skipped continuation for deleted profile p2");
+    expect(result.outcome).toBe("completed");
+  });
+
+  it("stops a resumed continuation without fetching or enqueuing another bell when the profile is deleted", async () => {
+    const guard = { tableName: "sync-profiles", userId: "u1", profileId: "p1" };
+    const requested: string[] = [];
+    const client: GraphClient = {
+      request(path) {
+        requested.push(path);
+        return Promise.resolve(jsonResponse({ value: [], "@odata.deltaLink": DELTA_LINK }));
+      },
+    };
+    const deltaCursor = makeDeltaCursorStore();
+    const continuations: DeltaContinuation[] = [];
+
+    const result = await runDeltaSync({
+      client,
+      store: typedStagedObjectStore(),
+      eventLog: typedEventLog(),
+      deltaCursorStore: deltaCursor,
+      connection: { userId: "u1", provider: "onedrive" },
+      profiles: [{ ...profile, guard }],
+      isProfileLive: () => Promise.resolve(false),
+      initialUrl: INITIAL_URL,
+      resumeLink: SECOND_PAGE,
+      requestContinuation: (continuation) => {
+        continuations.push(continuation);
+        return Promise.resolve();
+      },
+    });
+
+    expect(requested).toEqual([]);
+    expect(continuations).toEqual([]);
+    expect(deltaCursor.write).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      outcome: "completed",
+      pagesCompleted: 0,
+      pagesRemaining: 0,
+    });
   });
 
   it("leaves the token and the continuation alone when landing fails, so the retry re-walks the same pages", async () => {

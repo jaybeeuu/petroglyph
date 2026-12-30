@@ -94,24 +94,50 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
     }
   }
 
-  async clear(profileId: string): Promise<void> {
+  async clear(profileId: string, guard?: LiveProfileGuard): Promise<void> {
+    const update = {
+      TableName: this.#tableName,
+      Key: { profileId },
+      // Remove only the adapter's deltaLink; the legacy sync worker's
+      // deltaToken shares this row and must survive a 410 reset. updatedAt
+      // belongs to the adapter.
+      UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
+      ConditionExpression: "attribute_exists(profileId)",
+      ExpressionAttributeValues: {
+        ":updatedAt": new Date().toISOString(),
+      },
+    };
+    if (guard === undefined) {
+      try {
+        await this.#client.send(new UpdateCommand(update));
+      } catch (error) {
+        if (isConditionalCheckFailure(error)) {
+          return;
+        }
+        throw error;
+      }
+      return;
+    }
     try {
       await this.#client.send(
-        new UpdateCommand({
-          TableName: this.#tableName,
-          Key: { profileId },
-          // Remove only the adapter's deltaLink; the legacy sync worker's
-          // deltaToken shares this row and must survive a 410 reset. updatedAt
-          // belongs to the adapter.
-          UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
-          ConditionExpression: "attribute_exists(profileId)",
-          ExpressionAttributeValues: {
-            ":updatedAt": new Date().toISOString(),
-          },
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              ConditionCheck: {
+                TableName: guard.tableName,
+                Key: { userId: guard.userId, profileId: guard.profileId },
+                ConditionExpression: LIVE_PROFILE_CONDITION,
+              },
+            },
+            { Update: update },
+          ],
         }),
       );
     } catch (error) {
-      if (isConditionalCheckFailure(error)) {
+      if (
+        transactionCancellationCode(error, 0) === CONDITIONAL_CHECK_FAILED ||
+        transactionCancellationCode(error, 1) === CONDITIONAL_CHECK_FAILED
+      ) {
         return;
       }
       throw error;
