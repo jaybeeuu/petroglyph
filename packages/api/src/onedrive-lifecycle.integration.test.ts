@@ -45,7 +45,7 @@ interface RotatingTokenEndpoint {
 }
 
 describe("OneDrive refresh through the API path and then the adapter", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let dynamo: DynamoDBClient;
   let vault: DynamoDBDocumentClient;
   let endpoint: RotatingTokenEndpoint;
@@ -90,7 +90,7 @@ describe("OneDrive refresh through the API path and then the adapter", () => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     await closeServer(endpoint.server);
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("refreshes through the API path and then through the adapter without invalid_grant", async () => {

@@ -94,7 +94,7 @@ async function createTable(
 }
 
 describe("legacy sync run against LocalStack DynamoDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let dynamo: DynamoDBDocumentClient;
 
   beforeAll(async () => {
@@ -149,7 +149,7 @@ describe("legacy sync run against LocalStack DynamoDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   }, 30_000);

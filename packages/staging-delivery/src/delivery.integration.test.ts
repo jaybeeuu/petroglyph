@@ -38,7 +38,7 @@ interface FeedBody {
 }
 
 describe("delivery surface /profiles/{id}/files against LocalStack S3 + DDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let index: StagedIndexStore;
   let changeLog: StagedChangeLog;
   let objectStore: StagedObjectStore;
@@ -192,7 +192,7 @@ describe("delivery surface /profiles/{id}/files against LocalStack S3 + DDB", ()
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("M6: feed-issued presigned GET downloads the real object with a filename override", async () => {

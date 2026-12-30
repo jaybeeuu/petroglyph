@@ -38,7 +38,7 @@ type ProfileRow = Pick<SyncProfile, "userId" | "profileId"> &
   Partial<Pick<SyncProfile, "deletedAt" | "enabled" | "active">>;
 
 describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQS", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let endpoint: string;
   let dynamo: DynamoDBClient;
   let documents: DynamoDBDocumentClient;
@@ -108,7 +108,7 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
     resetKeyCache();
   }, 30_000);

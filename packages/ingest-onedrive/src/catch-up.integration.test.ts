@@ -38,7 +38,7 @@ interface QueuedBell {
 }
 
 describe("catch-up sweep against LocalStack DynamoDB + FIFO SQS", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let endpoint: string;
   let dynamo: DynamoDBClient;
   let sqs: SQSClient;
@@ -70,7 +70,7 @@ describe("catch-up sweep against LocalStack DynamoDB + FIFO SQS", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
   }, 30_000);
 
