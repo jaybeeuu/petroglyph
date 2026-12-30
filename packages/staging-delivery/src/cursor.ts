@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+/** The largest seq a JSON number carries exactly, so it is the largest a token can name. */
+const MAX_SEQ = Number.MAX_SAFE_INTEGER;
+
 /**
  * The page cursor a client holds. Opaque to callers: nothing in the API
  * contract describes its internals, so the shape may change between releases.
@@ -7,9 +10,6 @@ import { z } from "zod";
  * cannot silently re-scope the reader, and it carries the change log's `seq`
  * — never a provider token and never an itemId.
  */
-/** The largest seq a JSON number carries exactly, so it is the largest a token can name. */
-const MAX_SEQ = Number.MAX_SAFE_INTEGER;
-
 export const feedCursorSchema = z.object({
   profileId: z.string().min(1),
   seq: z.number().int().min(1).max(MAX_SEQ),
