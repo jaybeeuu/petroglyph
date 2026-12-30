@@ -11,6 +11,7 @@ import { fetchItemContent } from "./fetch.js";
 import { passesPreDownloadFilter } from "./gate.js";
 import { landBytes } from "./land.js";
 import { emitFileDeleted, emitFileStaged } from "./emit.js";
+import { errorLabel } from "../error-label.js";
 
 export type ProcessChangeOutcome =
   | "landed"
@@ -54,13 +55,15 @@ async function profileIsLive(deps: ProcessChangeDeps): Promise<boolean> {
 async function discardLandedObject(
   store: StagedObjectStore,
   s3Key: string,
+  change: FileChangeEvent,
   log: Logger,
 ): Promise<void> {
   try {
     await store.delete(s3Key);
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    log.error(`[land] failed to delete landed object ${s3Key}: ${reason}`);
+    log.error(
+      `[land] failed to delete landed object for profileId=${change.profileId} itemId=${change.itemId}: ${errorLabel(error)}`,
+    );
   }
 }
 
@@ -155,11 +158,11 @@ export async function processChange(
       ...(deps.guard === undefined ? {} : { guard: deps.guard }),
     });
   } catch (error) {
-    await discardLandedObject(deps.store, s3Key, log);
+    await discardLandedObject(deps.store, s3Key, change, log);
     throw error;
   }
   if (written === "condition-failed") {
-    await discardLandedObject(deps.store, s3Key, log);
+    await discardLandedObject(deps.store, s3Key, change, log);
     return "profile-deleted";
   }
   return written ? "landed" : "deduped";

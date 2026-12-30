@@ -424,6 +424,29 @@ describe("processChange", () => {
     expect(harness.deleteObject).toHaveBeenCalledWith("staging/v1/p1/notes/a.pdf");
   });
 
+  it("logs only the error name and profile/item identity when cleanup delete fails, never the s3Key or raw message", async () => {
+    const harness = makeHarness();
+    harness.putIfAbsent.mockRejectedValue(new Error("event-log write failed"));
+    harness.deleteObject.mockRejectedValue(
+      Object.assign(
+        new Error(
+          "AccessDenied deleting staging/v1/p1/notes/a.pdf at https://s3.example/?X-Amz-Signature=secret",
+        ),
+        { name: "AccessDenied" },
+      ),
+    );
+
+    await expect(harness.run(created)).rejects.toThrow("event-log write failed");
+
+    expect(harness.log.error).toHaveBeenCalledTimes(1);
+    expect(harness.log.error).toHaveBeenCalledWith(
+      "[land] failed to delete landed object for profileId=p1 itemId=item-1: AccessDenied",
+    );
+    const logged = harness.log.error.mock.calls.map(([entry]) => entry).join("\n");
+    expect(logged).not.toContain("staging/v1/p1/notes/a.pdf");
+    expect(logged).not.toContain("X-Amz-Signature");
+  });
+
   it("idempotency by construction: the same change re-derives the same key", async () => {
     const { put, run } = makeHarness();
 
