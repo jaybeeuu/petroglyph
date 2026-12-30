@@ -65,7 +65,7 @@ describe("S3 StagedObjectStore against LocalStack", () => {
     expect(head.ContentType).toBe("application/pdf");
   }, 30_000);
 
-  it("get returns null for a missing object; delete is idempotent", async () => {
+  it("get returns null for a missing object", async () => {
     const store = new S3StagedObjectStore({
       bucket: "petroglyph-staged-pdfs",
       region: "eu-west-2",
@@ -73,7 +73,16 @@ describe("S3 StagedObjectStore against LocalStack", () => {
     });
 
     await expect(store.get("staging/v1/p1/missing.pdf")).resolves.toBeNull();
-    await store.delete("staging/v1/p1/missing.pdf");
+  }, 30_000);
+
+  it("delete of an absent object succeeds and leaves it absent", async () => {
+    const store = new S3StagedObjectStore({
+      bucket: "petroglyph-staged-pdfs",
+      region: "eu-west-2",
+      client,
+    });
+
+    await expect(store.delete("staging/v1/p1/missing.pdf")).resolves.toBeUndefined();
     await expect(store.get("staging/v1/p1/missing.pdf")).resolves.toBeNull();
   }, 30_000);
 

@@ -1,55 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 import { BatchWriteCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
-import { DynamoDBStagedChangeLog, type ChangeLogDocumentClient } from "./change-log-ddb.js";
-import type { StagedChangeInput } from "./change-log.js";
-
-function createChange(overrides: Partial<StagedChangeInput> = {}): StagedChangeInput {
-  return {
-    profileId: "p1",
-    subscriptionId: "subscription-1",
-    changeId: "p1:item-1:file:etag-1",
-    itemId: "item-1",
-    kind: "stage",
-    relativePath: "notes",
-    name: "a.pdf",
-    mimeType: "application/pdf",
-    s3Key: "staging/v1/p1/notes/a.pdf",
-    recordedAt: "2026-09-01T00:00:00.000Z",
-    ...overrides,
-  };
-}
-
-interface CommandInput {
-  [key: string]: unknown;
-}
-
-function inputAt(send: ReturnType<typeof vi.fn>, index: number): CommandInput {
-  return (send.mock.calls[index] as [{ input: CommandInput }])[0].input;
-}
-
-type SendResult = Awaited<ReturnType<ChangeLogDocumentClient["send"]>>;
-
-function createStore(send: (command: unknown) => Promise<SendResult>): DynamoDBStagedChangeLog {
-  const client: ChangeLogDocumentClient = {
-    send(command) {
-      return send(command);
-    },
-  };
-  return new DynamoDBStagedChangeLog({
-    client,
-    tableName: "petroglyph-staged-changes",
-  });
-}
-
-/** A real cancellation: the transaction wrote nothing and named each item's reason. */
-function transactionCancelled(...codes: string[]): TransactionCanceledException {
-  return new TransactionCanceledException({
-    message: `Transaction cancelled because of ${codes.join(", ")}`,
-    $metadata: {},
-    CancellationReasons: codes.map((code) => ({ Code: code, Message: code })),
-  });
-}
+import {
+  createChange,
+  createStore,
+  inputAt,
+  transactionCancelled,
+  type SendResult,
+} from "./test-support.js";
 
 const GUARD = {
   tableName: "petroglyph-sync-profiles",
