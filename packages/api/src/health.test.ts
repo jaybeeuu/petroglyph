@@ -1,13 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { handler } from "./health.js";
+import { createApp } from "./app.js";
 
-describe("GET /health handler", () => {
-  it("returns 200 with status ok", () => {
-    const result = handler();
+describe("GET /health", () => {
+  it("returns 200 with status ok without a token", async () => {
+    const response = await createApp().request("/health");
 
-    expect(result).toMatchObject({
-      statusCode: 200,
-      body: JSON.stringify({ status: "ok" }),
-    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "ok" });
   });
 });
