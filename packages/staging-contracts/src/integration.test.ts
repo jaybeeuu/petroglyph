@@ -24,7 +24,7 @@ function pdfBodyType(body: Uint8Array): MimeType {
 const stagingBucket = "petroglyph-staged-pdfs";
 
 describe("staging land against LocalStack S3", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let client: S3Client;
   let store: S3StagedObjectStore;
 
@@ -52,7 +52,9 @@ describe("staging land against LocalStack S3", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    // Guard the handle: a rejected container.start() leaves `container`
+    // undefined, and an unguarded stop() would bury the real error.
+    await container?.stop();
   }, 30_000);
 
   it("restage of the same item overwrites the same key (deterministic key, new bytes)", async () => {
