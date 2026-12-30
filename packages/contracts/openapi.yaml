@@ -720,6 +720,20 @@ paths:
           schema:
             type: string
             minLength: 1
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+            minLength: 1
+        - name: limit
+          in: query
+          required: false
+          schema:
+            default: 25
+            type: integer
+            minimum: 1
+            maximum: 100
       responses:
         "200":
           description: OK
@@ -1081,6 +1095,68 @@ paths:
                 required:
                   - error
                 additionalProperties: false
+  /profiles/{id}/sync/reset:
+    post:
+      operationId: resetSync
+      summary: Reset the sync state of one profile
+      tags:
+        - profiles
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "400":
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                required:
+                  - error
+                additionalProperties: false
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                required:
+                  - error
+                additionalProperties: false
+        "404":
+          description: Not Found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                required:
+                  - error
+                additionalProperties: false
+        "410":
+          description: Response 410
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                required:
+                  - error
+                additionalProperties: false
   /status:
     get:
       operationId: getStatus
@@ -1139,52 +1215,6 @@ paths:
                 additionalProperties: false
         "410":
           description: Response 410
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  error:
-                    type: string
-                required:
-                  - error
-                additionalProperties: false
-  /sync/reset:
-    post:
-      operationId: resetSync
-      summary: Reset the user's sync state
-      tags:
-        - sync
-      deprecated: true
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                scope:
-                  type: string
-                  enum:
-                    - server
-                    - full
-              required:
-                - scope
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  resetToken:
-                    type: boolean
-                required:
-                  - resetToken
-                additionalProperties: false
-        "401":
-          description: Unauthorized
           content:
             application/json:
               schema:

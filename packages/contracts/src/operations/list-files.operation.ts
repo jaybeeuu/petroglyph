@@ -5,6 +5,19 @@ import { feedEntryResponseSchema } from "../responses/feed.js";
 import { profileIdParamsSchema } from "./params.js";
 
 /**
+ * The `/profiles/{id}/files` query. `after` names the change-log sequence (or
+ * the opaque response cursor) to resume after; `limit` defaults to 25 and is
+ * capped at 100. `.strict()` rejects an unknown key instead of stripping it and
+ * silently restarting at page one.
+ */
+export const listFilesQuerySchema = z
+  .object({
+    after: z.string().min(1).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+  })
+  .strict();
+
+/**
  * One page of the delivered files for one profile. Served by
  * `packages/staging-delivery`, which mounts it through `defineEndpoint` so this
  * schema governs the route.
@@ -22,7 +35,8 @@ export const listFiles = defineOperation({
   tags: ["files"],
   request: {
     params: profileIdParamsSchema,
-    rejection: { error: "Invalid profile id" },
+    query: listFilesQuerySchema,
+    rejection: { error: "Invalid files query", includeIssues: true },
   },
   responses: {
     200: z.object({ files: z.array(feedEntryResponseSchema), nextToken: z.string().nullable() }),

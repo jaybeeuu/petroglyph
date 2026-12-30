@@ -8,10 +8,9 @@ import type {
   StagedIndexStore,
   StagedObjectStore,
 } from "@petroglyph/staging-contracts";
-import { Hono } from "hono";
-import { z } from "zod";
+import { Hono, type MiddlewareHandler } from "hono";
 import { decodeFeedCursor, type FeedCursor } from "./cursor.js";
-import { buildFeed, resolveOwnedEntry, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from "./feed.js";
+import { buildFeed, resolveOwnedEntry } from "./feed.js";
 
 export interface FilesRouterVariables {
   userId: string;
@@ -29,25 +28,6 @@ export interface FilesRouterDependencies {
   readProfile: (userId: string, profileId: string) => Promise<SyncProfile | null>;
   presignTtlSeconds?: number;
 }
-
-/**
- * The `/files` query. `after` is the change-log sequence to resume after, so
- * the feed is a pure function of `after` and the named profile. A caller may
- * pass the bare seq or the opaque `nextToken` the response returned; both name
- * the same `seq`. `.strict()` is deliberate: a zod object otherwise strips an
- * unknown key and a misspelled cursor parameter degrades to "start again at
- * page 1".
- */
-const feedQuerySchema = z
-  .object({
-    after: z.string().min(1).optional(),
-    limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
-  })
-  .strict();
-
-type FeedQuery = z.infer<typeof feedQuerySchema>;
-
-type FeedQueryResult = { ok: true; data: FeedQuery } | { ok: false; error: z.ZodError };
 
 /** The profile a page is read from, plus the log seq to resume after. */
 interface FeedScope {
@@ -89,34 +69,14 @@ function mount<OperationDefinition extends Operation>(
   app: Hono<FilesRouterEnv>,
   operation: OperationDefinition,
   handler: EndpointHandler<OperationDefinition, FilesRouterEnv>,
+  before?: MiddlewareHandler<FilesRouterEnv>,
 ): void {
-  const [first, ...rest] = defineEndpoint(operation, handler);
+  const endpoint = defineEndpoint(operation, handler);
+  const [first, ...rest] = before === undefined ? endpoint : [before, ...endpoint];
   if (first === undefined) {
     throw new Error(`Operation "${operation.id}" produced no handlers`);
   }
   app.on(operation.method.toUpperCase(), toHonoPath(operation.path), first, ...rest);
-}
-
-function parseFeedQuery(query: { [key: string]: string }): FeedQueryResult {
-  const parsed = feedQuerySchema.safeParse(query);
-  return parsed.success ? { ok: true, data: parsed.data } : { ok: false, error: parsed.error };
-}
-
-const FEED_QUERY_CONSTRAINTS: { [field: string]: string } = {
-  after: "must be a non-empty string",
-  limit: `must be an integer between 1 and ${MAX_PAGE_SIZE}`,
-};
-
-/** Reports the offending field and its constraint — never the raw input. */
-function describeFeedQueryError(error: z.ZodError): string {
-  const details = error.issues.map((issue) => {
-    if (issue.code === "unrecognized_keys") {
-      return issue.keys.map((key) => `${key} is not a supported parameter`).join("; ");
-    }
-    const field = issue.path.join(".") || "query";
-    return `${field} ${FEED_QUERY_CONSTRAINTS[field] ?? "is invalid"}`;
-  });
-  return `Invalid files query: ${[...new Set(details)].join("; ")}`;
 }
 
 /**
@@ -138,7 +98,10 @@ function parseAfter(value: string, profileId: string): number | null {
   return decoded.profileId === profileId ? decoded.seq : null;
 }
 
-function resolveFeedScope(query: FeedQuery, profileId: string): FeedScope | null {
+function resolveFeedScope(
+  query: { after?: string | undefined },
+  profileId: string,
+): FeedScope | null {
   if (query.after === undefined) {
     return { profileId };
   }
@@ -193,12 +156,12 @@ export function createFilesRouter(deps: FilesRouterDependencies): Hono<{
 }> {
   const app = new Hono<{ Variables: FilesRouterVariables }>();
 
-  mount(app, listFiles, async (input, c) => {
-    // The profile answers first. A deleted profile must stop a client, and a 400
-    // for the query would let the client clear its cursor before it ever reads
-    // the 410, so every profile-scoped route decides the profile before it
-    // validates anything else.
-    const profile = await resolveProfileScope(deps, c.get("userId"), input.params.id);
+  // The profile answers before the query schema validates: a deleted profile
+  // must stop a client, and a 400 for the query would let the client clear its
+  // cursor before it ever reads the 410. The gate runs before the declaration's
+  // validators so the declared query schema still governs the route.
+  const requireServedProfile: MiddlewareHandler<FilesRouterEnv> = async (c, next) => {
+    const profile = await resolveProfileScope(deps, c.get("userId"), c.req.param("id") ?? "");
     if (profile.kind === "missing") {
       return c.json(PROFILE_NOT_FOUND, 404);
     }
@@ -208,28 +171,32 @@ export function createFilesRouter(deps: FilesRouterDependencies): Hono<{
     if (profile.kind === "disabled") {
       return c.json(PROFILE_DISABLED, 409);
     }
+    return next();
+  };
 
-    const query = parseFeedQuery(c.req.query());
-    if (!query.ok) {
-      return c.json({ error: describeFeedQueryError(query.error) }, 400);
-    }
+  mount(
+    app,
+    listFiles,
+    async (input, c) => {
+      const query = input.query;
+      const scope = resolveFeedScope(query, input.params.id);
+      if (scope === null) {
+        return c.json(INVALID_CURSOR, 400);
+      }
 
-    const scope = resolveFeedScope(query.data, profile.profileId);
-    if (scope === null) {
-      return c.json(INVALID_CURSOR, 400);
-    }
-
-    const result = await buildFeed({
-      changeLog: deps.changeLog,
-      index: deps.index,
-      objectStore: deps.objectStore,
-      profileId: scope.profileId,
-      limit: query.data.limit,
-      ...(scope.after === undefined ? {} : { after: scope.after }),
-      ...presignTtlOptions(deps.presignTtlSeconds),
-    });
-    return c.json({ files: result.files, nextToken: result.nextToken });
-  });
+      const result = await buildFeed({
+        changeLog: deps.changeLog,
+        index: deps.index,
+        objectStore: deps.objectStore,
+        profileId: scope.profileId,
+        limit: query.limit,
+        ...(scope.after === undefined ? {} : { after: scope.after }),
+        ...presignTtlOptions(deps.presignTtlSeconds),
+      });
+      return c.json({ files: result.files, nextToken: result.nextToken });
+    },
+    requireServedProfile,
+  );
 
   mount(app, getFile, async (input, c) => {
     const profile = await resolveProfileScope(deps, c.get("userId"), input.params.id);
