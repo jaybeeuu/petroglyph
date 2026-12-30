@@ -233,6 +233,7 @@ export class DynamoDBStagedChangeLog implements StagedChangeLog {
           KeyConditionExpression: "profileId = :profileId",
           ExpressionAttributeValues: { ":profileId": profileId },
           Limit: pageLimit,
+          ConsistentRead: true,
         }),
       );
       const items = result.Items ?? [];

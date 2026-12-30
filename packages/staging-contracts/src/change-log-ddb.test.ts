@@ -309,6 +309,18 @@ describe("DynamoDBStagedChangeLog.purgeProfile", () => {
     ]);
   });
 
+  it("queries the partition with a strongly consistent read", async () => {
+    const send = vi.fn().mockResolvedValueOnce({ Items: [] });
+
+    await createStore(send).purgeProfile("p1");
+
+    expect(inputAt(send, 0)).toMatchObject({
+      KeyConditionExpression: "profileId = :profileId",
+      ExpressionAttributeValues: { ":profileId": "p1" },
+      ConsistentRead: true,
+    });
+  });
+
   it("rejects a partition row whose seq is not a non-empty string", async () => {
     const send = vi.fn().mockResolvedValueOnce({ Items: [{ profileId: "p1", seq: 42 }] });
 

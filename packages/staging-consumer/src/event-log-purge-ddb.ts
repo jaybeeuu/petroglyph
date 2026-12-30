@@ -1,5 +1,5 @@
 import { QueryCommand } from "@aws-sdk/lib-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import type { BatchWriteCommand, BatchWriteCommandInput } from "@aws-sdk/lib-dynamodb";
 import { batchDeleteItems } from "@petroglyph/staging-contracts";
 import { z } from "zod";
 import {
@@ -14,6 +14,14 @@ const eventLogRowSchema = z.object({
   id: z.string().min(1),
 });
 
+/** The narrow slice of DynamoDBDocumentClient the event-log purge uses. */
+export interface EventLogPurgeDocumentClient {
+  send(command: QueryCommand | BatchWriteCommand): Promise<{
+    Items?: { [key: string]: unknown }[];
+    UnprocessedItems?: NonNullable<BatchWriteCommandInput["RequestItems"]> | undefined;
+  }>;
+}
+
 /**
  * Deletes a profile's event-log rows by source partition. Each pass reads from
  * the start of the partition, deletes up to the limit in DynamoDB batches of
@@ -21,10 +29,10 @@ const eventLogRowSchema = z.object({
  * resumes on what is left.
  */
 export class DynamoDBEventLogPurger implements EventLogPurgeStore {
-  readonly #client: DynamoDBDocumentClient;
+  readonly #client: EventLogPurgeDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+  constructor(options: { client: EventLogPurgeDocumentClient; tableName: string }) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }
@@ -44,6 +52,7 @@ export class DynamoDBEventLogPurger implements EventLogPurgeStore {
           ProjectionExpression: "#source, #id",
           ExpressionAttributeNames: { "#source": "source", "#id": "id" },
           Limit: pageLimit,
+          ConsistentRead: true,
         }),
       );
       const items = result.Items ?? [];
