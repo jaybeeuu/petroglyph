@@ -79,6 +79,7 @@ sequenceDiagram
     Stream->>StreamHandler: invoke (filtered on the transition)
     StreamHandler->>Queue: enqueue { userId, profileId }
     Queue->>Worker: deliver one purge message
+    Worker->>Profiles: strong read; prove deletedAt is present
     loop bounded pass; continuation while work remains
         Worker->>Changes: BatchWriteItem deletes up to 1000 partition rows per pass
         Worker->>Events: query source = onedrive://profiles/p1 and batch-delete up to 1000 rows
@@ -94,7 +95,9 @@ sequenceDiagram
 The janitor lives in the staging domain (`packages/staging-consumer`) because it deletes staged
 rows and staged objects. The profile domain never learns what S3 is. The stream handler only
 enqueues one message per deletion transition; the worker consumes the queue, runs one bounded
-batched pass, and enqueues a continuation message when work remains. Genuine failures are retried by
+batched pass, and enqueues a continuation message when work remains. Before any destructive
+step, the worker reads the profile row strongly and proves `deletedAt` is set. A missing or live
+profile is logged and fails the message without touching storage. Genuine failures are retried by
 SQS and reach the DLQ after `maxReceiveCount = 3`.
 
 Ownership of what the delete touches:
@@ -111,6 +114,12 @@ Ownership of what the delete touches:
 | Graph subscription         | separate consumer          | not part of the purge lambda; the profile drops out of `listProfiles` so a future subscription consumer sees the same row change |
 
 ## What is removed, in order
+
+Before deleting anything, the worker reads the profile row with a strongly consistent `GetItem`.
+It runs the purge only when the row exists and carries `deletedAt`. A missing row or a live row
+(one without `deletedAt`) never reaches the destructive pass; the worker logs the outcome and
+reports the message as a failure so SQS retries it and moves it to the DLQ. This blocks a forged
+queue message from wiping live profile data.
 
 The worker deletes the profile's storage in this order:
 
@@ -129,6 +138,10 @@ The worker deletes the profile's storage in this order:
    classifies the result: `purged` and `already-purged` are success; `missing` and `not-deleted` are
    logged and failed so the message reaches the DLQ rather than being swallowed.
 
+Every purge enumeration read uses a strongly consistent read (`ConsistentRead: true`): the
+change-log partition query, the event-log source query and the staged-record page query. A row
+written just before `deletedAt` is therefore seen by the purge and the pass converges to zero.
+
 A pass stops at a budget before starting the next step. Every delete already made is permanent, so
 the worker enqueues a continuation and the next pass re-reads what is left and resumes from there.
 
@@ -139,14 +152,17 @@ that does not match is logged with only the `profileId` and `itemId` and the phr
 prefix"; its object is left alone, so a corrupt row can never delete another profile's object. The
 row is deleted anyway: it is unreachable garbage, and the layout version is part of the key, so a
 version bump alone puts every older row in that state. Keeping the row would stop the pass from ever
-reaching zero.
+reaching zero. Row-only deletes count against the same staged budget as object deletes, so a
+mismatch-heavy profile stops at the budget and hands off a continuation instead of looping across
+every page in one invocation.
 
 ## At least once, and idempotent
 
 DynamoDB Streams delivers the row change at least once, and the stream handler enqueues one purge
 message per deletion transition. SQS delivers the purge message at least once, and a duplicate
-delivery or a duplicate continuation is harmless: the purge re-runs the same deletes, and a second
-`markProfilePurged` reports `already-purged` and leaves the first timestamp in place.
+delivery or a duplicate continuation is harmless: the worker's strong profile read still sees
+`deletedAt`, the purge re-runs the same deletes, and a second `markProfilePurged` reports
+`already-purged` and leaves the first timestamp in place.
 
 - deleting an already-missing object succeeds (`DeleteObjects` treats missing keys as success),
 - deleting an already-missing staged row, event-log row, change-log row or delta cursor row succeeds,
@@ -162,9 +178,10 @@ closed: it returns without enqueuing. `REMOVE` records and replays are no-ops.
 `attribute_exists(deletedAt) AND attribute_not_exists(purgedAt)`. It is written once the purge is
 complete; a second purge with `purgedAt` already set returns `already-purged` and leaves the first
 timestamp in place without error. The worker classifies every result and logs it: `missing` and
-`not-deleted` fail the message so SQS retries and dead-letters the anomaly. The purge worker role
-also has `dynamodb:GetItem` on `sync_profiles` so the conditional failure can read the row and
-classify the repeat as `already-purged`.
+`not-deleted` fail the message so SQS retries and dead-letters the anomaly. The worker's strong
+liveness precheck stops a missing or live row before the destructive pass, and `markProfilePurged`
+keeps the same judgement at the completion write. The purge worker role has `dynamodb:GetItem` on
+`sync_profiles` for both reads.
 
 ## Bounded work and the SQS handoff
 
@@ -174,13 +191,15 @@ enqueue failure fails that stream record for retry; progress never depends on st
 
 One worker invocation is one bounded pass:
 
+- it reads the profile strongly and continues only when `deletedAt` is present;
 - it reads up to `PURGE_PAGE_SIZE` (1000) staged rows per page;
 - it deletes at most `PURGE_ROW_BUDGET` (1000) rows from the `staged_changes` partition;
-- it deletes at most `PURGE_ROW_BUDGET` (1000) rows from the `event_log` partition;
+- it deletes at most `EVENT_LOG_PURGE_ROW_BUDGET` (1000) rows from the `event_log` partition;
 - it deletes the single `delta_tokens` row;
 - it deletes at most `PURGE_OBJECT_BUDGET` (1000) staged objects with `DeleteObjects` (up to 1000
   prefix-checked keys per call), deleting each staged row with `BatchWriteItem` (up to 25 deletes
-  per call, retrying `UnprocessedItems`) only after its object delete succeeds.
+  per call, retrying `UnprocessedItems`) only after its object delete succeeds. Prefix-mismatched
+  rows delete row-only and count against this same budget.
 
 When any budget runs out, the worker enqueues a continuation message `{ userId, profileId }` on the
 same queue and returns success without writing `purgedAt`. The next pass re-reads the remaining rows,
@@ -188,8 +207,8 @@ so progress is the remaining data and duplicate continuations converge. A profil
 times the old 100-object budget (for example 400 objects) converges with the batched 1000-object
 pass and continuation instead of relying on stream redelivery.
 
-A genuine error — a storage failure, a failed continuation send, or an abnormal `markProfilePurged`
-result — fails the SQS message. The queue's redrive policy sets `maxReceiveCount = 3`, so a message
+A genuine error — a failed profile read, a missing or live profile, a storage failure, a failed
+continuation send, or an abnormal `markProfilePurged` result — fails the SQS message. The queue's redrive policy sets `maxReceiveCount = 3`, so a message
 that fails three receives moves to the `petroglyph-profile-purge-dlq-${workspace}` queue. The
 DynamoDB stream mapping no longer has a 1000-retry progress loop: a poison message or exhausted pass
 is handled by the queue and never consumes the stream mapping's retry budget or blocks the shard.
@@ -204,20 +223,20 @@ here_.
 IAM is split by role. The stream handler can only read the profile stream and enqueue purge
 messages; the worker owns storage deletion and continuation sends.
 
-| Role           | Action                                                                        | Resource                                                   |
-| -------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| stream handler | `dynamodb:DescribeStream`, `dynamodb:GetRecords`, `dynamodb:GetShardIterator` | the `sync_profiles` stream                                 |
-| stream handler | `sqs:SendMessage`                                                             | the `petroglyph-profile-purge-<env>` queue                 |
-| stream handler | `logs:CreateLogStream`, `logs:PutLogEvents`                                   | the stream handler's log group                             |
-| worker         | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes`           | the `petroglyph-profile-purge-<env>` queue                 |
-| worker         | `sqs:SendMessage`                                                             | the `petroglyph-profile-purge-<env>` queue (continuations) |
-| worker         | `dynamodb:Query`, `dynamodb:BatchWriteItem`                                   | the `staged_records` table                                 |
-| worker         | `dynamodb:Query`, `dynamodb:BatchWriteItem`                                   | the `staged_changes` table                                 |
-| worker         | `dynamodb:Query`, `dynamodb:BatchWriteItem`                                   | the `event_log` table                                      |
-| worker         | `dynamodb:BatchWriteItem`                                                     | the `delta_tokens` table                                   |
-| worker         | `dynamodb:GetItem`, `dynamodb:UpdateItem`                                     | the `sync_profiles` table                                  |
-| worker         | `s3:DeleteObject`                                                             | `<staged bucket>/staging/*`                                |
-| worker         | `logs:CreateLogStream`, `logs:PutLogEvents`                                   | the worker's log group                                     |
+| Role           | Action                                                                        | Resource                                                            |
+| -------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| stream handler | `dynamodb:DescribeStream`, `dynamodb:GetRecords`, `dynamodb:GetShardIterator` | the `sync_profiles` stream                                          |
+| stream handler | `sqs:SendMessage`                                                             | the `petroglyph-profile-purge-<env>` queue                          |
+| stream handler | `logs:CreateLogStream`, `logs:PutLogEvents`                                   | the stream handler's log group                                      |
+| worker         | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes`           | the `petroglyph-profile-purge-<env>` queue                          |
+| worker         | `sqs:SendMessage`                                                             | the `petroglyph-profile-purge-<env>` queue (continuations)          |
+| worker         | `dynamodb:Query`, `dynamodb:BatchWriteItem`                                   | the `staged_records` table                                          |
+| worker         | `dynamodb:Query`, `dynamodb:BatchWriteItem`                                   | the `staged_changes` table                                          |
+| worker         | `dynamodb:Query`, `dynamodb:BatchWriteItem`                                   | the `event_log` table                                               |
+| worker         | `dynamodb:BatchWriteItem`                                                     | the `delta_tokens` table                                            |
+| worker         | `dynamodb:GetItem`, `dynamodb:UpdateItem`                                     | the `sync_profiles` table (strong liveness precheck and `purgedAt`) |
+| worker         | `s3:DeleteObject`                                                             | `<staged bucket>/staging/*`                                         |
+| worker         | `logs:CreateLogStream`, `logs:PutLogEvents`                                   | the worker's log group                                              |
 
 The SQS redrive policy delivers failed messages to `petroglyph-profile-purge-dlq-<env>` after
 three receives; the queue service performs that redrive, so no Lambda role carries a DLQ send

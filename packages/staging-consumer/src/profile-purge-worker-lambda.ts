@@ -41,7 +41,9 @@ function requiredEnv(name: string): string {
 /**
  * Binds the worker to its runtime config. Built once per invocation, so the
  * stores and clients serve the whole batch and missing configuration fails
- * fast at cold start instead of at import.
+ * fast at cold start instead of at import. The profile read is `getProfile`,
+ * which is strongly consistent, so the worker proves `deletedAt` before the
+ * destructive pass.
  */
 function createWorkerDependencies(): Pick<
   ProfilePurgeWorkerDeps,
