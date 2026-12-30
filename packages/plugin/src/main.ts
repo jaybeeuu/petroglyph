@@ -810,16 +810,8 @@ export class PetroglyphPlugin extends Plugin {
 
   /**
    * Full reset: POST /sync/reset {scope: 'full'} and, when the response confirms
-   * the server token was dropped, forget the active profile's cursor AND recorded
-   * versions, so the next sync re-enumerates and re-compares every file.
-   *
-   * The two scopes do NOT agree off the default profile. The server reset always
-   * targets its own default profile (`packages/api/src/sync-reset.ts`), while the
-   * local clear covers the profile every drain writes under, resolved by
-   * {@link resolveProfileId}. For a user on another profile the server therefore
-   * keeps that profile's delta token and records. Both halves are fail-safe — a
-   * local clear only costs a re-download — so this is a documented asymmetry, not
-   * a coupling. See petroglyph-drck for aligning the two scopes.
+   * the server state was dropped, forget every local profile's feed cursor AND
+   * recorded versions, so the next sync re-enumerates and re-compares every file.
    */
   async fullReset(): Promise<void> {
     if (this._data.jwt === undefined) {
@@ -841,7 +833,7 @@ export class PetroglyphPlugin extends Plugin {
       }
       const body: unknown = await resp.json();
       if (isRecord(body) && body["resetToken"] === true) {
-        // The server cleared every profile's delta token, so every local feed
+        // The server deleted every profile's delta cursor, so every local feed
         // cursor and recorded version is stale: the next drain must start from
         // the head.
         this._data = { ...this._data, feedCursors: {}, feedEtags: {} };

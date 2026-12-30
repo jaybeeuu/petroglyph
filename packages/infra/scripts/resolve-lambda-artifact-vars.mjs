@@ -49,16 +49,6 @@ const artifacts = [
     functions: ["aws_lambda_function.petroglyph_processor"],
   },
   {
-    bucketVariable: "sync_worker_zip_s3_bucket",
-    keyVariable: "sync_worker_zip_s3_key",
-    functions: ["aws_lambda_function.petroglyph_sync_worker"],
-  },
-  {
-    bucketVariable: "sync_relay_zip_s3_bucket",
-    keyVariable: "sync_relay_zip_s3_key",
-    functions: ["aws_lambda_function.petroglyph_sync_relay"],
-  },
-  {
     bucketVariable: "forwarder_zip_s3_bucket",
     keyVariable: "forwarder_zip_s3_key",
     functions: [

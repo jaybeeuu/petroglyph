@@ -22,7 +22,7 @@ function createClient(send: ReturnType<typeof vi.fn>): DeltaCursorDocumentClient
 }
 
 describe("DynamoDBDeltaCursorStore.read", () => {
-  it("returns null for a legacy-only row with no deltaLink", async () => {
+  it("returns null for a retired legacy row that carries only deltaToken", async () => {
     const send = vi.fn().mockResolvedValue({
       Item: {
         profileId: "p1",
@@ -40,7 +40,7 @@ describe("DynamoDBDeltaCursorStore.read", () => {
 });
 
 describe("DynamoDBDeltaCursorStore.clear", () => {
-  it("removes only deltaLink and leaves the legacy deltaToken on the shared row", async () => {
+  it("removes deltaLink and leaves a retired legacy deltaToken attribute untouched", async () => {
     const send = vi.fn().mockResolvedValue({});
     const store = new DynamoDBDeltaCursorStore({
       client: createClient(send),

@@ -1,7 +1,7 @@
-import { BatchWriteCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { BatchWriteCommand, DeleteCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { resetSync } from "@petroglyph/contracts/operations";
-import { isConditionalCheckFailure, listProfiles } from "@petroglyph/core";
+import { listProfiles } from "@petroglyph/core";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 import { syncProfilesTableName } from "./tables.js";
@@ -102,25 +102,21 @@ function parseUnprocessedFileRecordKeys(
 }
 
 /**
- * Clears only the legacy sync worker's `deltaToken`. The adapter owns
- * `deltaLink` and `updatedAt` on the same profileId row, so a reset must not
- * delete the row or write those attributes.
+ * Deletes the profile's adapter delta cursor so the next walk starts from
+ * scratch. The adapter owns the `delta_tokens` row (`deltaLink` and
+ * `updatedAt`), and `/sync/reset` is the explicit reset path that removes it.
+ * Deleting a missing row is a successful no-op.
  */
-async function deleteDeltaToken(profileId: string): Promise<void> {
+async function deleteDeltaCursor(profileId: string): Promise<void> {
   try {
     await docClient().send(
-      new UpdateCommand({
+      new DeleteCommand({
         TableName: deltaCursorTableName(),
         Key: { profileId },
-        UpdateExpression: "REMOVE deltaToken",
-        ConditionExpression: "attribute_exists(deltaToken)",
       }),
     );
   } catch (error) {
     if (error instanceof Error && error.name === "ResourceNotFoundException") {
-      return;
-    }
-    if (isConditionalCheckFailure(error)) {
       return;
     }
 
@@ -183,11 +179,11 @@ async function deleteFileRecords(profileId: string): Promise<void> {
 }
 
 export const resetSyncEndpoint = defineEndpoint(resetSync, async (input, c: AppContext) => {
-  // Every profile owns its own delta token and file records, so a reset clears
+  // Every profile owns its own delta cursor and file records, so a reset clears
   // the caller's profiles one by one. A user with no profile has nothing here.
   const profiles = await listProfiles(docClient(), syncProfilesTableName(), c.get("userId"));
   for (const profile of profiles) {
-    await deleteDeltaToken(profile.profileId);
+    await deleteDeltaCursor(profile.profileId);
     await deleteFileRecords(profile.profileId);
   }
 

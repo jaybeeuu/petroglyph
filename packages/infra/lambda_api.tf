@@ -36,7 +36,6 @@ resource "aws_lambda_function" "petroglyph_api" {
       SYNC_PROFILES_TABLE             = aws_dynamodb_table.sync_profiles.name
       FILE_RECORDS_TABLE              = aws_dynamodb_table.file_records.name
       DELTA_CURSOR_TABLE              = aws_dynamodb_table.delta_tokens.name
-      SYNC_JOBS_TABLE                 = aws_dynamodb_table.sync_jobs.name
       DELTA_TRIGGER_QUEUE_URL         = aws_sqs_queue.delta_trigger.url
     }
   }

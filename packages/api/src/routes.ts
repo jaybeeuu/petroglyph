@@ -12,7 +12,6 @@ import { postOnedriveLifecycleEndpoint } from "./onedrive-lifecycle.js";
 import { createProfileEndpoint, listProfilesEndpoint } from "./profiles.js";
 import { deleteProfileEndpoint, getProfileEndpoint, putProfileEndpoint } from "./profiles-crud.js";
 import { getStatusEndpoint } from "./status.js";
-import { getSyncJobEndpoint } from "./sync-jobs.js";
 import { resetSyncEndpoint } from "./sync-reset.js";
 import { createSyncTriggerEndpoint, type SyncTriggerDeps } from "./sync-trigger.js";
 
@@ -59,7 +58,6 @@ export function createHandlers(syncTriggerDeps: SyncTriggerDeps): ApiHandlers {
     postOnedriveLifecycle: postOnedriveLifecycleEndpoint,
     postProfileSyncTrigger: createSyncTriggerEndpoint(syncTriggerDeps),
     resetSync: resetSyncEndpoint,
-    getSyncJob: getSyncJobEndpoint,
   };
 }
 

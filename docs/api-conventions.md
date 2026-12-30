@@ -67,7 +67,7 @@ Two consequences are worth knowing:
   had a schema.
 
 Coverage is partial. Seven operations declare request schemas. The path parameters
-of `getProfile`, `deleteProfile` and `getSyncJob` are still unvalidated, and
+of `getProfile` and `deleteProfile` are still unvalidated, and
 `/auth/url` and `/onedrive/auth-url` still hand-parse their query — the generated
 spec omits those parameters to match.
 
@@ -75,7 +75,7 @@ spec omits those parameters to match.
 
 Each operation declares the bodies it answers with in `responses`, keyed by HTTP
 status. `defineEndpoint` holds the handler's response to the schema declared for
-that status, after the handler ran. All 19 operations declare `responses` today.
+that status, after the handler ran. All 18 operations declare `responses` today.
 Only a status that writes a body is declared: a 302 redirect and a delete's 200
 carry none, so a schema for them would describe something the handler never
 writes.

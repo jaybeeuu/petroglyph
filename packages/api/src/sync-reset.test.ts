@@ -1,13 +1,5 @@
-import {
-  ConditionalCheckFailedException,
-  ResourceNotFoundException,
-} from "@aws-sdk/client-dynamodb";
-import {
-  BatchWriteCommand,
-  DeleteCommand,
-  QueryCommand,
-  UpdateCommand,
-} from "@aws-sdk/lib-dynamodb";
+import { ResourceNotFoundException } from "@aws-sdk/client-dynamodb";
+import { BatchWriteCommand, DeleteCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -97,19 +89,19 @@ describe("POST /sync/reset", () => {
 
   /**
    * Answers the three tables the reset touches: the caller's profiles, each
-   * profile's file records, and the delta tokens.
+   * profile's file records, and the delta cursor rows.
    */
   function mockTables(options: {
     profiles: ProfileRow[];
     fileRecordIds?: { [profileId: string]: string[] };
     batchWriteResponses?: object[];
-    deltaTokenUpdateError?: Error;
+    deltaCursorDeleteError?: Error;
   }): void {
     const {
       profiles,
       fileRecordIds = {},
       batchWriteResponses = [],
-      deltaTokenUpdateError,
+      deltaCursorDeleteError,
     } = options;
 
     mockDbSend.mockImplementation((command: unknown) => {
@@ -133,28 +125,18 @@ describe("POST /sync/reset", () => {
       }
 
       if (
-        command instanceof UpdateCommand &&
+        command instanceof DeleteCommand &&
         command.input.TableName === DELTA_TOKENS_TABLE &&
-        deltaTokenUpdateError !== undefined
+        deltaCursorDeleteError !== undefined
       ) {
-        return Promise.reject(deltaTokenUpdateError);
+        return Promise.reject(deltaCursorDeleteError);
       }
 
       return Promise.resolve({});
     });
   }
 
-  function deltaTokenUpdates(): UpdateCommand[] {
-    const commands: UpdateCommand[] = [];
-    for (const [command] of mockDbSend.mock.calls) {
-      if (command instanceof UpdateCommand && command.input.TableName === DELTA_TOKENS_TABLE) {
-        commands.push(command);
-      }
-    }
-    return commands;
-  }
-
-  function deltaRowDeletes(): DeleteCommand[] {
+  function deltaCursorDeletes(): DeleteCommand[] {
     const commands: DeleteCommand[] = [];
     for (const [command] of mockDbSend.mock.calls) {
       if (command instanceof DeleteCommand && command.input.TableName === DELTA_TOKENS_TABLE) {
@@ -181,7 +163,7 @@ describe("POST /sync/reset", () => {
     });
   });
 
-  it("clears only the legacy delta token and deletes file records of every profile the user owns", async () => {
+  it("deletes the delta cursor row unconditionally and deletes file records of every profile the user owns", async () => {
     mockTables({
       profiles: [{ profileId: PROFILE_ONE, userId: "user-42" }],
       fileRecordIds: { [PROFILE_ONE]: ["file-1", "file-2"] },
@@ -192,16 +174,13 @@ describe("POST /sync/reset", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ resetToken: false });
 
-    const updates = deltaTokenUpdates();
-    expect(updates).toHaveLength(1);
-    expect(updates[0]?.input).toMatchObject({
+    const deletes = deltaCursorDeletes();
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]?.input).toMatchObject({
       TableName: DELTA_TOKENS_TABLE,
       Key: { profileId: PROFILE_ONE },
-      UpdateExpression: "REMOVE deltaToken",
-      ConditionExpression: "attribute_exists(deltaToken)",
     });
-    expect(updates[0]?.input.ExpressionAttributeValues).toBeUndefined();
-    expect(deltaRowDeletes()).toHaveLength(0);
+    expect(deletes[0]?.input.ConditionExpression).toBeUndefined();
 
     const batches = fileRecordBatches();
     expect(batches).toHaveLength(1);
@@ -238,8 +217,8 @@ describe("POST /sync/reset", () => {
 
     expect(response.status).toBe(200);
 
-    const updates = deltaTokenUpdates();
-    expect(updates.map((command) => command.input.Key)).toEqual([
+    const deletes = deltaCursorDeletes();
+    expect(deletes.map((command) => command.input.Key)).toEqual([
       { profileId: PROFILE_ONE },
       { profileId: PROFILE_TWO },
     ]);
@@ -261,7 +240,7 @@ describe("POST /sync/reset", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ resetToken: true });
-    expect(deltaTokenUpdates()).toHaveLength(0);
+    expect(deltaCursorDeletes()).toHaveLength(0);
     expect(fileRecordBatches()).toHaveLength(0);
   });
 
@@ -276,30 +255,25 @@ describe("POST /sync/reset", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ resetToken: true });
 
-    expect(deltaTokenUpdates()).toHaveLength(1);
+    expect(deltaCursorDeletes()).toHaveLength(1);
     expect(fileRecordBatches()).toHaveLength(1);
   });
 
-  it("succeeds when the shared row has no legacy delta token to clear", async () => {
+  it("succeeds when the delta cursor row is already absent", async () => {
     mockTables({
       profiles: [{ profileId: PROFILE_ONE, userId: "user-42" }],
-      deltaTokenUpdateError: new ConditionalCheckFailedException({
-        message: "The conditional request failed",
-        $metadata: {},
-      }),
     });
 
     const response = await postReset("server");
 
     expect(response.status).toBe(200);
-    expect(deltaTokenUpdates()).toHaveLength(1);
-    expect(deltaRowDeletes()).toHaveLength(0);
+    expect(deltaCursorDeletes()).toHaveLength(1);
   });
 
-  it("succeeds when the delta-token table is gone", async () => {
+  it("succeeds when the delta-cursor table is gone", async () => {
     mockTables({
       profiles: [{ profileId: PROFILE_ONE, userId: "user-42" }],
-      deltaTokenUpdateError: new ResourceNotFoundException({
+      deltaCursorDeleteError: new ResourceNotFoundException({
         message: "The table is not found",
         $metadata: {},
       }),
@@ -308,6 +282,6 @@ describe("POST /sync/reset", () => {
     const response = await postReset("server");
 
     expect(response.status).toBe(200);
-    expect(deltaTokenUpdates()).toHaveLength(1);
+    expect(deltaCursorDeletes()).toHaveLength(1);
   });
 });

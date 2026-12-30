@@ -115,7 +115,7 @@ AWS_PROFILE="$PROFILE" terraform workspace select "$WORKSPACE" 2>/dev/null \
 
 # A -target plan must still include every instance whose state address has moved
 # in the current configuration, or Terraform aborts with "Moved resource
-# instances excluded by targeting". The four DLQ alarms gained
+# instances excluded by targeting". The three DLQ alarms gained
 # `count = terraform.workspace == "production" ? 1 : 0` in the same change that
 # namespaced SSM, so their addresses move to `[0]`. Include any that are still
 # at the unindexed address; the move itself is a state-only no-op.
@@ -129,7 +129,6 @@ MOVED_RESOURCES=(
   aws_cloudwatch_metric_alarm.delta_trigger_dlq_depth
   aws_cloudwatch_metric_alarm.ingest_dlq_depth
   aws_cloudwatch_metric_alarm.staged_events_dlq_depth
-  aws_cloudwatch_metric_alarm.sync_jobs_dlq_depth
 )
 
 TARGETS=()

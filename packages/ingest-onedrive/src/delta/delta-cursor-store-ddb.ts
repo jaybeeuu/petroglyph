@@ -46,7 +46,7 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
     if (item === undefined) {
       return null;
     }
-    // The table is shared with the legacy sync worker, which stores a bare
+    // A row left by the retired legacy sync worker can carry a bare
     // `deltaToken` under the same profile key. That row carries no deltaLink, so
     // it holds no cursor: the walk re-enumerates from scratch and overwrites it
     // with a real one. A deltaLink that is present but malformed is a corrupted
@@ -98,9 +98,9 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
     const update = {
       TableName: this.#tableName,
       Key: { profileId },
-      // Remove only the adapter's deltaLink; the legacy sync worker's
-      // deltaToken shares this row and must survive a 410 reset. updatedAt
-      // belongs to the adapter.
+      // Remove only the adapter's deltaLink and refresh updatedAt. A row left
+      // by the retired legacy sync worker may still carry a `deltaToken`
+      // attribute; it is not a cursor and is left untouched.
       UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
       ConditionExpression: "attribute_exists(profileId)",
       ExpressionAttributeValues: {

@@ -54,18 +54,6 @@ const LAMBDA_ARTIFACTS: readonly LambdaArtifact[] = [
     applyVariable: "ingest_onedrive_zip_s3_key",
   },
   {
-    name: "sync-worker",
-    zipPath: "packages/sync-worker/lambda.zip",
-    keyPrefix: "sync-worker",
-    applyVariable: "sync_worker_zip_s3_key",
-  },
-  {
-    name: "sync-relay",
-    zipPath: "packages/sync-relay/lambda.zip",
-    keyPrefix: "sync-relay",
-    applyVariable: "sync_relay_zip_s3_key",
-  },
-  {
     name: "processor",
     zipPath: "packages/processor/lambda.zip",
     keyPrefix: "processor",

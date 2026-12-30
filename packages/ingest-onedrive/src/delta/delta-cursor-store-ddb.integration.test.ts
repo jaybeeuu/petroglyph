@@ -120,7 +120,7 @@ describe("delta cursor store against LocalStack DDB", () => {
     await expect(store.read("profile-reset")).resolves.toBeNull();
   }, 30_000);
 
-  it("clear removes only deltaLink and keeps the legacy worker's deltaToken on the shared row", async () => {
+  it("clear removes only deltaLink and keeps a retired legacy deltaToken attribute", async () => {
     await client.send(
       new PutCommand({
         TableName: TABLE_NAME,
@@ -194,7 +194,7 @@ describe("delta cursor store against LocalStack DDB", () => {
     await expect(store.read("profile-malformed")).rejects.toBeInstanceOf(z.ZodError);
   }, 30_000);
 
-  it("a row without a deltaLink holds no cursor, so the legacy writer's token does not wedge a walk", async () => {
+  it("a row without a deltaLink holds no cursor, so a retired legacy token does not wedge a walk", async () => {
     await client.send(
       new PutCommand({
         TableName: TABLE_NAME,
