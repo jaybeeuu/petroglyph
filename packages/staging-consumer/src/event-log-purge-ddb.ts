@@ -2,12 +2,16 @@ import { QueryCommand } from "@aws-sdk/lib-dynamodb";
 import type { BatchWriteCommand, BatchWriteCommandInput } from "@aws-sdk/lib-dynamodb";
 import { batchDeleteItems } from "@petroglyph/staging-contracts";
 import { z } from "zod";
-import {
-  PURGE_PAGE_SIZE,
-  PURGE_ROW_BUDGET,
-  type EventLogPurgeStore,
-  type PurgeOutcome,
-} from "./profile-purge.js";
+import type { EventLogPurgeStore, PurgeOutcome } from "./profile-purge.js";
+
+/** Event-log rows one purge query page reads. */
+const EVENT_LOG_PURGE_PAGE_SIZE = 1000;
+
+/**
+ * Event-log rows one invocation deletes before reporting exhausted and letting
+ * the worker hand off a continuation message.
+ */
+const EVENT_LOG_PURGE_ROW_BUDGET = 1000;
 
 /** The event-log key attributes the purge reads before deleting a row. */
 const eventLogRowSchema = z.object({
@@ -38,12 +42,12 @@ export class DynamoDBEventLogPurger implements EventLogPurgeStore {
   }
 
   async deleteBySource(source: string, options: { limit?: number } = {}): Promise<PurgeOutcome> {
-    const limit = options.limit ?? PURGE_ROW_BUDGET;
+    const limit = options.limit ?? EVENT_LOG_PURGE_ROW_BUDGET;
     let deleted = 0;
 
     for (;;) {
       const remaining = limit - deleted;
-      const pageLimit = remaining <= 0 ? 1 : Math.min(remaining, PURGE_PAGE_SIZE);
+      const pageLimit = remaining <= 0 ? 1 : Math.min(remaining, EVENT_LOG_PURGE_PAGE_SIZE);
       const result = await this.#client.send(
         new QueryCommand({
           TableName: this.#tableName,
