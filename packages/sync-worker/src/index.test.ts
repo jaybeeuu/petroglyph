@@ -1,4 +1,4 @@
-import { GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import type { SQSEvent } from "aws-lambda";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -237,16 +237,70 @@ describe("sync-worker handler", () => {
       },
     ];
     expect(updateCommand.input.ExpressionAttributeValues[":fileCount"]).toBe(2);
+  });
 
-    // Check that the delta token was stored as a partial update, so the
-    // adapter's deltaLink on the same profileId row survives the legacy run
-    const deltaTokenUpdate = mockDocSend.mock.calls.find(
+  it("stores the legacy delta token without replacing the adapter's deltaLink on the shared row", async () => {
+    mockDocSend.mockImplementation((command: unknown) => {
+      if (command instanceof GetCommand) {
+        if (command.input.TableName === "petroglyph-token-vaults-test") {
+          return Promise.resolve({ Item: mockTokenRecord() });
+        }
+        if (command.input.TableName === "petroglyph-delta-tokens-test") {
+          return Promise.resolve({
+            Item: {
+              profileId: "profile-shared",
+              deltaLink:
+                "https://graph.microsoft.com/v1.0/me/drive/root:/OnyxBoox:/delta?token=adapter-cursor",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          });
+        }
+      }
+      return Promise.resolve({});
+    });
+    mockSqsSend.mockResolvedValue({});
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          value: [],
+          "@odata.deltaLink":
+            "https://graph.microsoft.com/v1.0/me/drive/root:/OnyxBoox:/delta?token=legacy-token",
+        }),
+    });
+
+    const result = await handler(
+      makeEvent({
+        jobId: "job-shared-row",
+        profileId: "profile-shared",
+        sourceFolderPath: "OnyxBoox",
+        userId: "user-42",
+      }),
+    );
+
+    expect(result.batchItemFailures).toEqual([]);
+    const deltaUpdates = mockDocSend.mock.calls.filter(
       ([command]) =>
         command instanceof UpdateCommand &&
         command.input.TableName === "petroglyph-delta-tokens-test",
     );
-    expect(deltaTokenUpdate).toBeDefined();
+    expect(deltaUpdates).toHaveLength(1);
+    const [deltaUpdate] = deltaUpdates[0] as [UpdateCommand];
+    expect(deltaUpdate.input).toMatchObject({
+      TableName: "petroglyph-delta-tokens-test",
+      Key: { profileId: "profile-shared" },
+      UpdateExpression: "SET deltaToken = :deltaToken",
+      ExpressionAttributeValues: { ":deltaToken": "legacy-token" },
+    });
+    const deltaRowReplacements = mockDocSend.mock.calls.filter(([command]) => {
+      if (command instanceof PutCommand || command instanceof DeleteCommand) {
+        return command.input.TableName === "petroglyph-delta-tokens-test";
+      }
+      return false;
+    });
+    expect(deltaRowReplacements).toHaveLength(0);
   });
+
   it("sends an ingest message carrying the keys the processor requires", async () => {
     mockDocSend.mockImplementation((command: unknown) => {
       if (command instanceof GetCommand) {

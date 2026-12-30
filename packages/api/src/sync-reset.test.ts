@@ -1,4 +1,10 @@
-import { BatchWriteCommand, QueryCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
+import { ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
+import {
+  BatchWriteCommand,
+  DeleteCommand,
+  QueryCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -96,8 +102,14 @@ describe("POST /sync/reset", () => {
     profiles: ProfileRow[];
     fileRecordIds?: { [profileId: string]: string[] };
     batchWriteResponses?: object[];
+    deltaTokenUpdateError?: Error;
   }): void {
-    const { profiles, fileRecordIds = {}, batchWriteResponses = [] } = options;
+    const {
+      profiles,
+      fileRecordIds = {},
+      batchWriteResponses = [],
+      deltaTokenUpdateError,
+    } = options;
 
     mockDbSend.mockImplementation((command: unknown) => {
       if (command instanceof QueryCommand) {
@@ -119,18 +131,34 @@ describe("POST /sync/reset", () => {
         return Promise.resolve(batchWriteResponses.shift() ?? {});
       }
 
-      if (command instanceof DeleteCommand) {
-        return Promise.resolve({});
+      if (
+        command instanceof UpdateCommand &&
+        command.input.TableName === DELTA_TOKENS_TABLE &&
+        deltaTokenUpdateError !== undefined
+      ) {
+        return Promise.reject(deltaTokenUpdateError);
       }
 
       return Promise.resolve({});
     });
   }
 
-  function deltaTokenDeletes(): DeleteCommand[] {
+  function deltaTokenUpdates(): UpdateCommand[] {
+    const commands: UpdateCommand[] = [];
+    for (const [command] of mockDbSend.mock.calls) {
+      if (command instanceof UpdateCommand && command.input.TableName === DELTA_TOKENS_TABLE) {
+        commands.push(command);
+      }
+    }
+    return commands;
+  }
+
+  function deltaRowDeletes(): DeleteCommand[] {
     const commands: DeleteCommand[] = [];
     for (const [command] of mockDbSend.mock.calls) {
-      if (command instanceof DeleteCommand) commands.push(command);
+      if (command instanceof DeleteCommand && command.input.TableName === DELTA_TOKENS_TABLE) {
+        commands.push(command);
+      }
     }
     return commands;
   }
@@ -152,7 +180,7 @@ describe("POST /sync/reset", () => {
     });
   });
 
-  it("deletes the delta token and file records of every profile the user owns", async () => {
+  it("clears only the legacy delta token and deletes file records of every profile the user owns", async () => {
     mockTables({
       profiles: [{ profileId: PROFILE_ONE, userId: "user-42" }],
       fileRecordIds: { [PROFILE_ONE]: ["file-1", "file-2"] },
@@ -163,10 +191,16 @@ describe("POST /sync/reset", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ resetToken: false });
 
-    const deletes = deltaTokenDeletes();
-    expect(deletes).toHaveLength(1);
-    expect(deletes[0]?.input.TableName).toBe(DELTA_TOKENS_TABLE);
-    expect(deletes[0]?.input.Key).toEqual({ profileId: PROFILE_ONE });
+    const updates = deltaTokenUpdates();
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.input).toMatchObject({
+      TableName: DELTA_TOKENS_TABLE,
+      Key: { profileId: PROFILE_ONE },
+      UpdateExpression: "REMOVE deltaToken",
+      ConditionExpression: "attribute_exists(deltaToken)",
+    });
+    expect(updates[0]?.input.ExpressionAttributeValues).toBeUndefined();
+    expect(deltaRowDeletes()).toHaveLength(0);
 
     const batches = fileRecordBatches();
     expect(batches).toHaveLength(1);
@@ -203,8 +237,8 @@ describe("POST /sync/reset", () => {
 
     expect(response.status).toBe(200);
 
-    const deletes = deltaTokenDeletes();
-    expect(deletes.map((command) => command.input.Key)).toEqual([
+    const updates = deltaTokenUpdates();
+    expect(updates.map((command) => command.input.Key)).toEqual([
       { profileId: PROFILE_ONE },
       { profileId: PROFILE_TWO },
     ]);
@@ -226,7 +260,7 @@ describe("POST /sync/reset", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ resetToken: true });
-    expect(deltaTokenDeletes()).toHaveLength(0);
+    expect(deltaTokenUpdates()).toHaveLength(0);
     expect(fileRecordBatches()).toHaveLength(0);
   });
 
@@ -241,7 +275,23 @@ describe("POST /sync/reset", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ resetToken: true });
 
-    expect(deltaTokenDeletes()).toHaveLength(1);
+    expect(deltaTokenUpdates()).toHaveLength(1);
     expect(fileRecordBatches()).toHaveLength(1);
+  });
+
+  it("succeeds when the shared row has no legacy delta token to clear", async () => {
+    mockTables({
+      profiles: [{ profileId: PROFILE_ONE, userId: "user-42" }],
+      deltaTokenUpdateError: new ConditionalCheckFailedException({
+        message: "The conditional request failed",
+        $metadata: {},
+      }),
+    });
+
+    const response = await postReset("server");
+
+    expect(response.status).toBe(200);
+    expect(deltaTokenUpdates()).toHaveLength(1);
+    expect(deltaRowDeletes()).toHaveLength(0);
   });
 });

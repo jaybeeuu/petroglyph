@@ -21,6 +21,45 @@ function createClient(send: ReturnType<typeof vi.fn>): DeltaCursorDocumentClient
   return { send: send as DeltaCursorDocumentClient["send"] };
 }
 
+describe("DynamoDBDeltaCursorStore.read", () => {
+  it("returns null for a legacy-only row with no deltaLink", async () => {
+    const send = vi.fn().mockResolvedValue({
+      Item: {
+        profileId: "p1",
+        deltaToken: "legacy-opaque-token",
+        updatedAt: "2026-09-01T00:00:00.000Z",
+      },
+    });
+    const store = new DynamoDBDeltaCursorStore({
+      client: createClient(send),
+      tableName: "petroglyph-delta-tokens",
+    });
+
+    await expect(store.read("p1")).resolves.toBeNull();
+  });
+});
+
+describe("DynamoDBDeltaCursorStore.clear", () => {
+  it("removes only deltaLink and leaves the legacy deltaToken on the shared row", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const store = new DynamoDBDeltaCursorStore({
+      client: createClient(send),
+      tableName: "petroglyph-delta-tokens",
+    });
+
+    await store.clear("p1");
+
+    const command = (send.mock.calls[0] as [UpdateCommand])[0];
+    expect(command.input).toMatchObject({
+      TableName: "petroglyph-delta-tokens",
+      Key: { profileId: "p1" },
+      UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
+      ConditionExpression: "attribute_exists(profileId)",
+    });
+    expect(command.input.UpdateExpression).not.toContain("deltaToken");
+  });
+});
+
 describe("DynamoDBDeltaCursorStore.write", () => {
   it("writes the cursor under a live-profile condition when given a guard", async () => {
     const send = vi.fn().mockResolvedValue({});

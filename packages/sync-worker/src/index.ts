@@ -370,19 +370,18 @@ async function sendIngestMessage(
 /**
  * Writes the legacy token beside the adapter's cursor rather than over it.
  *
- * The adapter keeps its own cursor on the same profileId row as `deltaLink`.
- * A whole-item put here would replace that row and drop the cursor, so the
- * legacy write sets only the attributes it owns.
+ * The adapter owns `deltaLink` and `updatedAt` on the same profileId row. A
+ * whole-item put here would replace that row and drop the cursor, so the
+ * legacy write sets only the token attribute it owns.
  */
 async function storeDeltaToken(profileId: string, deltaToken: string): Promise<void> {
   await docClient().send(
     new UpdateCommand({
       TableName: deltaCursorTableName(),
       Key: { profileId },
-      UpdateExpression: "SET deltaToken = :deltaToken, updatedAt = :updatedAt",
+      UpdateExpression: "SET deltaToken = :deltaToken",
       ExpressionAttributeValues: {
         ":deltaToken": deltaToken,
-        ":updatedAt": new Date().toISOString(),
       },
     }),
   );

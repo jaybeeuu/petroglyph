@@ -100,9 +100,9 @@ export class DynamoDBDeltaCursorStore implements DeltaCursorStore {
         new UpdateCommand({
           TableName: this.#tableName,
           Key: { profileId },
-          // Remove only the adapter's attribute; the legacy sync worker's
+          // Remove only the adapter's deltaLink; the legacy sync worker's
           // deltaToken shares this row and must survive a 410 reset. updatedAt
-          // is the shared timestamp, moved by either writer.
+          // belongs to the adapter.
           UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
           ConditionExpression: "attribute_exists(profileId)",
           ExpressionAttributeValues: {

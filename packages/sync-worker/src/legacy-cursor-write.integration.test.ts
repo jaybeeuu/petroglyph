@@ -206,6 +206,7 @@ describe("legacy sync run against LocalStack DynamoDB", () => {
     expect(row.Item).toMatchObject({
       deltaLink: ADAPTER_DELTA_LINK,
       deltaToken: LEGACY_WALK_TOKEN,
+      updatedAt: "2026-11-01T00:00:00.000Z",
     });
   }, 120_000);
 });
