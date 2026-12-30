@@ -759,16 +759,10 @@ resource "aws_iam_role_policy" "petroglyph_staging_delivery_policy" {
         ]
       },
       {
-        Sid    = "S3PresignStagedObjects"
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject",
-          "s3:ListBucket",
-        ]
-        Resource = [
-          local.staged_bucket_arn,
-          "${local.staged_bucket_arn}/*",
-        ]
+        Sid      = "S3PresignStagedObjects"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "${local.staged_bucket_arn}/staging/*"
       },
       {
         Sid      = "SSMReadJwtPublicKey"
