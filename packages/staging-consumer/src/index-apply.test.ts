@@ -1,119 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  deriveStagingKey,
   stagedRecordSchema,
   type FileDeletedData,
   type FileStagedData,
-  type StagedChange,
-  type StagedChangeInput,
   type StagedChangeLog,
-  type StagedIndexStore,
-  type StagedObjectStore,
   type StagedRecord,
 } from "@petroglyph/staging-contracts";
 import { applyDeleted, applyStaged } from "./index-apply.js";
-
-/** In-memory index store — unit fixture matching the interface contract. */
-function createIndexStore(): StagedIndexStore & { records: StagedRecord[] } {
-  const records: StagedRecord[] = [];
-  return {
-    records,
-    upsert(record) {
-      const existing = records.findIndex(
-        (r) => r.profileId === record.profileId && r.itemId === record.itemId,
-      );
-      if (existing >= 0) {
-        records.splice(existing, 1, record);
-      } else {
-        records.push(record);
-      }
-      return Promise.resolve();
-    },
-    get(profileId, itemId) {
-      return Promise.resolve(
-        records.find((r) => r.profileId === profileId && r.itemId === itemId) ?? null,
-      );
-    },
-    remove(profileId, itemId) {
-      const index = records.findIndex((r) => r.profileId === profileId && r.itemId === itemId);
-      if (index >= 0) records.splice(index, 1);
-      return Promise.resolve();
-    },
-    listUnderPath(profileId, path) {
-      return Promise.resolve(
-        records.filter(
-          (r) =>
-            r.profileId === profileId &&
-            (r.relativePath === path || r.relativePath.startsWith(`${path}/`)),
-        ),
-      );
-    },
-    listByProfile(profileId: string, listOptions: { limit?: number; cursor?: string } = {}) {
-      const ordered = records
-        .filter((record) => record.profileId === profileId)
-        .sort((left, right) => left.itemId.localeCompare(right.itemId));
-      const after =
-        listOptions.cursor === undefined
-          ? ordered
-          : ordered.filter((record) => record.itemId > (listOptions.cursor ?? ""));
-      const limit = listOptions.limit ?? 1000;
-      const page = after.slice(0, limit);
-      const nextCursor = after.length > page.length ? page[page.length - 1]?.itemId : undefined;
-      return Promise.resolve({
-        records: page,
-        ...(nextCursor === undefined ? {} : { nextCursor }),
-      });
-    },
-    removeUnderPath(profileId, path) {
-      const doomed = records.filter(
-        (r) =>
-          r.profileId === profileId &&
-          (r.relativePath === path || r.relativePath.startsWith(`${path}/`)),
-      );
-      for (const record of doomed) {
-        const index = records.indexOf(record);
-        if (index >= 0) records.splice(index, 1);
-      }
-      return Promise.resolve();
-    },
-  };
-}
-
-/**
- * In-memory change log honouring its contract: one row per change id, seq
- * allocated in append order. The DynamoDB implementation of the same contract
- * is covered against LocalStack in `staging-contracts`.
- */
-function createChangeLog(): StagedChangeLog & { changes: StagedChange[] } {
-  const changes: StagedChange[] = [];
-  return {
-    changes,
-    append(change: StagedChangeInput) {
-      if (changes.some((existing) => existing.changeId === change.changeId)) {
-        return Promise.resolve({ status: "duplicate" as const });
-      }
-      changes.push({ ...change, seq: changes.length + 1 });
-      return Promise.resolve({ status: "appended" as const });
-    },
-    read(options) {
-      return Promise.resolve(
-        changes
-          .filter((change) => change.profileId === options.profileId)
-          .sort((left, right) => left.seq - right.seq),
-      );
-    },
-  };
-}
-
-function objectStoreSpy(): { objectStore: StagedObjectStore; deleteCalls: string[] } {
-  const deleteCalls: string[] = [];
-  const objectStore = {
-    delete: (key: string) => {
-      deleteCalls.push(key);
-      return Promise.resolve();
-    },
-  } as unknown as StagedObjectStore;
-  return { objectStore, deleteCalls };
-}
+import {
+  createInMemoryChangeLog,
+  createInMemoryIndexStore,
+  createObjectStoreSpy,
+} from "./test-support.js";
 
 const staged: FileStagedData = {
   profileId: "p1",
@@ -180,8 +79,8 @@ function recordFor(data: FileStagedData): StagedRecord {
 
 describe("applyStaged", () => {
   it("upserts the {profileId, itemId} record and logs the change", async () => {
-    const index = createIndexStore();
-    const changeLog = createChangeLog();
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
 
     await applyStaged({
       index,
@@ -222,8 +121,8 @@ describe("applyStaged", () => {
   });
 
   it("a redelivered change logs one row and the next change logs after it", async () => {
-    const index = createIndexStore();
-    const changeLog = createChangeLog();
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
     const delivery = {
       index,
       changeLog,
@@ -247,8 +146,8 @@ describe("applyStaged", () => {
   });
 
   it("a re-stage of the same item with a new eTag logs a new seq", async () => {
-    const index = createIndexStore();
-    const changeLog = createChangeLog();
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
 
     await applyStaged({
       index,
@@ -273,11 +172,11 @@ describe("applyStaged", () => {
   });
 
   it("carries the driveItem version onto the record", async () => {
-    const index = createIndexStore();
+    const index = createInMemoryIndexStore();
 
     await applyStaged({
       index,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:file:etag-1",
       data: { ...staged, eTag: '"{GUID},22"' },
       createdAt: "2026-09-01T00:00:00.000Z",
@@ -287,11 +186,11 @@ describe("applyStaged", () => {
   });
 
   it("stores no version when the event carries none", async () => {
-    const index = createIndexStore();
+    const index = createInMemoryIndexStore();
 
     await applyStaged({
       index,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:file:etag-1",
       data: staged,
       createdAt: "2026-09-01T00:00:00.000Z",
@@ -301,11 +200,11 @@ describe("applyStaged", () => {
   });
 
   it("writes the expiry aligned to the S3 lifecycle when ttlSeconds is configured", async () => {
-    const index = createIndexStore();
+    const index = createInMemoryIndexStore();
 
     await applyStaged({
       index,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:file:etag-1",
       data: staged,
       createdAt: "2026-09-01T00:00:00.000Z",
@@ -315,13 +214,40 @@ describe("applyStaged", () => {
     const createdAtEpoch = Math.floor(Date.parse("2026-09-01T00:00:00.000Z") / 1000);
     expect(index.records[0]?.expiresAt).toBe(createdAtEpoch + 30 * 86400);
   });
+
+  it("rejects a staged event whose key belongs to another profile without writing the index or log", async () => {
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
+    const foreignKey = deriveStagingKey({ profileId: "p2", relativePath: "notes", name: "a.pdf" });
+
+    await expect(
+      applyStaged({
+        index,
+        changeLog,
+        changeId: "p1:item-1:file:etag-1",
+        data: {
+          profileId: "p1",
+          source: "onedrive",
+          changeType: "created",
+          itemId: "item-1",
+          name: "a.pdf",
+          relativePath: "notes",
+          s3Key: foreignKey,
+          mimeType: "application/pdf",
+        },
+      }),
+    ).rejects.toThrow("Staged event key outside prefix for profileId=p1 itemId=item-1");
+
+    expect(index.records).toEqual([]);
+    expect(changeLog.changes).toEqual([]);
+  });
 });
 
 describe("applyDeleted", () => {
   it("removes the record, deletes the object at the STORED key and logs the delete; re-delete is one row", async () => {
-    const index = createIndexStore();
-    const changeLog = createChangeLog();
-    const { objectStore, deleteCalls } = objectStoreSpy();
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
     await applyStaged({
       index,
       changeLog,
@@ -342,7 +268,7 @@ describe("applyDeleted", () => {
     await applyDeleted(deletion);
 
     expect(index.records).toHaveLength(0);
-    expect(deleteCalls).toEqual(["staging/v1/p1/notes/a.pdf"]);
+    expect(deletedKeys).toEqual(["staging/v1/p1/notes/a.pdf"]);
     expect(changeLog.changes.map((change) => [change.seq, change.kind])).toEqual([
       [1, "stage"],
       [2, "delete"],
@@ -350,9 +276,9 @@ describe("applyDeleted", () => {
   });
 
   it("logs a delete row that names the item but no bytes", async () => {
-    const index = createIndexStore();
-    const changeLog = createChangeLog();
-    const { objectStore } = objectStoreSpy();
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
+    const { objectStore } = createObjectStoreSpy();
     await applyStaged({
       index,
       changeLog,
@@ -384,11 +310,11 @@ describe("applyDeleted", () => {
   });
 
   it("an event key never overrides the stored key, so a stale guess cannot orphan the object", async () => {
-    const index = createIndexStore();
-    const { objectStore, deleteCalls } = objectStoreSpy();
+    const index = createInMemoryIndexStore();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
     await applyStaged({
       index,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:file:etag-1",
       data: staged,
       createdAt: "2026-09-01T00:00:00.000Z",
@@ -397,21 +323,21 @@ describe("applyDeleted", () => {
     await applyDeleted({
       index,
       objectStore,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:deleted:",
       data: deletedStaleKey,
     });
 
     expect(index.records).toHaveLength(0);
-    expect(deleteCalls).toEqual(["staging/v1/p1/notes/a.pdf"]);
+    expect(deletedKeys).toEqual(["staging/v1/p1/notes/a.pdf"]);
   });
 
   it("a null event s3Key still deletes the stored object, so removing the record never orphans it", async () => {
-    const index = createIndexStore();
-    const { objectStore, deleteCalls } = objectStoreSpy();
+    const index = createInMemoryIndexStore();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
     await applyStaged({
       index,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:file:etag-1",
       data: staged,
       createdAt: "2026-09-01T00:00:00.000Z",
@@ -420,34 +346,139 @@ describe("applyDeleted", () => {
     await applyDeleted({
       index,
       objectStore,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:deleted:",
       data: deletedNullKey,
     });
 
     expect(index.records).toHaveLength(0);
-    expect(deleteCalls).toEqual(["staging/v1/p1/notes/a.pdf"]);
+    expect(deletedKeys).toEqual(["staging/v1/p1/notes/a.pdf"]);
   });
 
   it("a delete for a record that was never staged removes and deletes nothing", async () => {
-    const index = createIndexStore();
-    const { objectStore, deleteCalls } = objectStoreSpy();
+    const index = createInMemoryIndexStore();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
 
     await applyDeleted({
       index,
       objectStore,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:item-1:deleted:",
       data: deletedItem,
     });
 
     expect(index.records).toHaveLength(0);
-    expect(deleteCalls).toEqual([]);
+    expect(deletedKeys).toEqual([]);
+  });
+
+  it("leaves an object that belongs to another profile alone and still removes the row and logs the delete", async () => {
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
+    const foreignKey = deriveStagingKey({ profileId: "p2", relativePath: "notes", name: "a.pdf" });
+    index.records.push({
+      profileId: "p1",
+      subscriptionId: "p1",
+      itemId: "item-1",
+      s3Key: foreignKey,
+      relativePath: "notes",
+      name: "a.pdf",
+      source: "onedrive",
+      mimeType: "application/pdf",
+      status: "staged",
+      createdAt: "2026-09-01T00:00:00.000Z",
+    });
+
+    await applyDeleted({
+      index,
+      objectStore,
+      changeLog,
+      changeId: "p1:item-1:deleted:",
+      data: {
+        profileId: "p1",
+        source: "onedrive",
+        changeType: "deleted",
+        itemId: "item-1",
+      },
+      log: () => undefined,
+    });
+
+    expect(deletedKeys).toEqual([]);
+    expect(index.records).toEqual([]);
+    expect(changeLog.changes.map((change) => [change.itemId, change.kind])).toEqual([
+      ["item-1", "delete"],
+    ]);
+  });
+
+  it("a folder sweep deletes only keys under the profile prefix and still removes every swept row", async () => {
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
+    const ownedKey = deriveStagingKey({
+      profileId: "p1",
+      relativePath: "notes/sub",
+      name: "c.pdf",
+    });
+    const foreignKey = deriveStagingKey({
+      profileId: "p2",
+      relativePath: "notes/sub",
+      name: "d.pdf",
+    });
+    index.records.push(
+      {
+        profileId: "p1",
+        subscriptionId: "p1",
+        itemId: "owned-item",
+        s3Key: ownedKey,
+        relativePath: "notes/sub",
+        name: "c.pdf",
+        source: "onedrive",
+        mimeType: "application/pdf",
+        status: "staged",
+        createdAt: "2026-09-01T00:00:00.000Z",
+      },
+      {
+        profileId: "p1",
+        subscriptionId: "p1",
+        itemId: "foreign-item",
+        s3Key: foreignKey,
+        relativePath: "notes/sub/deep",
+        name: "d.pdf",
+        source: "onedrive",
+        mimeType: "application/pdf",
+        status: "staged",
+        createdAt: "2026-09-01T00:00:00.000Z",
+      },
+    );
+
+    await applyDeleted({
+      index,
+      objectStore,
+      changeLog,
+      changeId: "p1:folder-1:deleted:",
+      data: {
+        profileId: "p1",
+        source: "onedrive",
+        changeType: "deleted",
+        itemId: "folder-1",
+        relativePath: "notes/sub",
+        s3Key: null,
+      },
+      log: () => undefined,
+    });
+
+    expect(deletedKeys).toEqual([ownedKey]);
+    expect(index.records).toEqual([]);
+    expect(changeLog.changes.map((change) => [change.itemId, change.kind])).toEqual([
+      ["folder-1", "delete"],
+      ["owned-item", "delete"],
+      ["foreign-item", "delete"],
+    ]);
   });
 
   it("folder path-level delete: sweeps every record under the path, logs one delete row each; repeat is a no-op", async () => {
-    const index = createIndexStore();
-    const changeLog = createChangeLog();
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
     const child = {
       ...staged2,
       itemId: "deep-item",
@@ -470,7 +501,7 @@ describe("applyDeleted", () => {
       s3Key: "staging/v1/p1/notes/other/e.pdf",
     };
     index.records.push(recordFor(child), recordFor(deeper), recordFor(sibling));
-    const { objectStore, deleteCalls } = objectStoreSpy();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
 
     const sweep = {
       index,
@@ -484,7 +515,7 @@ describe("applyDeleted", () => {
     await applyDeleted(sweep);
 
     expect(index.records.map((r) => r.itemId)).toEqual(["sibling"]);
-    expect(deleteCalls).toEqual([
+    expect(deletedKeys).toEqual([
       "staging/v1/p1/notes/sub/c.pdf",
       "staging/v1/p1/notes/sub/deep/d.pdf",
     ]);
@@ -498,7 +529,7 @@ describe("applyDeleted", () => {
   });
 
   it("keeps swept records in the index until every delete row is logged, so a failed sweep retries from the event", async () => {
-    const index = createIndexStore();
+    const index = createInMemoryIndexStore();
     const child = {
       ...staged2,
       itemId: "deep-item",
@@ -514,8 +545,8 @@ describe("applyDeleted", () => {
       s3Key: "staging/v1/p1/notes/sub/deep/d.pdf",
     };
     index.records.push(recordFor(child), recordFor(deeper));
-    const { objectStore } = objectStoreSpy();
-    const log = createChangeLog();
+    const { objectStore } = createObjectStoreSpy();
+    const log = createInMemoryChangeLog();
     let failed = false;
     const changeLog: StagedChangeLog = {
       append(change) {
@@ -556,7 +587,7 @@ describe("applyDeleted", () => {
   // a folder deletion with no path on the wire cannot sweep, so a child that
   // never arrives as its own delta item keeps its record until the row TTL.
   it("a path-less folder delete removes only its own record and leaves children in place", async () => {
-    const index = createIndexStore();
+    const index = createInMemoryIndexStore();
     const child = {
       ...staged2,
       itemId: "deep-item",
@@ -565,12 +596,12 @@ describe("applyDeleted", () => {
       s3Key: "staging/v1/p1/notes/sub/c.pdf",
     };
     index.records.push(recordFor(child));
-    const { objectStore, deleteCalls } = objectStoreSpy();
+    const { objectStore, deletedKeys } = createObjectStoreSpy();
 
     await applyDeleted({
       index,
       objectStore,
-      changeLog: createChangeLog(),
+      changeLog: createInMemoryChangeLog(),
       changeId: "p1:folder-1:deleted:",
       data: {
         profileId: "p1",
@@ -581,12 +612,12 @@ describe("applyDeleted", () => {
     });
 
     expect(index.records.map((r) => r.itemId)).toEqual(["deep-item"]);
-    expect(deleteCalls).toEqual([]);
+    expect(deletedKeys).toEqual([]);
   });
 
   it("keeps the subscription id the event carried, so the row names its root", async () => {
-    const index = createIndexStore();
-    const changeLog = createChangeLog();
+    const index = createInMemoryIndexStore();
+    const changeLog = createInMemoryChangeLog();
 
     await applyStaged({
       index,

@@ -19,8 +19,6 @@ const baseProfile: SyncProfile = {
   sourceFolderPath: "notes",
   pollingIntervalMinutes: 5,
   enabled: true,
-  active: true,
-  initialSyncEnabled: true,
   createdAt: "2026-09-01T00:00:00.000Z",
   updatedAt: "2026-09-01T00:00:00.000Z",
 };
@@ -64,6 +62,13 @@ class MemoryIndex implements StagedIndexStore {
 
   remove(profileId: string, itemId: string): Promise<void> {
     this.records.delete(this.key(profileId, itemId));
+    return Promise.resolve();
+  }
+
+  removeMany(profileId: string, itemIds: readonly string[]): Promise<void> {
+    for (const itemId of itemIds) {
+      this.records.delete(this.key(profileId, itemId));
+    }
     return Promise.resolve();
   }
 
@@ -189,6 +194,9 @@ function objectStoreSpy(): {
       delete() {
         return Promise.resolve();
       },
+      deleteMany() {
+        return Promise.resolve();
+      },
       presignGet(key) {
         presigned.push({ key });
         return Promise.resolve(`https://presigned.example/${key}`);
@@ -252,7 +260,7 @@ describe("GET /profiles/:id/files feed", () => {
     const changeLog = new MemoryChangeLog();
     await stageItem(index, changeLog, { itemId: "item-1", profileId: "p1" });
     await stageItem(index, changeLog, { itemId: "item-2", profileId: "p2" });
-    const { app, readProfile } = buildApp({
+    const { app } = buildApp({
       profiles: [profile({ profileId: "p1" }), profile({ profileId: "p2" })],
       index,
       changeLog,
@@ -264,7 +272,6 @@ describe("GET /profiles/:id/files feed", () => {
 
     expect(res.status).toBe(200);
     expect(body.files.map((file) => file.itemId)).toEqual(["item-2"]);
-    expect(readProfile).toHaveBeenCalledWith("user-1", "p2");
   });
 
   it("answers 404 for a profile the caller does not own, and lists nothing from any other", async () => {
@@ -313,7 +320,7 @@ describe("GET /profiles/:id/files feed", () => {
     });
 
     const badLimit = await app.request("/profiles/p1/files?limit=0");
-    const emptyCursor = await app.request("/profiles/p1/files?nextToken=");
+    const emptyCursor = await app.request("/profiles/p1/files?after=");
 
     // The profile answers first: a 400 for the query would let the client clear
     // and persist its cursor before it ever reads the 410 that stops it.
@@ -321,7 +328,7 @@ describe("GET /profiles/:id/files feed", () => {
     expect(emptyCursor.status).toBe(410);
   });
 
-  it("serves an empty feed when the named profile is disabled", async () => {
+  it("answers 409 profile_inactive for a disabled profile instead of an empty feed", async () => {
     const index = new MemoryIndex();
     const changeLog = new MemoryChangeLog();
     await stageItem(index, changeLog, { itemId: "item-1" });
@@ -334,8 +341,8 @@ describe("GET /profiles/:id/files feed", () => {
 
     const res = await app.request("/profiles/p1/files");
 
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ files: [], nextToken: null });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: { code: "profile_inactive" } });
     // READ-ONLY: the change log was read back as-is; the profile was never written.
     expect(changeLog.changes).toHaveLength(1);
   });
@@ -361,9 +368,7 @@ describe("GET /profiles/:id/files feed", () => {
 
     // A change logged after this page is served on the next one.
     await stageItem(index, changeLog, { itemId: "item-3", name: "c.pdf" });
-    const next = await app.request(
-      `/profiles/p1/files?nextToken=${encodeURIComponent(body.nextToken ?? "")}&limit=2`,
-    );
+    const next = await app.request(`/profiles/p1/files?after=1&limit=2`);
     const nextBody = (await next.json()) as {
       files: { itemId: string }[];
       nextToken: string | null;
@@ -371,7 +376,27 @@ describe("GET /profiles/:id/files feed", () => {
     expect(nextBody.files.map((f) => f.itemId)).toEqual(["item-1", "item-3"]);
   });
 
-  it("advances the page when the response cursor is echoed back as nextToken", async () => {
+  it("serves a page after a raw change-log seq and returns 200", async () => {
+    const index = new MemoryIndex();
+    const changeLog = new MemoryChangeLog();
+    await stageItem(index, changeLog, { itemId: "item-1" });
+    await stageItem(index, changeLog, { itemId: "item-2" });
+    await stageItem(index, changeLog, { itemId: "item-3" });
+    const { app } = buildApp({
+      profiles: [profile()],
+      index,
+      changeLog,
+      objectStore: objectStoreSpy().objectStore,
+    });
+
+    const res = await app.request("/profiles/p1/files?after=2");
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { files: { itemId: string }[] };
+    expect(body.files.map((file) => file.itemId)).toEqual(["item-3"]);
+  });
+
+  it("advances the page when the response cursor is echoed back as after", async () => {
     const index = new MemoryIndex();
     const changeLog = new MemoryChangeLog();
     await stageItem(index, changeLog, { itemId: "item-1", name: "a.pdf" });
@@ -393,7 +418,7 @@ describe("GET /profiles/:id/files feed", () => {
     if (cursor === null) throw new Error("expected the first page to offer a next page");
 
     const second = await app.request(
-      `/profiles/p1/files?limit=2&nextToken=${encodeURIComponent(cursor)}`,
+      `/profiles/p1/files?limit=2&after=${encodeURIComponent(cursor)}`,
     );
     const secondBody = (await second.json()) as {
       files: { itemId: string }[];
@@ -406,7 +431,7 @@ describe("GET /profiles/:id/files feed", () => {
     // The third page echoes the cursor it was given when the log is caught up, so
     // a polling client keeps its position.
     const third = await app.request(
-      `/profiles/p1/files?limit=2&nextToken=${encodeURIComponent(secondBody.nextToken ?? "")}`,
+      `/profiles/p1/files?limit=2&after=${encodeURIComponent(secondBody.nextToken ?? "")}`,
     );
     expect(await third.json()).toEqual({ files: [], nextToken: secondBody.nextToken });
   });
@@ -422,14 +447,12 @@ describe("GET /profiles/:id/files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    // `after` is the name this surface used to take: it must be loud now, not stripped.
+    // `nextToken` was the query name before the feed paged by seq.
     const cursor = encodeFeedCursor({ profileId: "p1", seq: 1 });
-    const res = await app.request(`/profiles/p1/files?after=${encodeURIComponent(cursor)}`);
+    const res = await app.request(`/profiles/p1/files?nextToken=${encodeURIComponent(cursor)}`);
 
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      error: "Invalid files query: after is not a supported parameter",
-    });
+    expect(await res.json()).toMatchObject({ error: "Invalid files query" });
   });
 
   it("rejects a cursor from the old itemId-watermark format, so the client resets once", async () => {
@@ -447,7 +470,7 @@ describe("GET /profiles/:id/files feed", () => {
       "utf8",
     ).toString("base64url");
 
-    const res = await app.request(`/profiles/p1/files?nextToken=${encodeURIComponent(legacy)}`);
+    const res = await app.request(`/profiles/p1/files?after=${encodeURIComponent(legacy)}`);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid files cursor" });
   });
@@ -459,15 +482,33 @@ describe("GET /profiles/:id/files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    for (const seq of [0, 10 ** 20]) {
+    for (const seq of [0, 10 ** 20 - 1, Number.MAX_SAFE_INTEGER + 1]) {
       const outOfRange = encodeFeedCursor({ profileId: "p1", seq });
-      const res = await app.request(
-        `/profiles/p1/files?nextToken=${encodeURIComponent(outOfRange)}`,
-      );
+      const res = await app.request(`/profiles/p1/files?after=${encodeURIComponent(outOfRange)}`);
 
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: "Invalid files cursor" });
     }
+    for (const seq of ["0", String(10 ** 20 - 1), String(Number.MAX_SAFE_INTEGER + 1)]) {
+      const res = await app.request(`/profiles/p1/files?after=${seq}`);
+
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "Invalid files cursor" });
+    }
+  });
+
+  it("serves an empty page for a cursor at the largest accepted seq and echoes it", async () => {
+    const { app } = buildApp({
+      profiles: [profile()],
+      index: new MemoryIndex(),
+      objectStore: objectStoreSpy().objectStore,
+    });
+    const cursor = encodeFeedCursor({ profileId: "p1", seq: Number.MAX_SAFE_INTEGER });
+
+    const res = await app.request(`/profiles/p1/files?after=${String(Number.MAX_SAFE_INTEGER)}`);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ files: [], nextToken: cursor });
   });
 
   it("rejects a cursor bound to a profile the user does not own (auth scoping)", async () => {
@@ -478,22 +519,20 @@ describe("GET /profiles/:id/files feed", () => {
     });
 
     const foreign = encodeFeedCursor({ profileId: "p9", seq: 1 });
-    const res = await app.request(`/profiles/p1/files?nextToken=${encodeURIComponent(foreign)}`);
+    const res = await app.request(`/profiles/p1/files?after=${encodeURIComponent(foreign)}`);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid files cursor" });
   });
 
   it("rejects a cursor bound to a profile other than the one in the path", async () => {
     const { app } = buildApp({
-      profiles: [profile(), profile({ profileId: "p2", active: false })],
+      profiles: [profile(), profile({ profileId: "p2" })],
       index: new MemoryIndex(),
       objectStore: objectStoreSpy().objectStore,
     });
 
     const otherProfile = encodeFeedCursor({ profileId: "p2", seq: 1 });
-    const res = await app.request(
-      `/profiles/p1/files?nextToken=${encodeURIComponent(otherProfile)}`,
-    );
+    const res = await app.request(`/profiles/p1/files?after=${encodeURIComponent(otherProfile)}`);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid files cursor" });
   });
@@ -507,22 +546,24 @@ describe("GET /profiles/:id/files feed", () => {
 
     const res = await app.request("/profiles/p1/files?limit=0");
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      error: "Invalid files query: limit must be an integer between 1 and 100",
+    expect(await res.json()).toMatchObject({
+      error: "Invalid files query",
+      details: [expect.objectContaining({ path: ["limit"] })],
     });
   });
 
-  it("names the nextToken field when the cursor is malformed", async () => {
+  it("names the after field when the cursor is empty", async () => {
     const { app } = buildApp({
       profiles: [profile()],
       index: new MemoryIndex(),
       objectStore: objectStoreSpy().objectStore,
     });
 
-    const res = await app.request("/profiles/p1/files?nextToken=");
+    const res = await app.request("/profiles/p1/files?after=");
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      error: "Invalid files query: nextToken must be a non-empty string",
+    expect(await res.json()).toMatchObject({
+      error: "Invalid files query",
+      details: [expect.objectContaining({ path: ["after"] })],
     });
   });
 
@@ -533,7 +574,7 @@ describe("GET /profiles/:id/files feed", () => {
       objectStore: objectStoreSpy().objectStore,
     });
 
-    expect((await app.request("/profiles/p1/files?nextToken=not-a-cursor")).status).toBe(400);
+    expect((await app.request("/profiles/p1/files?after=not-a-cursor")).status).toBe(400);
     expect((await app.request("/profiles/p1/files?limit=0")).status).toBe(400);
     expect((await app.request("/profiles/p1/files?limit=101")).status).toBe(400);
     expect((await app.request("/profiles/p1/files?limit=abc")).status).toBe(400);

@@ -22,7 +22,7 @@ const stale: TokenRecord = {
 const persistenceDeadline = Math.floor(Date.now() / 1000) + 3600;
 
 describe("token store CAS + resolver concurrency against LocalStack DDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let store: DynamoDBTokenStore;
 
   beforeAll(async () => {
@@ -64,7 +64,7 @@ describe("token store CAS + resolver concurrency against LocalStack DDB", () => 
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("CAS write really gates a stale writer while the winner's rotation survives", async () => {

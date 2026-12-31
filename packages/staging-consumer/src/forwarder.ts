@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { CloudEvent, EventSource } from "@petroglyph/events";
 import { fileDeletedEvent, fileStagedEvent } from "@petroglyph/staging-contracts";
+import { errorLabel } from "./error-label.js";
 import type { Queue } from "./queue.js";
 
 export interface ForwardDependencies<WireRecord> {
@@ -64,7 +65,7 @@ export async function forwardStreamRecords<WireRecord>(
       document = JSON.parse(rawDoc);
     } catch (error) {
       failed += 1;
-      log(`[forwarder] malformed event-log row (${rawDoc.slice(0, 120)}...): ${String(error)}`);
+      log(`[forwarder] malformed event-log row (${rawDoc.length} bytes): ${errorLabel(error)}`);
       continue;
     }
 
@@ -76,7 +77,7 @@ export async function forwardStreamRecords<WireRecord>(
         parsed = fileDeletedEvent.parse(document) as CloudEvent<unknown>;
       } catch (error) {
         failed += 1;
-        log(`[forwarder] unparseable event-log row (${rawDoc.slice(0, 120)}...): ${String(error)}`);
+        log(`[forwarder] unparseable event-log row (${rawDoc.length} bytes): ${errorLabel(error)}`);
         continue;
       }
     }

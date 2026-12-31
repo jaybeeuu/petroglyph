@@ -14,7 +14,6 @@ import { connectOnedrive } from "./connect-onedrive.operation.js";
 import { postOnedriveLifecycle } from "./post-onedrive-lifecycle.operation.js";
 import { postProfileSyncTrigger } from "./post-profile-sync-trigger.operation.js";
 import { resetSync } from "./reset-sync.operation.js";
-import { getSyncJob } from "./get-sync-job.operation.js";
 import { listFiles } from "./list-files.operation.js";
 import { getFile } from "./get-file.operation.js";
 import { defineRegistry } from "../registry.js";
@@ -43,7 +42,6 @@ export {
   postOnedriveLifecycle,
   postProfileSyncTrigger,
   resetSync,
-  getSyncJob,
   listFiles,
   getFile,
 };
@@ -77,7 +75,6 @@ export const operations = defineRegistry({
   connectOnedrive: withUnauthorized(connectOnedrive),
   postProfileSyncTrigger: withUnauthorized(postProfileSyncTrigger),
   resetSync: withUnauthorized(resetSync),
-  getSyncJob: withUnauthorized(getSyncJob),
   listFiles: withUnauthorized(listFiles),
   getFile: withUnauthorized(getFile),
 });

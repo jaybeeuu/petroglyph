@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deriveStagingKey, deriveStagingPrefix } from "./keys.js";
+import { deriveStagingKey, deriveStagingPrefix, isStagingKeyForProfile } from "./keys.js";
 
 describe("deriveStagingPrefix", () => {
   it("derives staging/v1/<profileId>/ as the profile's own subtree", () => {
@@ -15,6 +15,23 @@ describe("deriveStagingPrefix", () => {
   it("rejects an unsafe profileId", () => {
     expect(() => deriveStagingPrefix({ profileId: "" })).toThrow();
     expect(() => deriveStagingPrefix({ profileId: "../p1" })).toThrow();
+  });
+});
+
+describe("isStagingKeyForProfile", () => {
+  it("accepts a key under the profile prefix", () => {
+    const s3Key = deriveStagingKey({ profileId: "p1", relativePath: "notes", name: "a.pdf" });
+    expect(isStagingKeyForProfile({ profileId: "p1", s3Key })).toBe(true);
+  });
+
+  it("rejects a key under another profile's prefix", () => {
+    const s3Key = deriveStagingKey({ profileId: "p2", relativePath: "notes", name: "a.pdf" });
+    expect(isStagingKeyForProfile({ profileId: "p1", s3Key })).toBe(false);
+  });
+
+  it("rejects a key under a longer profile id that shares the prefix text", () => {
+    const s3Key = deriveStagingKey({ profileId: "p10", relativePath: "notes", name: "a.pdf" });
+    expect(isStagingKeyForProfile({ profileId: "p1", s3Key })).toBe(false);
   });
 });
 

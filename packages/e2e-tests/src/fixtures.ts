@@ -21,8 +21,6 @@ export function createSmokeProfile(now: string): SyncProfile {
     sourceFolderPath: SMOKE_RELATIVE_PATH,
     pollingIntervalMinutes: 5,
     enabled: true,
-    active: true,
-    initialSyncEnabled: true,
     createdAt: now,
     updatedAt: now,
   };

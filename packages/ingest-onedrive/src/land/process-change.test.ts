@@ -1,23 +1,22 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
-import type { Logger } from "@petroglyph/core";
-import type { CloudEvent, ConditionCheckDescriptor, EventLogWriteResult } from "@petroglyph/events";
-import type { LiveProfileGuard, StagedObjectStore } from "@petroglyph/staging-contracts";
+import {
+  parseCloudEvent,
+  type CloudEvent,
+  type ConditionCheckDescriptor,
+  type EventLogWriteResult,
+} from "@petroglyph/events";
+import {
+  fileDeletedEvent,
+  fileStagedEvent,
+  type FileDeletedData,
+  type FileStagedData,
+  type LiveProfileGuard,
+  type StagedObjectStore,
+} from "@petroglyph/staging-contracts";
 import { processChange, type ProcessChangeDeps } from "./process-change.js";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { FileChangeEvent } from "../delta/delta-walk.js";
-
-/** The three levels as separate spies, so a test asserts the level, not just the text. */
-function createLoggerStub(): Logger & {
-  info: ReturnType<typeof vi.fn<(message: string) => void>>;
-  warn: ReturnType<typeof vi.fn<(message: string) => void>>;
-  error: ReturnType<typeof vi.fn<(message: string) => void>>;
-} {
-  return {
-    info: vi.fn<(message: string) => void>(),
-    warn: vi.fn<(message: string) => void>(),
-    error: vi.fn<(message: string) => void>(),
-  };
-}
+import { createLoggerStub } from "../test-support.js";
 
 const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n1 0 obj");
 const HTML_BYTES = new TextEncoder().encode("<!DOCTYPE html><html><body>fake</body></html>");
@@ -61,19 +60,15 @@ const GUARD: LiveProfileGuard = {
 interface Harness {
   graph: GraphClient;
   request: ReturnType<typeof vi.fn>;
-  put: ReturnType<typeof vi.fn>;
-  deleteObject: ReturnType<typeof vi.fn>;
+  put: ReturnType<typeof vi.fn<StagedObjectStore["put"]>>;
+  deleteObject: ReturnType<typeof vi.fn<StagedObjectStore["delete"]>>;
   putIfAbsent: Mock<
     (
       document: CloudEvent<unknown>,
       conditionCheck?: ConditionCheckDescriptor,
     ) => Promise<EventLogWriteResult>
   >;
-  log: Logger & {
-    info: ReturnType<typeof vi.fn>;
-    warn: ReturnType<typeof vi.fn>;
-    error: ReturnType<typeof vi.fn>;
-  };
+  log: ReturnType<typeof createLoggerStub>;
   run: (change: FileChangeEvent, emissionId?: string) => Promise<string>;
 }
 
@@ -84,11 +79,12 @@ function makeHarness(
   const request = vi.fn<(path: string) => Promise<Response>>();
   request.mockImplementation((path: string) => Promise.resolve(scriptedGraph(path)));
   const graph: GraphClient = { request };
-  const put = vi.fn().mockResolvedValue({});
-  const deleteObject = vi.fn().mockResolvedValue(undefined);
+  const put = vi.fn<StagedObjectStore["put"]>().mockResolvedValue({});
+  const deleteObject = vi.fn<StagedObjectStore["delete"]>().mockResolvedValue(undefined);
   const store: StagedObjectStore = {
     put,
     delete: deleteObject,
+    deleteMany: () => Promise.resolve(),
     get: () => Promise.resolve(null),
     presignGet: () => Promise.resolve(""),
   };
@@ -129,21 +125,17 @@ describe("processChange", () => {
     const outcome = await run(created);
 
     expect(outcome).toBe("landed");
-    const contentPath = request.mock.calls[0]?.[0] as string;
-    expect(contentPath).toBe("/me/drive/items/item-1/content");
+    expect(request).toHaveBeenCalledWith("/me/drive/items/item-1/content");
 
-    const putCall = put.mock.calls[0] as [string, Uint8Array, { contentType: string }];
-    expect(putCall[0]).toBe("staging/v1/p1/notes/a.pdf");
-    expect(putCall[1]).toEqual(PDF_BYTES);
-    expect(putCall[2]).toEqual({ contentType: "application/pdf" });
+    expect(put).toHaveBeenCalledWith("staging/v1/p1/notes/a.pdf", PDF_BYTES, {
+      contentType: "application/pdf",
+    });
 
     expect(putIfAbsent).toHaveBeenCalledTimes(1);
-    const document = putIfAbsent.mock.calls[0]?.[0] as {
-      id: string;
-      type: string;
-      source: string;
-      data: { [key: string]: unknown };
-    };
+    const document = parseCloudEvent<FileStagedData>(
+      putIfAbsent.mock.calls[0]?.[0],
+      fileStagedEvent,
+    );
     expect(document.type).toBe("petroglyph.file.staged");
     expect(document.id).toBe("emission-default");
     expect(document.source).toBe("onedrive://profiles/p1");
@@ -281,9 +273,10 @@ describe("processChange", () => {
 
     await run(claimLied);
 
-    const document = putIfAbsent.mock.calls[0]?.[0] as {
-      data: { mimeType: string; s3Key: string };
-    };
+    const document = parseCloudEvent<FileStagedData>(
+      putIfAbsent.mock.calls[0]?.[0],
+      fileStagedEvent,
+    );
     expect(document.data.mimeType).toBe("application/pdf");
     expect(document.data.s3Key).toBe("staging/v1/p1/notes/a.pdf");
   });
@@ -300,7 +293,7 @@ describe("processChange", () => {
     // line has to survive an ERROR filter, so WARN is not enough.
     expect(harness.log.error).toHaveBeenCalledTimes(1);
     expect(harness.log.warn).not.toHaveBeenCalled();
-    const triple = harness.log.error.mock.calls[0]?.[0] as string;
+    const triple = harness.log.error.mock.calls[0]?.[0] ?? "";
     expect(triple).toContain("application/pdf"); // claim
     expect(triple).toContain("a.pdf"); // extension
     expect(triple).toContain("null"); // detected
@@ -315,10 +308,10 @@ describe("processChange", () => {
 
     expect(outcome).toBe("deleted");
     expect(put).not.toHaveBeenCalled();
-    const document = putIfAbsent.mock.calls[0]?.[0] as {
-      type: string;
-      data: { [key: string]: unknown };
-    };
+    const document = parseCloudEvent<FileDeletedData>(
+      putIfAbsent.mock.calls[0]?.[0],
+      fileDeletedEvent,
+    );
     expect(document.type).toBe("petroglyph.file.deleted");
     // The adapter does not own the key: Unit 2 resolves it from its own record.
     expect(document.data).toEqual({
@@ -335,9 +328,10 @@ describe("processChange", () => {
     await run(folderDeleted);
 
     expect(put).not.toHaveBeenCalled();
-    const document = putIfAbsent.mock.calls[0]?.[0] as {
-      data: { relativePath?: string; s3Key?: string | null };
-    };
+    const document = parseCloudEvent<FileDeletedData>(
+      putIfAbsent.mock.calls[0]?.[0],
+      fileDeletedEvent,
+    );
     expect(document.data).toMatchObject({ relativePath: "notes/sub", s3Key: null });
   });
 
@@ -353,9 +347,10 @@ describe("processChange", () => {
     const outcome = await harness.run(pathlessFolder);
 
     expect(outcome).toBe("deleted");
-    const document = harness.putIfAbsent.mock.calls[0]?.[0] as {
-      data: { [key: string]: unknown };
-    };
+    const document = parseCloudEvent<FileDeletedData>(
+      harness.putIfAbsent.mock.calls[0]?.[0],
+      fileDeletedEvent,
+    );
     expect(document.data).toEqual({
       profileId: "p1",
       source: "onedrive",
@@ -377,9 +372,10 @@ describe("processChange", () => {
     const outcome = await harness.run(anonymousFolder);
 
     expect(outcome).toBe("deleted");
-    const document = harness.putIfAbsent.mock.calls[0]?.[0] as {
-      data: { [key: string]: unknown };
-    };
+    const document = parseCloudEvent<FileDeletedData>(
+      harness.putIfAbsent.mock.calls[0]?.[0],
+      fileDeletedEvent,
+    );
     expect(document.data).toEqual({
       profileId: "p1",
       source: "onedrive",
@@ -404,7 +400,9 @@ describe("processChange", () => {
   it("fetch 5xx surfaces as a failure: no partial event, caller retries the job", async () => {
     const harness = makeHarness(() => bytesResponse(new Uint8Array(0), 503));
 
-    await expect(harness.run(created)).rejects.toThrow();
+    await expect(harness.run(created)).rejects.toThrow(
+      "Content fetch for item-1 failed with status 503",
+    );
     expect(harness.put).not.toHaveBeenCalled();
     expect(harness.putIfAbsent).not.toHaveBeenCalled();
   });
@@ -428,14 +426,36 @@ describe("processChange", () => {
     expect(harness.deleteObject).toHaveBeenCalledWith("staging/v1/p1/notes/a.pdf");
   });
 
+  it("logs only the error name and profile/item identity when cleanup delete fails, never the s3Key or raw message", async () => {
+    const harness = makeHarness();
+    harness.putIfAbsent.mockRejectedValue(new Error("event-log write failed"));
+    harness.deleteObject.mockRejectedValue(
+      Object.assign(
+        new Error(
+          "AccessDenied deleting staging/v1/p1/notes/a.pdf at https://s3.example/?X-Amz-Signature=secret",
+        ),
+        { name: "AccessDenied" },
+      ),
+    );
+
+    await expect(harness.run(created)).rejects.toThrow("event-log write failed");
+
+    expect(harness.log.error).toHaveBeenCalledTimes(1);
+    expect(harness.log.error).toHaveBeenCalledWith(
+      "[land] failed to delete landed object for profileId=p1 itemId=item-1: AccessDenied",
+    );
+    const logged = harness.log.error.mock.calls.map(([entry]) => entry).join("\n");
+    expect(logged).not.toContain("staging/v1/p1/notes/a.pdf");
+    expect(logged).not.toContain("X-Amz-Signature");
+  });
+
   it("idempotency by construction: the same change re-derives the same key", async () => {
     const { put, run } = makeHarness();
 
     await run(created);
     await run(created);
 
-    const calls = put.mock.calls as [string, Uint8Array, { contentType: string }][];
-    expect(calls.map((call) => call[0])).toEqual([
+    expect(put.mock.calls.map((call) => call[0])).toEqual([
       "staging/v1/p1/notes/a.pdf",
       "staging/v1/p1/notes/a.pdf",
     ]);
@@ -447,8 +467,10 @@ describe("processChange", () => {
     await run(created, "emission-1");
     await run(created, "emission-1");
 
-    const ids = putIfAbsent.mock.calls.map((call) => (call[0] as { id: string }).id);
-    expect(ids).toEqual(["emission-1", "emission-1"]);
+    expect(putIfAbsent.mock.calls.map(([document]) => document.id)).toEqual([
+      "emission-1",
+      "emission-1",
+    ]);
     expect(putIfAbsent.mock.calls.length).toBe(2);
   });
 

@@ -174,7 +174,7 @@ function attributeDefinitions(attributes: DeclaredTable["attributes"]): Attribut
 }
 
 describe("subscription registry table", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let dynamo: DynamoDBClient;
 
   beforeAll(async () => {
@@ -209,7 +209,7 @@ describe("subscription registry table", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("holds one registry row per profile and provider", async () => {

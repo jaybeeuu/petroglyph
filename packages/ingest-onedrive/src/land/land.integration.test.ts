@@ -51,7 +51,7 @@ function capturingEventLog(
 }
 
 describe("fetch+gate+land against LocalStack S3 + DDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let store: S3StagedObjectStore;
   let eventLog: EventLogWriter;
   let dynamoClient: DynamoDBClient;
@@ -111,7 +111,7 @@ describe("fetch+gate+land against LocalStack S3 + DDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("lands bytes with detected ContentType; emitted doc parses via the registry; source+id dedupes at write", async () => {

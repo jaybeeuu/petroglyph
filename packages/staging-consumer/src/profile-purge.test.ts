@@ -91,9 +91,19 @@ function createPurgeFixture(
       rows.set(`${record.profileId}/${record.itemId}`, record);
       return Promise.resolve();
     },
-    remove: (profileId, itemId): Promise<void> => {
+    remove(profileId, itemId): Promise<void> {
       operations.push(`delete-row:${itemId}`);
       rows.delete(`${profileId}/${itemId}`);
+      return Promise.resolve();
+    },
+    removeMany(profileId, itemIds): Promise<void> {
+      if (itemIds.length === 0) {
+        return Promise.resolve();
+      }
+      operations.push(`delete-rows:${itemIds.join(",")}`);
+      for (const itemId of itemIds) {
+        rows.delete(`${profileId}/${itemId}`);
+      }
       return Promise.resolve();
     },
     listUnderPath: (): Promise<StagedRecord[]> =>
@@ -109,6 +119,20 @@ function createPurgeFixture(
         return Promise.reject(new Error(`failed to delete object ${key}`));
       }
       objects.delete(key);
+      return Promise.resolve();
+    },
+    deleteMany: (keys): Promise<void> => {
+      operations.push(`delete-objects:${keys.join(",")}`);
+      const failed = keys.filter((key) => options.failObjectDelete?.(key) === true);
+      for (const key of keys) {
+        if (!failed.includes(key)) {
+          objects.delete(key);
+        }
+      }
+      const firstFailed = failed[0];
+      if (firstFailed !== undefined) {
+        return Promise.reject(new Error(`failed to delete object ${firstFailed}`));
+      }
       return Promise.resolve();
     },
     get: (): Promise<null> => Promise.resolve(null),
@@ -199,10 +223,8 @@ describe("purgeStagedStorageForProfile", () => {
     expect(outcome).toEqual({ status: "complete" });
     expect(fixture.operations).toEqual([
       "delete-delta-cursor:p1",
-      "delete-object:staging/v1/p1/notes/item-1.pdf",
-      "delete-row:item-1",
-      "delete-object:staging/v1/p1/reports/item-2.pdf",
-      "delete-row:item-2",
+      "delete-objects:staging/v1/p1/notes/item-1.pdf,staging/v1/p1/reports/item-2.pdf",
+      "delete-rows:item-1,item-2",
     ]);
     expect(fixture.objectKeys()).toEqual([]);
     expect(fixture.remainingRows("p1")).toEqual([]);
@@ -230,14 +252,14 @@ describe("purgeStagedStorageForProfile", () => {
     expect(outcome).toEqual({ status: "complete" });
     expect(fixture.operations).toEqual([
       "delete-delta-cursor:p1",
-      "delete-object:staging/v1/p1/notes/item-1.pdf",
-      "delete-row:item-1",
-      "delete-object:staging/v1/p1/notes/item-2.pdf",
-      "delete-row:item-2",
+      "delete-objects:staging/v1/p1/notes/item-1.pdf",
+      "delete-rows:item-1",
+      "delete-objects:staging/v1/p1/notes/item-2.pdf",
+      "delete-rows:item-2",
     ]);
   });
 
-  it("rejects a failed object delete with the row still present, and the next pass converges", async () => {
+  it("rejects a partial object batch without deleting its rows, and the next pass converges", async () => {
     const secondKey = "staging/v1/p1/notes/item-2.pdf";
     let failedOnce = false;
     const fixture = createPurgeFixture(
@@ -267,20 +289,21 @@ describe("purgeStagedStorageForProfile", () => {
 
     expect(fixture.operations).toEqual([
       "delete-delta-cursor:p1",
-      "delete-object:staging/v1/p1/notes/item-1.pdf",
-      "delete-row:item-1",
-      `delete-object:${secondKey}`,
+      `delete-objects:staging/v1/p1/notes/item-1.pdf,${secondKey}`,
     ]);
-    expect(fixture.remainingRows("p1").map((record) => record.itemId)).toEqual(["item-2"]);
+    expect(fixture.remainingRows("p1").map((record) => record.itemId)).toEqual([
+      "item-1",
+      "item-2",
+    ]);
     expect(fixture.objectKeys()).toEqual([secondKey]);
 
     const replay = await purgeStagedStorageForProfile(fixture, "p1");
 
     expect(replay).toEqual({ status: "complete" });
-    expect(fixture.operations.slice(4)).toEqual([
+    expect(fixture.operations.slice(2)).toEqual([
       "delete-delta-cursor:p1",
-      `delete-object:${secondKey}`,
-      "delete-row:item-2",
+      `delete-objects:staging/v1/p1/notes/item-1.pdf,${secondKey}`,
+      "delete-rows:item-1,item-2",
     ]);
     expect(fixture.remainingRows("p1")).toEqual([]);
     expect(fixture.objectKeys()).toEqual([]);
@@ -304,7 +327,7 @@ describe("purgeStagedStorageForProfile", () => {
 
     expect(fixture.remainingRows("p2")).toHaveLength(1);
     expect(fixture.objectKeys()).toEqual([keptObject]);
-    expect(fixture.operations).not.toContain(`delete-object:${keptObject}`);
+    expect(fixture.operations.join("\n")).not.toContain(`delete-object:${keptObject}`);
   });
 
   it("never deletes a staged object whose key belongs to another profile's prefix", async () => {
@@ -318,9 +341,34 @@ describe("purgeStagedStorageForProfile", () => {
 
     // The object is never touched, but the row still goes: it is unreachable
     // garbage, and leaving it would keep the pass short of zero for ever.
-    expect(fixture.operations).toEqual(["delete-delta-cursor:p1", "delete-row:item-1"]);
+    expect(fixture.operations).toEqual(["delete-delta-cursor:p1", "delete-rows:item-1"]);
     expect(fixture.objectKeys()).toEqual([foreignKey]);
     expect(fixture.remainingRows("p1")).toEqual([]);
+  });
+
+  it("bounds prefix-mismatched row deletes to the budget and hands off the rest", async () => {
+    const foreignKeys = ["a", "b", "c"].map((name) => `staging/v1/p2/notes/${name}.pdf`);
+    const fixture = createPurgeFixture(
+      foreignKeys.map((s3Key, position) =>
+        createStagedRecord({ profileId: "p1", itemId: `item-${position + 1}`, s3Key }),
+      ),
+      foreignKeys,
+    );
+
+    const firstPass = await purgeStagedStorageForProfile({ ...fixture, objectBudget: 2 }, "p1");
+
+    expect(firstPass).toEqual({ status: "exhausted" });
+    expect(fixture.remainingRows("p1").map((record) => record.itemId)).toEqual(["item-3"]);
+    expect(fixture.objectKeys()).toEqual(foreignKeys);
+    expect(
+      fixture.operations.filter((operation) => operation.startsWith("delete-objects:")),
+    ).toEqual([]);
+
+    const secondPass = await purgeStagedStorageForProfile({ ...fixture, objectBudget: 2 }, "p1");
+
+    expect(secondPass).toEqual({ status: "complete" });
+    expect(fixture.remainingRows("p1")).toEqual([]);
+    expect(fixture.objectKeys()).toEqual(foreignKeys);
   });
 
   it("removes staged changes, event-log rows and the delta cursor before staged objects and rows", async () => {
@@ -357,10 +405,8 @@ describe("purgeStagedStorageForProfile", () => {
       "delete-event-row:onedrive://profiles/p1/event-1",
       "delete-event-row:onedrive://profiles/p1/event-2",
       "delete-delta-cursor:p1",
-      "delete-object:staging/v1/p1/notes/item-1.pdf",
-      "delete-row:item-1",
-      "delete-object:staging/v1/p1/notes/item-2.pdf",
-      "delete-row:item-2",
+      "delete-objects:staging/v1/p1/notes/item-1.pdf,staging/v1/p1/notes/item-2.pdf",
+      "delete-rows:item-1,item-2",
     ]);
     expect(fixture.remainingChangeRows("p1")).toEqual([]);
     expect(fixture.remainingEventIds("onedrive://profiles/p1")).toEqual([]);
@@ -396,8 +442,8 @@ describe("purgeStagedStorageForProfile", () => {
     expect(fixture.operations.slice(2)).toEqual([
       "delete-change-row:change-3",
       "delete-delta-cursor:p1",
-      `delete-object:${objectKey}`,
-      "delete-row:item-1",
+      `delete-objects:${objectKey}`,
+      "delete-rows:item-1",
     ]);
     expect(fixture.remainingChangeRows("p1")).toEqual([]);
     expect(fixture.remainingRows("p1")).toEqual([]);
@@ -434,8 +480,8 @@ describe("purgeStagedStorageForProfile", () => {
     expect(fixture.operations.slice(2)).toEqual([
       "delete-event-row:onedrive://profiles/p1/event-3",
       "delete-delta-cursor:p1",
-      `delete-object:${objectKey}`,
-      "delete-row:item-1",
+      `delete-objects:${objectKey}`,
+      "delete-rows:item-1",
     ]);
     expect(fixture.remainingEventIds(eventSource)).toEqual([]);
     expect(fixture.remainingDeltaCursorProfiles()).toEqual([]);
@@ -463,14 +509,14 @@ describe("purgeStagedStorageForProfile", () => {
     expect(fixture.remainingRows("p1")).toEqual([]);
     expect(fixture.objectKeys()).toEqual([]);
     // Each key was deleted exactly once across the two passes.
-    const objectDeletes = fixture.operations.filter((operation) =>
-      operation.startsWith("delete-object:"),
-    );
-    expect(objectDeletes).toHaveLength(3);
+    const objectDeletes = fixture.operations
+      .filter((operation) => operation.startsWith("delete-objects:"))
+      .flatMap((operation) => operation.slice("delete-objects:".length).split(","));
+    expect(objectDeletes).toEqual(keys);
   });
 
-  it("converges a profile four times the object budget across four budgeted passes", async () => {
-    const objectCount = PURGE_OBJECT_BUDGET * 4;
+  it("completes a profile larger than three times the old 100-object budget in one batched pass", async () => {
+    const objectCount = 301;
     const records = Array.from({ length: objectCount }, (_, position) => {
       const suffix = String(position + 1).padStart(3, "0");
       return createStagedRecord({
@@ -484,25 +530,19 @@ describe("purgeStagedStorageForProfile", () => {
       records.map((record) => record.s3Key),
     );
 
-    const outcomes = [];
-    for (let pass = 0; pass < 4; pass += 1) {
-      outcomes.push(await purgeStagedStorageForProfile(fixture, "p1"));
-      const remaining = objectCount - PURGE_OBJECT_BUDGET * (pass + 1);
-      expect(fixture.remainingRows("p1")).toHaveLength(remaining);
-      expect(fixture.objectKeys()).toHaveLength(remaining);
-    }
+    const outcome = await purgeStagedStorageForProfile(fixture, "p1");
 
-    expect(outcomes).toEqual([
-      { status: "exhausted" },
-      { status: "exhausted" },
-      { status: "exhausted" },
-      { status: "complete" },
-    ]);
+    expect(objectCount).toBeGreaterThan(3 * 100);
+    expect(objectCount).toBeLessThanOrEqual(PURGE_OBJECT_BUDGET);
+    expect(outcome).toEqual({ status: "complete" });
+    expect(
+      fixture.operations.filter((operation) => operation.startsWith("delete-objects:")),
+    ).toHaveLength(1);
     expect(fixture.remainingRows("p1")).toEqual([]);
     expect(fixture.objectKeys()).toEqual([]);
   });
 
-  it("completes on an empty profile and treats the missing delta cursor row as success", async () => {
+  it("completes an empty profile and issues the delta cursor delete", async () => {
     const fixture = createPurgeFixture([], []);
 
     const outcome = await purgeStagedStorageForProfile(fixture, "p1");

@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type {
-  StagedChange,
-  StagedChangeLog,
-  StagedIndexStore,
-  StagedObjectStore,
-  StagedRecord,
+import {
+  deriveStagingKey,
+  type StagedChange,
+  type StagedChangeLog,
+  type StagedIndexStore,
+  type StagedObjectStore,
+  type StagedRecord,
 } from "@petroglyph/staging-contracts";
 import {
   DEFAULT_PAGE_SIZE,
@@ -78,6 +79,9 @@ function indexSpy(records: StagedRecord[]): StagedIndexStore {
     remove() {
       return Promise.resolve();
     },
+    removeMany() {
+      return Promise.resolve();
+    },
     listUnderPath() {
       return Promise.resolve([]);
     },
@@ -103,6 +107,9 @@ function presignSpy(): {
       return Promise.resolve(null);
     },
     delete() {
+      return Promise.resolve();
+    },
+    deleteMany() {
       return Promise.resolve();
     },
     presignGet(key, options) {
@@ -279,6 +286,23 @@ describe("buildFeed", () => {
     expect(calls).toHaveLength(1);
     expect(decodeCursor(result.nextToken ?? "")).toEqual({ profileId: "p1", seq: 2 });
   });
+
+  it("omits a record whose stored key belongs to another profile and signs no URL", async () => {
+    const foreignKey = deriveStagingKey({ profileId: "p2", relativePath: "notes", name: "a.pdf" });
+    const { changeLog } = changeLogSpy([createChange()]);
+    const { objectStore, calls } = presignSpy();
+
+    const result = await buildFeed({
+      changeLog,
+      index: indexSpy([createRecord({ s3Key: foreignKey })]),
+      objectStore,
+      profileId: "p1",
+    });
+
+    expect(result.files).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(decodeCursor(result.nextToken ?? "")).toEqual({ profileId: "p1", seq: 1 });
+  });
 });
 
 describe("resolveOwnedEntry", () => {
@@ -300,6 +324,21 @@ describe("resolveOwnedEntry", () => {
         responseContentDisposition: "attachment; filename*=UTF-8''a.pdf",
       },
     ]);
+  });
+
+  it("resolves to null when the stored key belongs to another profile and signs no URL", async () => {
+    const foreignKey = deriveStagingKey({ profileId: "p2", relativePath: "notes", name: "a.pdf" });
+    const { objectStore, calls } = presignSpy();
+
+    const entry = await resolveOwnedEntry({
+      index: indexSpy([createRecord({ s3Key: foreignKey })]),
+      objectStore,
+      profileIds: ["p1"],
+      itemId: "item-1",
+    });
+
+    expect(entry).toBeNull();
+    expect(calls).toEqual([]);
   });
 
   it("resolves to null when no owned profile holds the item", async () => {

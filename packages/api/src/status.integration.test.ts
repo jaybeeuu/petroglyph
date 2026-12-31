@@ -19,7 +19,7 @@ const SYNC_PROFILES_TABLE = "petroglyph-sync-profiles-status-int";
 const USERS_TABLE = "petroglyph-users-status-int";
 
 describe("GET /status against LocalStack DynamoDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let dynamo: DynamoDBDocumentClient;
   let privateKey: CryptoKey;
 
@@ -65,7 +65,7 @@ describe("GET /status against LocalStack DynamoDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
     resetKeyCache();
   }, 30_000);
@@ -79,7 +79,7 @@ describe("GET /status against LocalStack DynamoDB", () => {
 
     expect(response.status).toBe(410);
     expect(await response.json()).toEqual({ error: "This profile has been deleted." });
-  });
+  }, 30_000);
 
   it("keeps answering 410 after the deleted profile is purged", async () => {
     const userId = "user-only-purged";
@@ -93,7 +93,7 @@ describe("GET /status against LocalStack DynamoDB", () => {
 
     expect(response.status).toBe(410);
     expect(await response.json()).toEqual({ error: "This profile has been deleted." });
-  });
+  }, 30_000);
 
   it("reports connected when a live profile remains beside a deleted one", async () => {
     const userId = "user-live-and-deleted";
@@ -108,7 +108,7 @@ describe("GET /status against LocalStack DynamoDB", () => {
       oneDrive: { connected: true },
       oneDriveStatus: "connected",
     });
-  });
+  }, 30_000);
 
   async function storeConnection(userId: string): Promise<void> {
     await dynamo.send(
@@ -139,8 +139,6 @@ describe("GET /status against LocalStack DynamoDB", () => {
       sourceFolderPath: "notes",
       pollingIntervalMinutes: 5,
       enabled: true,
-      active: true,
-      initialSyncEnabled: true,
       createdAt: "2026-11-15T00:00:00.000Z",
       updatedAt: "2026-11-15T00:00:00.000Z",
       ...overrides,

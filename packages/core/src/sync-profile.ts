@@ -7,8 +7,6 @@ export const syncProfileSchema = z.object({
   sourceFolderPath: z.string().min(1),
   pollingIntervalMinutes: z.number().int().positive().default(5),
   enabled: z.boolean().default(true),
-  active: z.boolean(),
-  initialSyncEnabled: z.boolean().default(true),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
   /**

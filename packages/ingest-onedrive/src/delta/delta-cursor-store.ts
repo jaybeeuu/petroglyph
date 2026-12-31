@@ -22,5 +22,6 @@ export interface DeltaCursorStore {
   read(profileId: string): Promise<DeltaCursor | null>;
   /** Writes only while `guard`'s profile row is still live when a guard is given. */
   write(profileId: string, cursor: DeltaCursor, guard?: LiveProfileGuard): Promise<void>;
-  clear(profileId: string): Promise<void>;
+  /** Clears only while `guard`'s profile row is still live when a guard is given. */
+  clear(profileId: string, guard?: LiveProfileGuard): Promise<void>;
 }

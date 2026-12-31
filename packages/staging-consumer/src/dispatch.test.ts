@@ -5,125 +5,16 @@ import type {
   FileDeletedData,
   FileStagedData,
   LiveProfileGuard,
-  StagedChange,
-  StagedChangeInput,
   StagedChangeLog,
-  StagedIndexStore,
-  StagedObjectStore,
-  StagedRecord,
 } from "@petroglyph/staging-contracts";
 import { createDispatchHandler } from "./dispatch.js";
-
-interface MemIndexStore extends StagedIndexStore {
-  records: StagedRecord[];
-}
-
-/**
- * In-memory index store — unit fixture matching the interface contract.
- * `failOnItemId` lets a test simulate an apply that throws for one message
- * while the rest of the batch succeeds.
- */
-function createMemIndexStore(options: { failOnItemId?: string } = {}): MemIndexStore {
-  const records: StagedRecord[] = [];
-  return {
-    records,
-    upsert(record) {
-      if (record.itemId === options.failOnItemId) {
-        return Promise.reject(new Error("index unavailable"));
-      }
-      const existing = records.findIndex(
-        (r) => r.profileId === record.profileId && r.itemId === record.itemId,
-      );
-      if (existing >= 0) {
-        records.splice(existing, 1, record);
-      } else {
-        records.push(record);
-      }
-      return Promise.resolve();
-    },
-    get(profileId, itemId) {
-      return Promise.resolve(
-        records.find((r) => r.profileId === profileId && r.itemId === itemId) ?? null,
-      );
-    },
-    remove(profileId, itemId) {
-      const index = records.findIndex((r) => r.profileId === profileId && r.itemId === itemId);
-      if (index >= 0) records.splice(index, 1);
-      return Promise.resolve();
-    },
-    listUnderPath(profileId, path) {
-      return Promise.resolve(
-        records.filter(
-          (r) =>
-            r.profileId === profileId &&
-            (r.relativePath === path || r.relativePath.startsWith(`${path}/`)),
-        ),
-      );
-    },
-    listByProfile(profileId: string, listOptions: { limit?: number; cursor?: string } = {}) {
-      const ordered = records
-        .filter((record) => record.profileId === profileId)
-        .sort((left, right) => left.itemId.localeCompare(right.itemId));
-      const after =
-        listOptions.cursor === undefined
-          ? ordered
-          : ordered.filter((record) => record.itemId > (listOptions.cursor ?? ""));
-      const limit = listOptions.limit ?? 1000;
-      const page = after.slice(0, limit);
-      const nextCursor = after.length > page.length ? page[page.length - 1]?.itemId : undefined;
-      return Promise.resolve({
-        records: page,
-        ...(nextCursor === undefined ? {} : { nextCursor }),
-      });
-    },
-    removeUnderPath(profileId, path) {
-      const doomed = records.filter(
-        (r) =>
-          r.profileId === profileId &&
-          (r.relativePath === path || r.relativePath.startsWith(`${path}/`)),
-      );
-      for (const record of doomed) {
-        const index = records.indexOf(record);
-        if (index >= 0) records.splice(index, 1);
-      }
-      return Promise.resolve();
-    },
-  };
-}
-
-/** In-memory change log honouring its contract: one row per change id. */
-function createChangeLog(): StagedChangeLog & { changes: StagedChange[] } {
-  const changes: StagedChange[] = [];
-  return {
-    changes,
-    append(change: StagedChangeInput) {
-      if (changes.some((existing) => existing.changeId === change.changeId)) {
-        return Promise.resolve({ status: "duplicate" as const });
-      }
-      changes.push({ ...change, seq: changes.length + 1 });
-      return Promise.resolve({ status: "appended" as const });
-    },
-    read() {
-      return Promise.resolve(changes);
-    },
-  };
-}
-
-function createObjectStoreSpy(): { objectStore: StagedObjectStore; deletedKeys: string[] } {
-  const deletedKeys: string[] = [];
-  return {
-    deletedKeys,
-    objectStore: {
-      put: () => Promise.resolve({}),
-      get: () => Promise.resolve(null),
-      delete: (key) => {
-        deletedKeys.push(key);
-        return Promise.resolve();
-      },
-      presignGet: () => Promise.resolve(""),
-    },
-  };
-}
+import {
+  createInMemoryChangeLog,
+  createInMemoryIndexStore,
+  createObjectStoreSpy,
+  createSqsRecord,
+  type InMemoryIndexStore,
+} from "./test-support.js";
 
 function createStagedDocument(overrides: Partial<FileStagedData> = {}): CloudEvent<FileStagedData> {
   return {
@@ -173,25 +64,6 @@ function createDeletedDocument(
   };
 }
 
-function createSqsRecord(body: string, messageId: string): SQSRecord {
-  return {
-    messageId,
-    receiptHandle: `receipt-${messageId}`,
-    body,
-    attributes: {
-      ApproximateReceiveCount: "1",
-      SentTimestamp: "1",
-      SenderId: "sender",
-      ApproximateFirstReceiveTimestamp: "1",
-    },
-    messageAttributes: {},
-    md5OfBody: "md5",
-    eventSource: "aws:sqs",
-    eventSourceARN: "arn:aws:sqs:eu-west-2:123456789012:petroglyph-staged-events-production.fifo",
-    awsRegion: "eu-west-2",
-  };
-}
-
 function createLiveProfileGuard(profileId: string): LiveProfileGuard {
   return { tableName: "sync-profiles", userId: "user-1", profileId };
 }
@@ -202,9 +74,9 @@ function createSqsEvent(records: SQSRecord[]): SQSEvent {
 
 describe("createDispatchHandler", () => {
   it("applies each valid staged event once, preserving receipt order and ignoring redelivery", async () => {
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     const { objectStore } = createObjectStoreSpy();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,
@@ -238,7 +110,7 @@ describe("createDispatchHandler", () => {
   });
 
   it("removes the record and deletes the S3 object for a valid deleted event", async () => {
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     store.records.push({
       profileId: "p1",
       subscriptionId: "p1",
@@ -252,7 +124,7 @@ describe("createDispatchHandler", () => {
       createdAt: "2026-09-01T00:00:00.000Z",
     });
     const { objectStore, deletedKeys } = createObjectStoreSpy();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,
@@ -271,10 +143,10 @@ describe("createDispatchHandler", () => {
   });
 
   it("fails only the message whose apply throws, applying the rest of the batch", async () => {
-    const store = createMemIndexStore({ failOnItemId: "poison" });
+    const store = createInMemoryIndexStore({ failOnItemId: "poison" });
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,
@@ -303,14 +175,16 @@ describe("createDispatchHandler", () => {
 
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "message-2" }]);
     expect(store.records.map((r) => r.itemId)).toEqual(["item-1", "item-2"]);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("message-2"));
+    expect(log).toHaveBeenCalledWith(
+      "[dispatch] failed to apply messageId=message-2 (petroglyph.file.staged profileId=p1 itemId=poison changeType=created): Error",
+    );
   });
 
   it("fails a malformed message without applying it and continues the batch", async () => {
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,
@@ -333,18 +207,18 @@ describe("createDispatchHandler", () => {
     ]);
     expect(store.records.map((r) => r.itemId)).toEqual(["item-1"]);
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("malformed staged_events message messageId=message-1"),
+      "[dispatch] malformed staged_events message messageId=message-1: SyntaxError",
     );
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("malformed staged_events message messageId=message-2"),
+      "[dispatch] malformed staged_events message messageId=message-2: does not match a registered file event",
     );
   });
 
   it("fails the message when the profile lookup finds no indexed row yet, so SQS retries instead of dropping the event", async () => {
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,
@@ -361,14 +235,14 @@ describe("createDispatchHandler", () => {
     expect(store.records).toEqual([]);
     expect(changeLog.changes).toEqual([]);
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("failed to apply messageId=message-1"),
+      "[dispatch] failed to apply messageId=message-1 (petroglyph.file.staged profileId=p1 itemId=item-1 changeType=created): Error",
     );
   });
 
   it("does not write a staged row when the profile is deleted", async () => {
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     const { objectStore } = createObjectStoreSpy();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,
@@ -386,7 +260,7 @@ describe("createDispatchHandler", () => {
   });
 
   it("logs the identity of every applied event", async () => {
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     store.records.push({
       profileId: "p1",
       subscriptionId: "p1",
@@ -401,7 +275,7 @@ describe("createDispatchHandler", () => {
     });
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,
@@ -427,19 +301,19 @@ describe("createDispatchHandler", () => {
     );
 
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("profileId=p1 itemId=item-1 changeType=created"),
+      "[dispatch] applied petroglyph.file.staged profileId=p1 itemId=item-1 changeType=created",
     );
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("profileId=p1 itemId=item-2 changeType=deleted"),
+      "[dispatch] applied petroglyph.file.deleted profileId=p1 itemId=item-2 changeType=deleted",
     );
   });
 
   it("skips a staged event whose profile is deleted between the liveness check and the write", async () => {
     let live = true;
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const baseLog = createChangeLog();
+    const baseLog = createInMemoryChangeLog();
     const changeLog: StagedChangeLog = {
       append(change, guard) {
         if (guard !== undefined && !live) {
@@ -451,7 +325,7 @@ describe("createDispatchHandler", () => {
         return baseLog.read(options);
       },
     };
-    const guardedIndex: MemIndexStore = {
+    const guardedIndex: InMemoryIndexStore = {
       ...store,
       upsert(record, guard) {
         if (guard !== undefined && !live) {
@@ -480,13 +354,13 @@ describe("createDispatchHandler", () => {
     expect(store.records).toEqual([]);
     expect(baseLog.changes).toEqual([]);
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("skipped petroglyph.file.staged profileId=p1 itemId=item-1"),
+      "[dispatch] skipped petroglyph.file.staged profileId=p1 itemId=item-1: profile is deleted",
     );
   });
 
   it("skips a deleted event whose profile is deleted between the liveness check and the write", async () => {
     let live = true;
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     store.records.push({
       profileId: "p1",
       subscriptionId: "p1",
@@ -501,7 +375,7 @@ describe("createDispatchHandler", () => {
     });
     const { objectStore } = createObjectStoreSpy();
     const log = vi.fn();
-    const baseLog = createChangeLog();
+    const baseLog = createInMemoryChangeLog();
     const changeLog: StagedChangeLog = {
       append(change, guard) {
         if (guard !== undefined && !live) {
@@ -532,12 +406,12 @@ describe("createDispatchHandler", () => {
     expect(response.batchItemFailures).toEqual([]);
     expect(baseLog.changes).toEqual([]);
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("skipped petroglyph.file.deleted profileId=p1 itemId=item-1"),
+      "[dispatch] skipped petroglyph.file.deleted profileId=p1 itemId=item-1: profile is deleted",
     );
   });
 
   it("does not apply a deleted event when the profile is already deleted", async () => {
-    const store = createMemIndexStore();
+    const store = createInMemoryIndexStore();
     store.records.push({
       profileId: "p1",
       subscriptionId: "p1",
@@ -551,7 +425,7 @@ describe("createDispatchHandler", () => {
       createdAt: "2026-09-01T00:00:00.000Z",
     });
     const { objectStore, deletedKeys } = createObjectStoreSpy();
-    const changeLog = createChangeLog();
+    const changeLog = createInMemoryChangeLog();
     const handler = createDispatchHandler({
       index: store,
       objectStore,

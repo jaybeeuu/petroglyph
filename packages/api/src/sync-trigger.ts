@@ -38,11 +38,11 @@ function error(code: string, message: string): { error: { code: string; message:
  * never resolves an access token and never calls Graph — it reads the named
  * profile and the connection state, then hands the bell to the queue.
  *
- * The profile is named in the path, never resolved from a server-side active
- * flag: an unknown profile answers `404`, a soft-deleted one answers `410`
- * from the moment `deletedAt` is written, and a disabled or inactive profile
- * answers `409`, so no deleted or unwalkable profile can still be walked and
- * no bell can fall back to another profile on the connection.
+ * The profile is named in the path: an unknown profile answers `404`, a
+ * soft-deleted one answers `410` from the moment `deletedAt` is written, and a
+ * disabled profile answers `409`, so no deleted or unwalkable profile can
+ * still be walked and no bell can fall back to another profile on the
+ * connection.
  */
 export function createSyncTriggerEndpoint(
   deps: SyncTriggerDeps,
@@ -59,12 +59,9 @@ export function createSyncTriggerEndpoint(
         410,
       );
     }
-    if (!profile.enabled || !profile.active) {
+    if (!profile.enabled) {
       return c.json(
-        error(
-          "profile_inactive",
-          "This profile is disabled or inactive. Enable and activate it before syncing.",
-        ),
+        error("profile_inactive", "This profile is disabled. Enable it before syncing."),
         409,
       );
     }

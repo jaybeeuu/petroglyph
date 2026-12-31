@@ -61,29 +61,25 @@ resource "aws_iam_role_policy" "petroglyph_api_policy" {
           aws_dynamodb_table.sync_profiles.arn,
           aws_dynamodb_table.file_records.arn,
           aws_dynamodb_table.delta_tokens.arn,
-          aws_dynamodb_table.sync_jobs.arn,
         ]
       },
       {
-        Sid    = "S3Read"
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject",
-          "s3:ListBucket",
-        ]
-        Resource = [
-          local.staged_bucket_arn,
-          "${local.staged_bucket_arn}/*",
-        ]
+        Sid      = "DynamoDBBatchWriteFileRecords"
+        Effect   = "Allow"
+        Action   = ["dynamodb:BatchWriteItem"]
+        Resource = aws_dynamodb_table.file_records.arn
       },
       {
-        Sid    = "SQSSendMessages"
-        Effect = "Allow"
-        Action = "sqs:SendMessage"
-        Resource = [
-          aws_sqs_queue.ingest.arn,
-          aws_sqs_queue.delta_trigger.arn,
-        ]
+        Sid      = "DynamoDBScanRefreshTokens"
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan"]
+        Resource = aws_dynamodb_table.refresh_tokens.arn
+      },
+      {
+        Sid      = "SQSSendDeltaTrigger"
+        Effect   = "Allow"
+        Action   = "sqs:SendMessage"
+        Resource = aws_sqs_queue.delta_trigger.arn
       },
       {
         Sid    = "SSMGetParameter"
@@ -226,147 +222,6 @@ resource "aws_iam_role_policy" "petroglyph_processor_policy" {
           "logs:PutLogEvents",
         ]
         Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-processor-${terraform.workspace}:*"
-      },
-    ]
-  })
-}
-
-# ---------------------------------------------------------------------------
-# Sync-outbox relay role
-# ---------------------------------------------------------------------------
-
-resource "aws_iam_role" "petroglyph_sync_relay_role" {
-  name               = "petroglyph-sync-relay-${terraform.workspace}"
-  assume_role_policy = local.lambda_assume_role_policy
-
-  tags = {
-    environment = terraform.workspace
-  }
-}
-
-resource "aws_iam_role_policy" "petroglyph_sync_relay_policy" {
-  name = "petroglyph-sync-relay-policy"
-  role = aws_iam_role.petroglyph_sync_relay_role.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid    = "DynamoDBReadStream"
-        Effect = "Allow"
-        Action = [
-          "dynamodb:DescribeStream",
-          "dynamodb:GetRecords",
-          "dynamodb:GetShardIterator",
-          "dynamodb:ListStreams",
-        ]
-        Resource = [
-          aws_dynamodb_table.sync_jobs.arn,
-          "${aws_dynamodb_table.sync_jobs.arn}/stream/*",
-        ]
-      },
-      {
-        # The relay re-creates queued jobs removed by TTL (retry-on-removal).
-        Sid    = "DynamoDBRecreateSyncJobs"
-        Effect = "Allow"
-        Action = "dynamodb:PutItem"
-        Resource = [
-          aws_dynamodb_table.sync_jobs.arn,
-        ]
-      },
-      {
-        Sid      = "SQSSendMessage"
-        Effect   = "Allow"
-        Action   = "sqs:SendMessage"
-        Resource = aws_sqs_queue.sync_jobs.arn
-      },
-      {
-        Sid    = "CloudWatchLogsWrite"
-        Effect = "Allow"
-        Action = [
-          "logs:CreateLogStream",
-          "logs:PutLogEvents",
-        ]
-        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-sync-relay-${terraform.workspace}:*"
-      },
-    ]
-  })
-}
-
-# ---------------------------------------------------------------------------
-# Sync-worker role
-# ---------------------------------------------------------------------------
-
-resource "aws_iam_role" "petroglyph_sync_worker_role" {
-  name               = "petroglyph-sync-worker-${terraform.workspace}"
-  assume_role_policy = local.lambda_assume_role_policy
-
-  tags = {
-    environment = terraform.workspace
-  }
-}
-
-resource "aws_iam_role_policy" "petroglyph_sync_worker_policy" {
-  name = "petroglyph-sync-worker-policy"
-  role = aws_iam_role.petroglyph_sync_worker_role.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid    = "DynamoDBReadWrite"
-        Effect = "Allow"
-        Action = [
-          "dynamodb:GetItem",
-          "dynamodb:PutItem",
-          "dynamodb:UpdateItem",
-          "dynamodb:Query",
-        ]
-        Resource = [
-          local.file_records_table_arn,
-          aws_dynamodb_table.delta_tokens.arn,
-          aws_dynamodb_table.sync_jobs.arn,
-        ]
-      },
-      {
-        Sid    = "DynamoDBTokenVaultReadWrite"
-        Effect = "Allow"
-        Action = [
-          "dynamodb:GetItem",
-          "dynamodb:UpdateItem",
-        ]
-        Resource = aws_dynamodb_table.token_vaults.arn
-      },
-      {
-        Sid    = "SQSReadSyncJobsQueue"
-        Effect = "Allow"
-        Action = [
-          "sqs:DeleteMessage",
-          "sqs:GetQueueAttributes",
-          "sqs:ReceiveMessage",
-        ]
-        Resource = aws_sqs_queue.sync_jobs.arn
-      },
-      {
-        Sid      = "SQSSendIngestMessage"
-        Effect   = "Allow"
-        Action   = "sqs:SendMessage"
-        Resource = aws_sqs_queue.ingest.arn
-      },
-      {
-        Sid      = "SSMReadOnedriveClientSecret"
-        Effect   = "Allow"
-        Action   = "ssm:GetParameter"
-        Resource = "${local.ssm_parameter_arn_prefix}/onedrive/client-secret"
-      },
-      {
-        Sid    = "CloudWatchLogsWrite"
-        Effect = "Allow"
-        Action = [
-          "logs:CreateLogStream",
-          "logs:PutLogEvents",
-        ]
-        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-sync-worker-${terraform.workspace}:*"
       },
     ]
   })
@@ -521,10 +376,10 @@ resource "aws_iam_role_policy" "petroglyph_staging_dispatch_policy" {
 }
 
 # ---------------------------------------------------------------------------
-# Profile purge role: sync_profiles stream read → staged rows, change log,
-# delta cursor and event log cleanup → staged object delete under the staging
-# prefix, then purgedAt. The profile domain keeps the row (soft delete); this
-# role deletes only storage the staging domain owns.
+# Profile purge roles: the stream handler enqueues one purge message per
+# deletion transition; the worker consumes the queue, deletes staged storage
+# in batches under the staging prefix, and writes purgedAt. Least privilege is
+# split across the two roles.
 # ---------------------------------------------------------------------------
 
 resource "aws_iam_role" "petroglyph_profile_purge_role" {
@@ -544,6 +399,8 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
     Version = "2012-10-17"
     Statement = [
       {
+        # ListStreams is omitted: the action supports no resource types, so IAM
+        # grants it only with Resource "*". See docs/profile/deleted.md#access.
         Sid    = "DynamoDBReadProfilesStream"
         Effect = "Allow"
         Action = [
@@ -554,53 +411,10 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
         Resource = "${aws_dynamodb_table.sync_profiles.arn}/stream/*"
       },
       {
-        Sid    = "DynamoDBDeleteStagedRecords"
-        Effect = "Allow"
-        Action = [
-          "dynamodb:Query",
-          "dynamodb:DeleteItem",
-        ]
-        Resource = aws_dynamodb_table.staged_records.arn
-      },
-      {
-        Sid      = "DynamoDBDeleteStagedChanges"
-        Effect   = "Allow"
-        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
-        Resource = aws_dynamodb_table.staged_changes.arn
-      },
-      {
-        Sid      = "DynamoDBDeleteDeltaCursor"
-        Effect   = "Allow"
-        Action   = ["dynamodb:DeleteItem"]
-        Resource = aws_dynamodb_table.delta_tokens.arn
-      },
-      {
-        Sid      = "DynamoDBDeleteEventLog"
-        Effect   = "Allow"
-        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
-        Resource = aws_dynamodb_table.event_log.arn
-      },
-      {
-        Sid      = "DynamoDBWriteProfilePurgedAt"
-        Effect   = "Allow"
-        Action   = ["dynamodb:UpdateItem", "dynamodb:GetItem"]
-        Resource = aws_dynamodb_table.sync_profiles.arn
-      },
-      {
-        # The layout root, not the layout version: the version segment lives
-        # inside staging/, so a layout bump (v1 -> v2) does not widen or break
-        # this grant. DeleteObject is what the purge calls; the purge never
-        # lists the bucket, so there is no ListBucket grant.
-        Sid      = "S3DeleteStagedObjects"
-        Effect   = "Allow"
-        Action   = "s3:DeleteObject"
-        Resource = "${local.staged_bucket_arn}/staging/*"
-      },
-      {
-        Sid      = "SQSDeadLetterSend"
+        Sid      = "SQSSendProfilePurge"
         Effect   = "Allow"
         Action   = ["sqs:SendMessage"]
-        Resource = aws_sqs_queue.profile_purge_dlq.arn
+        Resource = aws_sqs_queue.profile_purge.arn
       },
       {
         Sid    = "CloudWatchLogsWrite"
@@ -610,6 +424,103 @@ resource "aws_iam_role_policy" "petroglyph_profile_purge_policy" {
           "logs:PutLogEvents",
         ]
         Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-profile-purge-${terraform.workspace}:*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role" "petroglyph_profile_purge_worker_role" {
+  name               = "petroglyph-profile-purge-worker-${terraform.workspace}"
+  assume_role_policy = local.lambda_assume_role_policy
+
+  tags = {
+    environment = terraform.workspace
+  }
+}
+
+resource "aws_iam_role_policy" "petroglyph_profile_purge_worker_policy" {
+  name = "petroglyph-profile-purge-worker-policy"
+  role = aws_iam_role.petroglyph_profile_purge_worker_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "SQSReadProfilePurgeQueue"
+        Effect = "Allow"
+        Action = [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes",
+        ]
+        Resource = aws_sqs_queue.profile_purge.arn
+      },
+      {
+        Sid      = "SQSSendProfilePurgeContinuation"
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.profile_purge.arn
+      },
+      {
+        Sid    = "DynamoDBDeleteStagedRecords"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:BatchWriteItem",
+        ]
+        Resource = aws_dynamodb_table.staged_records.arn
+      },
+      {
+        Sid    = "DynamoDBDeleteStagedChanges"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:BatchWriteItem",
+        ]
+        Resource = aws_dynamodb_table.staged_changes.arn
+      },
+      {
+        Sid      = "DynamoDBDeleteDeltaCursor"
+        Effect   = "Allow"
+        Action   = ["dynamodb:BatchWriteItem"]
+        Resource = aws_dynamodb_table.delta_tokens.arn
+      },
+      {
+        Sid    = "DynamoDBDeleteEventLog"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:BatchWriteItem",
+        ]
+        Resource = aws_dynamodb_table.event_log.arn
+      },
+      {
+        Sid    = "DynamoDBWriteProfilePurgedAt"
+        Effect = "Allow"
+        Action = [
+          "dynamodb:UpdateItem",
+          "dynamodb:GetItem",
+        ]
+        Resource = aws_dynamodb_table.sync_profiles.arn
+      },
+      {
+        # The layout root, not the layout version: the version segment lives
+        # inside staging/, so a layout bump (v1 -> v2) does not widen or break
+        # this grant. The worker calls the batched DeleteObjects API, whose IAM
+        # action is s3:DeleteObject per object; it never lists the bucket.
+        Sid      = "S3DeleteStagedObjects"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject"]
+        Resource = "${local.staged_bucket_arn}/staging/*"
+      },
+      {
+        Sid    = "CloudWatchLogsWrite"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+        ]
+        Resource = "${local.lambda_log_group_arn_prefix}/petroglyph-profile-purge-worker-${terraform.workspace}:*"
       },
     ]
   })
@@ -848,16 +759,10 @@ resource "aws_iam_role_policy" "petroglyph_staging_delivery_policy" {
         ]
       },
       {
-        Sid    = "S3PresignStagedObjects"
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject",
-          "s3:ListBucket",
-        ]
-        Resource = [
-          local.staged_bucket_arn,
-          "${local.staged_bucket_arn}/*",
-        ]
+        Sid      = "S3PresignStagedObjects"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "${local.staged_bucket_arn}/staging/*"
       },
       {
         Sid      = "SSMReadJwtPublicKey"

@@ -6,7 +6,7 @@ import { DynamoDBEventLogWriter, type EventLogWriter } from "./event-log.js";
 import type { CloudEvent } from "./cloud-event.js";
 
 describe("event log writer against LocalStack DDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let writer: EventLogWriter;
   let docClient: DynamoDBDocumentClient;
   const tableName = "event-log-int";
@@ -63,7 +63,7 @@ describe("event log writer against LocalStack DDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("put-if-absent really gates a duplicate source+id at write time", async () => {

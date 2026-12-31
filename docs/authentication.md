@@ -232,14 +232,14 @@ sequenceDiagram
 7. Plugin sends `{ code, state }` to `POST /onedrive/connect` on the cloud API (JWT-protected, so the user must be authenticated).
 8. Cloud API validates the state token against DynamoDB (`type='onedrive_state'`, TTL check) → 401 if invalid or expired. The state record is deleted immediately after lookup (one-time-use), and the PKCE `verifier` is read from it.
 9. Cloud API completes the PKCE token exchange with Microsoft using the code, retrieved verifier, and client secret (loaded from SSM), receiving an **access token** (TTL ~1 hour) and a **refresh token** (TTL up to 90 days with `offline_access`). Returns 502 if the exchange fails.
-10. `access_token`, `refresh_token`, and `expirySeconds` are written to **one** store: the connection-keyed `token_vaults` record (`userId` + `provider=onedrive`). Every reader resolves the grant from that record — the adapter, the sync-worker, the processor and the API's lifecycle path — so a rotation is visible to all of them. No OneDrive token is written to the legacy `refresh_tokens` table, which survives only for the GitHub credential and the one-time OAuth state records; `/onedrive/connect` deletes any legacy OneDrive row left there by an earlier release.
+10. `access_token`, `refresh_token`, and `expirySeconds` are written to **one** store: the connection-keyed `token_vaults` record (`userId` + `provider=onedrive`). Every reader resolves the grant from that record — the adapter, the processor and the API's lifecycle path — so a rotation is visible to all of them. No OneDrive token is written to the legacy `refresh_tokens` table, which survives only for the GitHub credential and the one-time OAuth state records; `/onedrive/connect` deletes any legacy OneDrive row left there by an earlier release.
 11. Connect registers **no** Microsoft Graph change notification subscription. A subscription belongs to one profile root and is created and deleted with that profile; registration is owned by `petroglyph-y5bm.3` (webhook receiver) and `petroglyph-n20i.3` (subscribe action), not the connect step. `GRAPH_NOTIFICATION_URL` and `GRAPH_LIFECYCLE_URL` stay configured for that registration.
 12. Cloud API marks the connection **connected** on the user record, and connect writes **no sync profile row at all** — not even a flag on an existing one. Choosing which OneDrive folder maps to which vault path is the user's own profile action, so a fresh connect leaves the profile list empty and `/status` reports `connected_no_profile`. Connection state lives on the connection (the `token_vaults` row and the `users` row); a profile never carries it.
 13. Returns `{ status: 'connected' }` to the plugin.
 
 ### Token Lifecycle
 
-Access tokens expire approximately every hour. Readers refresh **lazily** through the shared resolver in `@petroglyph/core` (`token-resolver`) over the connection vault: the adapter, the sync-worker, the processor and the API's lifecycle path each resolve the grant for `(userId, provider=onedrive)` when they need it. A token that has reached its expiry (`now >= expirySeconds`) is exchanged with Microsoft and the rotated pair is written back to the vault row before the caller uses it; there is no early-refresh threshold. A `/onedrive/*` request itself no longer reads or refreshes a token.
+Access tokens expire approximately every hour. Readers refresh **lazily** through the shared resolver in `@petroglyph/core` (`token-resolver`) over the connection vault: the adapter, the processor and the API's lifecycle path each resolve the grant for `(userId, provider=onedrive)` when they need it. A token that has reached its expiry (`now >= expirySeconds`) is exchanged with Microsoft and the rotated pair is written back to the vault row before the caller uses it; there is no early-refresh threshold. A `/onedrive/*` request itself no longer reads or refreshes a token.
 
 ```mermaid
 flowchart TD
@@ -255,7 +255,7 @@ flowchart TD
 
 ### Token Vault (connection-keyed)
 
-The **connection-keyed vault** is the only store any reader or writer uses for a OneDrive grant from this release: the credentialed unit is the user×provider grant, shared by every sync profile on a connection, so records are keyed `(userId, provider)` in the `token_vaults` table (schema in §4). Legacy OneDrive rows in `refresh_tokens` written before this release may still exist until cleanup (`petroglyph-l1fq`), but no code reads or writes them. `DynamoDBTokenStore` in `@petroglyph/core` is the only class that writes the vault row, and the adapter, the sync-worker, the processor and the API's lifecycle path all resolve through it. `POST /onedrive/connect` is the single blind writer, because it bootstraps the row after consent; every later write is a compare-and-set rotation.
+The **connection-keyed vault** is the only store any reader or writer uses for a OneDrive grant from this release: the credentialed unit is the user×provider grant, shared by every sync profile on a connection, so records are keyed `(userId, provider)` in the `token_vaults` table (schema in §4). Legacy OneDrive rows in `refresh_tokens` written before this release may still exist until cleanup (`petroglyph-l1fq`), but no code reads or writes them. `DynamoDBTokenStore` in `@petroglyph/core` is the only class that writes the vault row, and the adapter, the processor and the API's lifecycle path all resolve through it. `POST /onedrive/connect` is the single blind writer, because it bootstraps the row after consent; every later write is a compare-and-set rotation.
 
 A single writer is a correctness constraint: Microsoft invalidates a refresh token whenever it rotates the pair, so a second copy of the grant is dead as soon as the other copy rotates. Its next use returns `invalid_grant`, which the resolver persists as a sticky `reconnectRequired` and forces a manual reconnect. Key lifecycle rules (see `@petroglyph/core` `token-resolver`):
 
@@ -327,9 +327,7 @@ interface SyncProfile {
   name: string; // e.g. "Work Notes"
   sourceFolderPath: string; // e.g. "OnyxBoox/Work", canonical form
   pollingIntervalMinutes: number; // default 5
-  enabled: boolean; // participates in the delivery feed
-  active: boolean; // walked by the legacy catch-up sweep
-  initialSyncEnabled: boolean;
+  enabled: boolean; // walked by the adapter and served by the delivery feed
   createdAt: string; // ISO 8601
   updatedAt: string;
   deletedAt?: string; // ISO 8601; set by DELETE, read only
@@ -353,15 +351,15 @@ Profiles can be created, edited, and deleted from the plugin's Obsidian settings
 
 A connected user with no profile is a normal state, because connect establishes the connection only. The settings panel and a manual sync both show `No profiles yet - create one to start syncing`, and the plugin syncs nothing until the user creates a profile.
 
-On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is called. This ordering is deliberate: `loadProfiles()` uses the locally-stored ID as a fallback when the API returns no `active: true` profile, so clearing it first ensures the deleted profile is not silently re-applied by the fallback path.
+On deletion, `activeProfileId` is cleared locally _before_ `loadProfiles()` is called. `loadProfiles()` then keeps a local selection while its profile is listed, selects the first listed profile when the selection is absent or gone, and keeps the local value when the list is empty so a just-created profile is not lost before the next read.
 
 ### Device Behaviour
 
-- Each plugin instance selects **one active profile** from the user's profile list (Phase 1).
-- The active profile ID is persisted in plugin-local settings but the API is the authoritative source. On every `loadProfiles()` call, if any profile carries `active: true` from the server, that value overwrites the locally-stored ID. The local value is used only as a fallback when the API returns no active profile.
-- Profile _definitions_ (source and settings) are always read from the cloud API, ensuring changes propagate across devices without manual reconfiguration. The destination is the exception: it stays on the device that set it, so two devices can write into different vault folders.
+- Each plugin instance selects **one profile** from the user's profile list in its own vault data (`activeProfileId`). Selection is local to the device; no server-side field records or overrides it.
+- Creating the first profile selects it locally; a later create keeps the existing selection. Deleting the selected profile clears it and `loadProfiles()` selects a remaining listed profile.
+- Profile _definitions_ (source and settings) are always read from the cloud API, ensuring changes propagate across devices without manual reconfiguration. The destination and profile selection are the exceptions: they stay on the device, so two devices can write into different vault folders.
 - `loadProfiles()` also cleans up any locally-stored `feedCursors` and `feedEtags` whose profile IDs no longer appear in the API response — a profile that has been deleted server-side will have its feed cursor and recorded file versions removed locally on the next load. Destinations do not take part in this cleanup; see [Destination](#destination).
-- Future phases may allow multiple active profiles per vault.
+- Future phases may allow multiple selected profiles per vault.
 
 ---
 
@@ -409,16 +407,16 @@ The connection-keyed token vault, and the only store any reader or writer uses f
 
 The adapter's per-profile Graph delta cursor: one row per profile, holding the terminal delta link of that profile's last finished walk. The connection-keyed `delta_states` table is retired — its `(userId, provider)` key could not keep two profiles on one connection apart.
 
-| Attribute    | Type        | Description                                                                                       |
-| ------------ | ----------- | ------------------------------------------------------------------------------------------------- |
-| `profileId`  | String (PK) | The profile the walk reads for                                                                    |
-| `deltaLink`  | String?     | The terminal `@odata.deltaLink` the profile's last finished walk ended on; absent on a legacy row |
-| `deltaToken` | String?     | The legacy sync worker's token; not a cursor                                                      |
-| `updatedAt`  | String      | ISO 8601                                                                                          |
+| Attribute    | Type        | Description                                                                                                                       |
+| ------------ | ----------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `profileId`  | String (PK) | The profile the walk reads for                                                                                                    |
+| `deltaLink`  | String?     | The terminal `@odata.deltaLink` the profile's last finished walk ended on; absent on a row left by the retired legacy sync worker |
+| `deltaToken` | String?     | Present only on a row left by the retired legacy sync worker; ignored and never written                                           |
+| `updatedAt`  | String?     | ISO 8601; written by the adapter                                                                                                  |
 
-**Two writers share this row, and neither may replace it.** The adapter writes `deltaLink` and `updatedAt`; the legacy sync worker writes `deltaToken` and `updatedAt`, until it retires. The write domains are disjoint: the adapter owns `deltaLink` and the legacy worker owns `deltaToken`; `updatedAt` is shared and moved by either writer. Each write sets only its own cursor attribute, because a whole-item put from either side replaces the row and drops the other's cursor — a `/sync/run` that put the item would erase the adapter's `deltaLink`, and the next walk would re-enumerate the whole drive. That constraint is not cosmetic: it is what lets the two sync paths share one row while the legacy worker is still live. A conditional commit on this row must compare the exact `deltaLink` it read, never `updatedAt`, because a legacy `/sync/run` write moves `updatedAt` without touching the cursor (`petroglyph-n20i.10` owns the conditional commit).
+**The adapter is the single writer of this row.** It owns `deltaLink` and `updatedAt`, and its write sets only those attributes. A row left by the retired legacy sync worker may still carry a `deltaToken` attribute; it is not a cursor and no code writes it. `POST /profiles/:id/sync/reset` checks that the caller owns the named profile (`404` when unknown or not owned, `410` when soft-deleted) and deletes only that profile's `delta_tokens` row and legacy `file_records`; resetting a disabled profile is allowed, and the response carries no body or reset token. The profile purge deletes the row with the profile's other stored content. A conditional commit on this row must compare the exact `deltaLink` it read, never `updatedAt` (`petroglyph-n20i.10` owns the conditional commit).
 
-The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A `410` reset clears only the adapter's `deltaLink`, leaving the legacy `deltaToken` in place. A stored cursor always names a finished walk: the adapter writes only the terminal `@odata.deltaLink`, after every page has been handed to the event log, and a deferred walk leaves the cursor row untouched. The continuation bell carries the walk's resume `@odata.nextLink` for the one profile it names, so the row never holds a transient pagination position. If a continuation message is lost, the next nudge restarts from the last terminal cursor and re-walks pages already landed; the event log dedupes the repeats, so nothing is lost.
+The store reads a row with no `deltaLink` as no cursor: a legacy row holds a token the adapter cannot resume from, so the walk re-enumerates and overwrites that row with a real `deltaLink`. A `deltaLink` that is present but malformed fails validation instead, because that is a corrupted cursor rather than a legacy one. A `410` reset clears only the adapter's `deltaLink` and leaves any legacy `deltaToken` attribute in place. A stored cursor always names a finished walk: the adapter writes only the terminal `@odata.deltaLink`, after every page has been handed to the event log, and a deferred walk leaves the cursor row untouched. The continuation bell carries the walk's resume `@odata.nextLink` for the one profile it names, so the row never holds a transient pagination position. If a continuation message is lost, the next nudge restarts from the last terminal cursor and re-walks pages already landed; the event log dedupes the repeats, so nothing is lost.
 
 ### `sync_profiles`
 
@@ -429,8 +427,7 @@ The store reads a row with no `deltaLink` as no cursor: a legacy row holds a tok
 | `name`                   | String      | Human-readable profile name                                                                       |
 | `sourceFolderPath`       | String      | OneDrive folder path to watch, in canonical form — see [glossary](glossary.md#terms)              |
 | `pollingIntervalMinutes` | Number      | How often to poll for changes (default: `5`)                                                      |
-| `enabled`                | Boolean     | Whether the profile participates in sync runs (default: `true`)                                   |
-| `active`                 | Boolean     | Legacy server-side selection flag — see [Profile selection](glossary.md#profile-selection)        |
+| `enabled`                | Boolean     | Whether the profile participates in sync runs and the delivery feed (default: `true`)             |
 | `createdAt`              | String      | ISO 8601                                                                                          |
 | `updatedAt`              | String      | ISO 8601                                                                                          |
 | `deletedAt`              | String?     | ISO 8601; set by soft delete, never cleared                                                       |

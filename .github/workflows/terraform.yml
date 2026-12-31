@@ -95,7 +95,10 @@ jobs:
             terraform fmt -write=false -diff -recursive || true
           fi
 
-          mapfile -t changed < <(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- '*.tf' 2>/dev/null || true)
+          # Deleted `.tf` files have no path left to check, and `terraform fmt`
+          # exits 2 when asked to format one. Filter them out so a deletion does
+          # not fail this step.
+          mapfile -t changed < <(git diff --name-only --diff-filter=ACMR "origin/${{ github.base_ref }}...HEAD" -- '*.tf' 2>/dev/null || true)
           if [ "${#changed[@]}" -gt 0 ]; then
             terraform fmt -check "${changed[@]}"
           fi
@@ -155,10 +158,6 @@ jobs:
             -var="api_zip_s3_key=plan-placeholder/lambda.zip" \
             -var="ingest_onedrive_zip_s3_bucket=${LAMBDA_ARTIFACT_BUCKET}" \
             -var="ingest_onedrive_zip_s3_key=plan-placeholder/ingest-onedrive.zip" \
-            -var="sync_worker_zip_s3_bucket=${LAMBDA_ARTIFACT_BUCKET}" \
-            -var="sync_worker_zip_s3_key=plan-placeholder/sync-worker.zip" \
-            -var="sync_relay_zip_s3_bucket=${LAMBDA_ARTIFACT_BUCKET}" \
-            -var="sync_relay_zip_s3_key=plan-placeholder/sync-relay.zip" \
             -var="processor_zip_s3_bucket=${LAMBDA_ARTIFACT_BUCKET}" \
             -var="processor_zip_s3_key=plan-placeholder/processor.zip" \
             -var="forwarder_zip_s3_bucket=${LAMBDA_ARTIFACT_BUCKET}" \

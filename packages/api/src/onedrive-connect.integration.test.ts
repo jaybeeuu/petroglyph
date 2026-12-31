@@ -35,7 +35,7 @@ interface MicrosoftTokenBody {
 }
 
 describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let dynamo: DynamoDBClient;
   let vault: DynamoDBDocumentClient;
   let privateKey: CryptoKey;
@@ -84,7 +84,7 @@ describe("POST /onedrive/connect against LocalStack DynamoDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
     resetKeyCache();
   }, 30_000);

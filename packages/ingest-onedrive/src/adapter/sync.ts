@@ -1,7 +1,8 @@
 import { consoleLogger, type Logger } from "@petroglyph/core";
 import type { EventLogWriter } from "@petroglyph/events";
-import type { LiveProfileGuard, StagedObjectStore } from "@petroglyph/staging-contracts";
+import type { StagedObjectStore } from "@petroglyph/staging-contracts";
 import type { DeltaCursorStore } from "../delta/delta-cursor-store.js";
+import { isLiveProfile, type ProfileLivenessCheck } from "../liveness.js";
 import {
   type DeltaWalkProfile,
   type FileChangeEvent,
@@ -50,7 +51,7 @@ export interface RunDeltaSyncOptions {
   connection: { userId: string; provider: string };
   profiles: DeltaWalkProfile[];
   /** Strong read of the profile row, checked before landing each file. */
-  isProfileLive?: (guard: LiveProfileGuard) => Promise<boolean>;
+  isProfileLive?: ProfileLivenessCheck;
   /** First-call (no token) full-enumeration URL, and the reset URL after a 410. */
   initialUrl: string;
   /**
@@ -110,14 +111,35 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   let deleted = 0;
   let skipped = 0;
   let pagesCompleted = 0;
+  let scheduledContinuations = 0;
 
   const [profile, ...remainingProfiles] = options.profiles;
+
+  const completedResult = (pagesRemaining: number | null): DeltaSyncResult => ({
+    outcome: "completed",
+    landed,
+    deleted,
+    skipped,
+    pagesCompleted,
+    pagesRemaining,
+  });
+
+  const reportCancelled = (profileId: string): DeltaSyncResult => {
+    log.info(`[adapter] delta walk stopped for deleted profile ${profileId}`);
+    return completedResult(scheduledContinuations > 0 ? null : 0);
+  };
 
   // Hand the remaining profiles on before walking: if this walk fails or runs
   // long, the others are already queued and are not stranded behind it. Each
   // continuation names one profile, so its invocation walks only that profile.
+  // A profile deleted since the bell listing was read is not scheduled at all.
   for (const remaining of remainingProfiles) {
+    if (!(await isLiveProfile(remaining.guard, options.isProfileLive))) {
+      log.info(`[adapter] skipped continuation for deleted profile ${remaining.profileId}`);
+      continue;
+    }
     await options.requestContinuation({ connection, profileId: remaining.profileId });
+    scheduledContinuations += 1;
   }
 
   if (profile === undefined) {
@@ -138,6 +160,7 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
     initialUrl: options.initialUrl,
     ...(options.resumeLink === undefined ? {} : { resumeLink: options.resumeLink }),
     ...(options.pageBudget === undefined ? {} : { pageBudget: options.pageBudget }),
+    ...(options.isProfileLive === undefined ? {} : { isProfileLive: options.isProfileLive }),
     // Land each page as the walk hands it over: the walk holds nothing between
     // pages, so peak memory is one page's changes and one item's content, not
     // the whole drive (petroglyph-63vq). A throw here (S3, DynamoDB) rejects
@@ -168,6 +191,13 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   });
   pagesCompleted += walk.pagesCompleted;
 
+  if (walk.outcome === "cancelled") {
+    // The profile was deleted mid-walk. This is a clean stop, not a failure:
+    // the page already handled was guarded, and no further page or continuation
+    // is scheduled, so SQS must not redeliver the bell.
+    return reportCancelled(profile.profileId);
+  }
+
   if (walk.outcome === "failed") {
     // Page progress AND the cause: a failed walk that reports no page count is
     // indistinguishable from one that never started, and a bare count leaves
@@ -190,6 +220,13 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
   }
 
   if (walk.resumeLink !== undefined) {
+    // Re-read liveness immediately before the continuation send: a delete can
+    // land after the walk's post-page check. A delete in the remaining gap still
+    // has an unavoidable window, but the bell it leaves is a single no-op whose
+    // invocation re-checks liveness and writes nothing.
+    if (!(await isLiveProfile(profile.guard, options.isProfileLive))) {
+      return reportCancelled(profile.profileId);
+    }
     // A deferred walk leaves the cursor row untouched: the row holds only the
     // terminal `@odata.deltaLink` of a finished walk, and the continuation bell
     // carries this walk's transient `@odata.nextLink`. Every change this
@@ -216,14 +253,7 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
     };
   }
 
-  return {
-    outcome: "completed",
-    landed,
-    deleted,
-    skipped,
-    pagesCompleted,
-    pagesRemaining: remainingProfiles.length > 0 ? null : 0,
-  };
+  return completedResult(scheduledContinuations > 0 ? null : 0);
 }
 
 /**

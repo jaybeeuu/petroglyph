@@ -22,6 +22,11 @@ export interface StagedIndexStore {
   get(profileId: string, itemId: string): Promise<StagedRecord | null>;
   remove(profileId: string, itemId: string): Promise<void>;
   /**
+   * Removes the named staged rows in DynamoDB batches of at most 25, retrying
+   * `UnprocessedItems`. Absent rows are success.
+   */
+  removeMany(profileId: string, itemIds: readonly string[]): Promise<void>;
+  /**
    * Records whose relativePath is exactly `path` or nested under it — the
    * folder-delete sweep's read set.
    */

@@ -1187,4 +1187,118 @@ describe("walkDelta", () => {
       "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=final",
     );
   });
+
+  it("stops before requesting Graph when the profile is already deleted", async () => {
+    const store = memCursorStore(null);
+    const { client, paths } = scriptedClient([]);
+
+    const result = await walk({
+      client,
+      store,
+      profile: makeProfile({
+        guard: { tableName: "sync-profiles", userId: "u1", profileId: "p1" },
+      }),
+      initialUrl: INITIAL_URL,
+      isProfileLive: () => Promise.resolve(false),
+    });
+
+    expect(result.outcome).toBe("cancelled");
+    expect(result.pagesCompleted).toBe(0);
+    expect(paths).toEqual([]);
+    expect(store.writes).toBe(0);
+  });
+
+  it("re-reads liveness for each page and stops mid-walk when the profile is deleted, requesting no later page", async () => {
+    const store = memCursorStore(null);
+    const secondPage = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=page-2";
+    const { client, paths } = scriptedClient([
+      () => page([fileItem({ id: "i1", name: "a.pdf" })], { nextLink: secondPage }),
+      () =>
+        page([fileItem({ id: "i2", name: "b.pdf" })], {
+          deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=done",
+        }),
+    ]);
+    let live = true;
+    const guardsChecked: string[] = [];
+
+    const result = await walkDelta({
+      client,
+      store,
+      profile: makeProfile({
+        guard: { tableName: "sync-profiles", userId: "u1", profileId: "p1" },
+      }),
+      initialUrl: INITIAL_URL,
+      pageBudget: 10,
+      isProfileLive: (guard) => {
+        guardsChecked.push(guard.profileId);
+        return Promise.resolve(live);
+      },
+      handlePage: () => {
+        live = false;
+        return Promise.resolve();
+      },
+    });
+
+    expect(guardsChecked.length).toBeGreaterThanOrEqual(2);
+    expect(result.outcome).toBe("cancelled");
+    expect(result.pagesCompleted).toBe(1);
+    expect(paths).toEqual([INITIAL_URL]);
+    expect(store.writes).toBe(0);
+  });
+
+  it("stops without writing the terminal cursor when the profile is deleted while its last page is handled", async () => {
+    const store = memCursorStore(null);
+    const { client } = scriptedClient([
+      () =>
+        page([fileItem({ id: "i1", name: "a.pdf" })], {
+          deltaLink: "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=done",
+        }),
+    ]);
+    let live = true;
+
+    const result = await walkDelta({
+      client,
+      store,
+      profile: makeProfile({
+        guard: { tableName: "sync-profiles", userId: "u1", profileId: "p1" },
+      }),
+      initialUrl: INITIAL_URL,
+      isProfileLive: () => Promise.resolve(live),
+      handlePage: () => {
+        live = false;
+        return Promise.resolve();
+      },
+    });
+
+    expect(result.outcome).toBe("cancelled");
+    expect(result.deltaLink).toBeUndefined();
+    expect(store.writes).toBe(0);
+  });
+
+  it("returns no resume link when the profile is deleted while a budget-exhausted page is handled", async () => {
+    const store = memCursorStore(null);
+    const secondPage = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=page-2";
+    const { client } = scriptedClient([
+      () => page([fileItem({ id: "i1", name: "a.pdf" })], { nextLink: secondPage }),
+    ]);
+    let live = true;
+
+    const result = await walkDelta({
+      client,
+      store,
+      profile: makeProfile({
+        guard: { tableName: "sync-profiles", userId: "u1", profileId: "p1" },
+      }),
+      initialUrl: INITIAL_URL,
+      pageBudget: 1,
+      isProfileLive: () => Promise.resolve(live),
+      handlePage: () => {
+        live = false;
+        return Promise.resolve();
+      },
+    });
+
+    expect(result.outcome).toBe("cancelled");
+    expect(result.resumeLink).toBeUndefined();
+  });
 });

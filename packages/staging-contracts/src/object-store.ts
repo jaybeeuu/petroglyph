@@ -1,11 +1,15 @@
 import {
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   PutObjectCommand,
   S3Client,
   type ServiceOutputTypes,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+
+/** S3 DeleteObjects accepts at most 1000 keys in one request. */
+const S3_DELETE_BATCH_LIMIT = 1000;
 
 export interface StagedObjectStorePutResult {
   versionId?: string;
@@ -36,6 +40,12 @@ export interface StagedObjectStore {
   get(key: string): Promise<StagedObjectStoreGetResult | null>;
   /** Idempotent: deleting a missing object is a no-op. */
   delete(key: string): Promise<void>;
+  /**
+   * Idempotent batch delete: deletes missing objects as success and chunked
+   * calls at most 1000 keys per S3 request. Throws when any key in a chunk
+   * reports an error so the caller does not delete its row.
+   */
+  deleteMany(keys: readonly string[]): Promise<void>;
   presignGet(key: string, options?: StagedObjectStorePresignGetOptions): Promise<string>;
 }
 
@@ -109,6 +119,27 @@ export class S3StagedObjectStore implements StagedObjectStore {
         Key: key,
       }),
     );
+  }
+
+  async deleteMany(keys: readonly string[]): Promise<void> {
+    const uniqueKeys = [...new Set(keys)];
+    for (let start = 0; start < uniqueKeys.length; start += S3_DELETE_BATCH_LIMIT) {
+      const batch = uniqueKeys.slice(start, start + S3_DELETE_BATCH_LIMIT);
+      const output = await this.#client.send(
+        new DeleteObjectsCommand({
+          Bucket: this.#bucket,
+          Delete: {
+            Objects: batch.map((key) => ({ Key: key })),
+            Quiet: true,
+          },
+        }),
+      );
+      const errors = output.Errors ?? [];
+      if (errors.length > 0) {
+        const codes = [...new Set(errors.map((error) => error.Code ?? "unknown"))].join(", ");
+        throw new Error(`S3 DeleteObjects failed for ${String(errors.length)} key(s): ${codes}`);
+      }
+    }
   }
 
   async presignGet(

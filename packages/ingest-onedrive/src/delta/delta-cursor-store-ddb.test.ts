@@ -21,6 +21,91 @@ function createClient(send: ReturnType<typeof vi.fn>): DeltaCursorDocumentClient
   return { send: send as DeltaCursorDocumentClient["send"] };
 }
 
+describe("DynamoDBDeltaCursorStore.read", () => {
+  it("returns null for a retired legacy row that carries only deltaToken", async () => {
+    const send = vi.fn().mockResolvedValue({
+      Item: {
+        profileId: "p1",
+        deltaToken: "legacy-opaque-token",
+        updatedAt: "2026-09-01T00:00:00.000Z",
+      },
+    });
+    const store = new DynamoDBDeltaCursorStore({
+      client: createClient(send),
+      tableName: "petroglyph-delta-tokens",
+    });
+
+    await expect(store.read("p1")).resolves.toBeNull();
+  });
+});
+
+describe("DynamoDBDeltaCursorStore.clear", () => {
+  it("removes deltaLink and leaves a retired legacy deltaToken attribute untouched", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const store = new DynamoDBDeltaCursorStore({
+      client: createClient(send),
+      tableName: "petroglyph-delta-tokens",
+    });
+
+    await store.clear("p1");
+
+    const command = (send.mock.calls[0] as [UpdateCommand])[0];
+    expect(command.input).toMatchObject({
+      TableName: "petroglyph-delta-tokens",
+      Key: { profileId: "p1" },
+      UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
+      ConditionExpression: "attribute_exists(profileId)",
+    });
+    expect(command.input.UpdateExpression).not.toContain("deltaToken");
+  });
+
+  it("clears only under a live-profile condition when given a guard", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const store = new DynamoDBDeltaCursorStore({
+      client: createClient(send),
+      tableName: "petroglyph-delta-tokens",
+    });
+
+    await store.clear("p1", GUARD);
+
+    const command = (send.mock.calls[0] as [TransactWriteCommand])[0];
+    expect(command.input).toMatchObject({
+      TransactItems: [
+        {
+          ConditionCheck: {
+            TableName: "petroglyph-sync-profiles",
+            Key: { userId: "user-1", profileId: "p1" },
+            ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+          },
+        },
+        {
+          Update: {
+            TableName: "petroglyph-delta-tokens",
+            Key: { profileId: "p1" },
+            UpdateExpression: "REMOVE deltaLink SET updatedAt = :updatedAt",
+          },
+        },
+      ],
+    });
+  });
+
+  it("clears nothing when the guarded profile is deleted", async () => {
+    const send = vi.fn().mockRejectedValue(
+      new TransactionCanceledException({
+        message: "Transaction cancelled",
+        $metadata: {},
+        CancellationReasons: [{ Code: "ConditionalCheckFailed" }, { Code: "None" }],
+      }),
+    );
+    const store = new DynamoDBDeltaCursorStore({
+      client: createClient(send),
+      tableName: "petroglyph-delta-tokens",
+    });
+
+    await expect(store.clear("p1", GUARD)).resolves.toBeUndefined();
+  });
+});
+
 describe("DynamoDBDeltaCursorStore.write", () => {
   it("writes the cursor under a live-profile condition when given a guard", async () => {
     const send = vi.fn().mockResolvedValue({});

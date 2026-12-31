@@ -1,39 +1,53 @@
-import { DeleteCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { QueryCommand } from "@aws-sdk/lib-dynamodb";
+import type { BatchWriteCommand, BatchWriteCommandInput } from "@aws-sdk/lib-dynamodb";
+import { batchDeleteItems } from "@petroglyph/staging-contracts";
 import { z } from "zod";
-import {
-  PURGE_PAGE_SIZE,
-  PURGE_ROW_BUDGET,
-  type EventLogPurgeStore,
-  type PurgeOutcome,
-} from "./profile-purge.js";
+import type { EventLogPurgeStore, PurgeOutcome } from "./profile-purge.js";
+
+/** Event-log rows one purge query page reads. */
+const EVENT_LOG_PURGE_PAGE_SIZE = 1000;
+
+/**
+ * Event-log rows one invocation deletes before reporting exhausted and letting
+ * the worker hand off a continuation message.
+ */
+const EVENT_LOG_PURGE_ROW_BUDGET = 1000;
 
 /** The event-log key attributes the purge reads before deleting a row. */
 const eventLogRowSchema = z.object({
   id: z.string().min(1),
 });
 
+/** The narrow slice of DynamoDBDocumentClient the event-log purge uses. */
+export interface EventLogPurgeDocumentClient {
+  send(command: QueryCommand | BatchWriteCommand): Promise<{
+    Items?: { [key: string]: unknown }[];
+    UnprocessedItems?: NonNullable<BatchWriteCommandInput["RequestItems"]> | undefined;
+  }>;
+}
+
 /**
  * Deletes a profile's event-log rows by source partition. Each pass reads from
- * the start of the partition, deletes up to the limit, and reports exhausted
- * while a row remains, so the next delivery resumes on what is left.
+ * the start of the partition, deletes up to the limit in DynamoDB batches of
+ * at most 25, and reports exhausted while a row remains, so the next pass
+ * resumes on what is left.
  */
 export class DynamoDBEventLogPurger implements EventLogPurgeStore {
-  readonly #client: DynamoDBDocumentClient;
+  readonly #client: EventLogPurgeDocumentClient;
   readonly #tableName: string;
 
-  constructor(options: { client: DynamoDBDocumentClient; tableName: string }) {
+  constructor(options: { client: EventLogPurgeDocumentClient; tableName: string }) {
     this.#client = options.client;
     this.#tableName = options.tableName;
   }
 
   async deleteBySource(source: string, options: { limit?: number } = {}): Promise<PurgeOutcome> {
-    const limit = options.limit ?? PURGE_ROW_BUDGET;
+    const limit = options.limit ?? EVENT_LOG_PURGE_ROW_BUDGET;
     let deleted = 0;
 
     for (;;) {
       const remaining = limit - deleted;
-      const pageLimit = remaining <= 0 ? 1 : Math.min(remaining, PURGE_PAGE_SIZE);
+      const pageLimit = remaining <= 0 ? 1 : Math.min(remaining, EVENT_LOG_PURGE_PAGE_SIZE);
       const result = await this.#client.send(
         new QueryCommand({
           TableName: this.#tableName,
@@ -42,6 +56,7 @@ export class DynamoDBEventLogPurger implements EventLogPurgeStore {
           ProjectionExpression: "#source, #id",
           ExpressionAttributeNames: { "#source": "source", "#id": "id" },
           Limit: pageLimit,
+          ConsistentRead: true,
         }),
       );
       const items = result.Items ?? [];
@@ -51,16 +66,9 @@ export class DynamoDBEventLogPurger implements EventLogPurgeStore {
       if (remaining <= 0) {
         return { status: "exhausted" };
       }
-      for (const item of items) {
-        const { id } = eventLogRowSchema.parse(item);
-        await this.#client.send(
-          new DeleteCommand({
-            TableName: this.#tableName,
-            Key: { source, id },
-          }),
-        );
-        deleted += 1;
-      }
+      const rows = items.map((item) => ({ source, id: eventLogRowSchema.parse(item).id }));
+      await batchDeleteItems(this.#client, this.#tableName, rows);
+      deleted += rows.length;
     }
   }
 }

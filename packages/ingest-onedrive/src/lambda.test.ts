@@ -1,21 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Logger } from "@petroglyph/core";
 import type { SQSEvent } from "aws-lambda";
 import type { DeltaSyncResult } from "./adapter/sync.js";
 import { createAdapterHandler } from "./lambda.js";
-
-/** The three levels as separate spies, so a test asserts the level, not just the text. */
-function createLoggerStub(): Logger & {
-  info: ReturnType<typeof vi.fn<(message: string) => void>>;
-  warn: ReturnType<typeof vi.fn<(message: string) => void>>;
-  error: ReturnType<typeof vi.fn<(message: string) => void>>;
-} {
-  return {
-    info: vi.fn<(message: string) => void>(),
-    warn: vi.fn<(message: string) => void>(),
-    error: vi.fn<(message: string) => void>(),
-  };
-}
+import { createLoggerStub } from "./test-support.js";
 
 function sqsEvent(bodies: string[]): SQSEvent {
   return {
@@ -81,10 +68,7 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     // count (none) and what it landed, so a healthy run is one INFO line.
     expect(log.info).toHaveBeenCalledTimes(2);
     expect(log.info).toHaveBeenCalledWith(
-      expect.stringContaining("1 page(s) completed, 0 remaining"),
-    );
-    expect(log.info).toHaveBeenCalledWith(
-      expect.stringContaining("1 landed, 0 deleted, 0 skipped"),
+      "[adapter] delta run for u1/onedrive completed: 1 page(s) completed, 0 remaining, 1 landed, 0 deleted, 0 skipped",
     );
     expect(log.error).not.toHaveBeenCalled();
     expect(log.warn).not.toHaveBeenCalled();
@@ -99,10 +83,7 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
 
     expect(response.batchItemFailures).toEqual([]);
     expect(log.warn).toHaveBeenCalledWith(
-      expect.stringContaining("1 page(s) completed, more remain"),
-    );
-    expect(log.warn).toHaveBeenCalledWith(
-      expect.stringContaining("1 landed, 0 deleted, 0 skipped"),
+      "[adapter] delta run for u1/onedrive completed: 1 page(s) completed, more remain, 1 landed, 0 deleted, 0 skipped",
     );
     expect(log.info).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
@@ -117,7 +98,7 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
 
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
     expect(log.error).toHaveBeenCalledWith(
-      expect.stringContaining("delta run for u1/onedrive failed: 2 page(s) completed"),
+      "[adapter] delta run for u1/onedrive failed: 2 page(s) completed, more remain, 0 landed, 0 deleted, 0 skipped",
     );
     expect(log.info).not.toHaveBeenCalled();
     expect(log.warn).not.toHaveBeenCalled();
@@ -147,8 +128,8 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
     // The loop kept going: the record after the throw was still handed to the run.
     expect(runDelta).toHaveBeenCalledWith({ userId: "u2", provider: "onedrive" });
+    expect(log.error).toHaveBeenCalledWith("[adapter] delta run failed: Error");
     const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
-    expect(logged).toContain("delta run failed: Error");
     expect(logged).not.toContain("graph 500");
   });
 
@@ -164,8 +145,8 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
     const response = await handler(sqsEvent([JSON.stringify(trigger)]));
 
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "msg-0" }]);
+    expect(log.error).toHaveBeenCalledWith("[adapter] delta run failed: TypeError");
     const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
-    expect(logged).toContain("TypeError");
     expect(logged).not.toContain("secret-next");
     expect(logged).not.toContain("attacker.example");
   });
@@ -199,9 +180,10 @@ describe("adapter lambda handler (delta-trigger SQS)", () => {
 
     expect(runDelta).not.toHaveBeenCalled();
     expect(response.batchItemFailures).toEqual([]);
+    expect(log.error).toHaveBeenCalledWith(
+      "[adapter] invalid delta trigger messageId=msg-0: resumeLink is outside the configured Graph origin",
+    );
     const logged = log.error.mock.calls.map(([entry]) => entry).join("\n");
-    expect(logged).toContain("msg-0");
-    expect(logged).toContain("outside the configured Graph origin");
     expect(logged).not.toContain("attacker.example");
     expect(logged).not.toContain("secret-exfil");
   });

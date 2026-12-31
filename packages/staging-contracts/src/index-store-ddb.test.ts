@@ -1,17 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { DynamoDBStagedIndexStore, type StagedIndexDocumentClient } from "./index-store-ddb.js";
 import type { StagedRecord } from "./record.js";
-
-function commandCall(
-  send: ReturnType<typeof vi.fn>,
-  index: number,
-): {
-  input: { [key: string]: unknown };
-} {
-  return (send.mock.calls[index] as [{ input: { [key: string]: unknown } }])[0];
-}
+import { arrayProperty, inputAt, recordProperty } from "./test-support.js";
 
 function createRecord(overrides: Partial<StagedRecord> = {}): StagedRecord {
   return {
@@ -51,28 +42,29 @@ describe("DynamoDBStagedIndexStore", () => {
   const options = { tableName: "petroglyph-file-records" };
 
   it("upserts the record under the composite {profileId, itemId} key", async () => {
-    const send = vi.fn().mockResolvedValue({});
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({});
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
     });
 
     await store.upsert(createRecord());
 
-    const input = commandCall(send, 0).input as { Item: { [key: string]: unknown } };
-    expect(input.Item).toMatchObject({
-      profileId: "p1",
-      itemId: "item-1",
-      s3Key: "staging/v1/p1/notes/a.pdf",
-      status: "staged",
+    expect(inputAt(send, 0)).toMatchObject({
+      Item: {
+        profileId: "p1",
+        itemId: "item-1",
+        s3Key: "staging/v1/p1/notes/a.pdf",
+        status: "staged",
+      },
     });
   });
 
   it("commits a guarded upsert only while the profile row is live", async () => {
-    const send = vi.fn().mockResolvedValue({});
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({});
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
     });
 
     await store.upsert(createRecord(), {
@@ -81,26 +73,27 @@ describe("DynamoDBStagedIndexStore", () => {
       profileId: "p1",
     });
 
-    const input = commandCall(send, 0).input as { TransactItems: unknown[] };
-    expect(input.TransactItems).toMatchObject([
-      {
-        ConditionCheck: {
-          TableName: "sync-profiles",
-          Key: { userId: "user-1", profileId: "p1" },
-          ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+    expect(inputAt(send, 0)).toMatchObject({
+      TransactItems: [
+        {
+          ConditionCheck: {
+            TableName: "sync-profiles",
+            Key: { userId: "user-1", profileId: "p1" },
+            ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
+          },
         },
-      },
-      {
-        Put: {
-          TableName: "petroglyph-file-records",
-          Item: { profileId: "p1", itemId: "item-1" },
+        {
+          Put: {
+            TableName: "petroglyph-file-records",
+            Item: { profileId: "p1", itemId: "item-1" },
+          },
         },
-      },
-    ]);
+      ],
+    });
   });
 
   it("writes nothing for a guarded upsert when the profile was deleted first", async () => {
-    const send = vi.fn().mockRejectedValueOnce(
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockRejectedValueOnce(
       new TransactionCanceledException({
         message: "Transaction cancelled",
         $metadata: {},
@@ -109,7 +102,7 @@ describe("DynamoDBStagedIndexStore", () => {
     );
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
     });
 
     await expect(
@@ -123,26 +116,30 @@ describe("DynamoDBStagedIndexStore", () => {
 
   it("reads a record back keyed by profileId+itemId, null when absent", async () => {
     const record = createRecord();
-    const send = vi.fn().mockResolvedValueOnce({ Item: record }).mockResolvedValueOnce({});
+    const send = vi
+      .fn<StagedIndexDocumentClient["send"]>()
+      .mockResolvedValueOnce({ Item: record })
+      .mockResolvedValueOnce({});
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
     });
 
     await expect(store.get("p1", "item-1")).resolves.toEqual(record);
     await expect(store.get("p1", "missing")).resolves.toBeNull();
-    const input = commandCall(send, 0).input;
-    expect(input).toMatchObject({
+    expect(inputAt(send, 0)).toMatchObject({
       TableName: "petroglyph-file-records",
       Key: { profileId: "p1", itemId: "item-1" },
     });
   });
 
   it("reads a row the previous release wrote without a subscriptionId", async () => {
-    const send = vi.fn().mockResolvedValue({ Item: previousReleaseRow() });
+    const send = vi
+      .fn<StagedIndexDocumentClient["send"]>()
+      .mockResolvedValue({ Item: previousReleaseRow() });
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
     });
 
     await expect(store.get("p1", "item-1")).resolves.toMatchObject({
@@ -152,10 +149,12 @@ describe("DynamoDBStagedIndexStore", () => {
   });
 
   it("lists a row the previous release wrote without a subscriptionId", async () => {
-    const send = vi.fn().mockResolvedValue({ Items: [previousReleaseRow()] });
+    const send = vi
+      .fn<StagedIndexDocumentClient["send"]>()
+      .mockResolvedValue({ Items: [previousReleaseRow()] });
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
     });
 
     await expect(store.listUnderPath("p1", "notes")).resolves.toMatchObject([
@@ -180,35 +179,80 @@ describe("DynamoDBStagedIndexStore", () => {
   });
 
   it("removes a record idempotently", async () => {
-    const send = vi.fn().mockResolvedValue({});
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({});
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
     });
 
     await store.remove("p1", "item-1");
 
-    const input = commandCall(send, 0).input;
-    expect(input).toMatchObject({
+    expect(inputAt(send, 0)).toMatchObject({
       TableName: "petroglyph-file-records",
       Key: { profileId: "p1", itemId: "item-1" },
     });
   });
 
-  it("lists records under a path and removes them in one sweep", async () => {
-    const send = vi.fn().mockResolvedValue({});
+  it("removes many records in BatchWriteItem calls of at most 25 keys", async () => {
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({});
     const store = new DynamoDBStagedIndexStore({
       ...options,
-      client: { send } as unknown as DynamoDBDocumentClient,
+      client: { send },
+    });
+    const itemIds = Array.from({ length: 26 }, (_, index) => `item-${String(index + 1)}`);
+
+    await store.removeMany("p1", itemIds);
+
+    expect(send).toHaveBeenCalledTimes(2);
+    const firstRequests = arrayProperty(
+      recordProperty(inputAt(send, 0), "RequestItems"),
+      "petroglyph-file-records",
+    );
+    const secondRequests = arrayProperty(
+      recordProperty(inputAt(send, 1), "RequestItems"),
+      "petroglyph-file-records",
+    );
+    expect(firstRequests).toHaveLength(25);
+    expect(secondRequests).toHaveLength(1);
+    expect(firstRequests[0]).toMatchObject({
+      DeleteRequest: { Key: { profileId: "p1", itemId: "item-1" } },
+    });
+  });
+
+  it("lists a profile with a strongly consistent query", async () => {
+    const record = createRecord();
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({ Items: [record] });
+    const store = new DynamoDBStagedIndexStore({
+      ...options,
+      client: { send },
+    });
+
+    const result = await store.listByProfile("p1", { limit: 10, cursor: "item-1" });
+
+    expect(inputAt(send, 0)).toMatchObject({
+      TableName: "petroglyph-file-records",
+      KeyConditionExpression: "profileId = :profileId",
+      ExpressionAttributeValues: { ":profileId": "p1" },
+      Limit: 10,
+      ConsistentRead: true,
+      ExclusiveStartKey: { profileId: "p1", itemId: "item-1" },
+    });
+    expect(result).toEqual({ records: [record] });
+  });
+
+  it("lists records under a path and removes them in one sweep", async () => {
+    const send = vi.fn<StagedIndexDocumentClient["send"]>().mockResolvedValue({});
+    const store = new DynamoDBStagedIndexStore({
+      ...options,
+      client: { send },
     });
 
     await store.listUnderPath("p1", "notes/sub");
     await store.removeUnderPath("p1", "notes/sub");
 
-    const listInput = commandCall(send, 0).input as { FilterExpression?: string };
-    expect(listInput.FilterExpression).toContain("#rel");
-    expect(listInput.FilterExpression).toContain("begins_with");
-    const removeInput = commandCall(send, 1).input as { [key: string]: unknown };
-    expect(removeInput["TableName"]).toBe("petroglyph-file-records");
+    const listInput = inputAt(send, 0);
+    expect(listInput["FilterExpression"]).toContain("#rel");
+    expect(listInput["FilterExpression"]).toContain("begins_with");
+    expect(inputAt(send, 1)["TableName"]).toBe("petroglyph-file-records");
   });
 });

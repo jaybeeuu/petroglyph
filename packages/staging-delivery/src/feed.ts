@@ -1,9 +1,10 @@
-import type {
-  StagedChange,
-  StagedChangeLog,
-  StagedIndexStore,
-  StagedObjectStore,
-  StagedRecord,
+import {
+  isStagingKeyForProfile,
+  type StagedChange,
+  type StagedChangeLog,
+  type StagedIndexStore,
+  type StagedObjectStore,
+  type StagedRecord,
 } from "@petroglyph/staging-contracts";
 import { encodeFeedCursor } from "./cursor.js";
 
@@ -51,8 +52,10 @@ export interface BuildFeedOptions {
  * a re-staged item carries a new `seq`, so it is served again — and the index
  * owns the CURRENT bytes: each stage row is resolved to its record, and a row
  * whose record has been deleted is not served. Presigning uses the record's
- * stored s3Key verbatim (the staging layout is contract knowledge; readers
- * follow stored keys, never derive them).
+ * stored s3Key after checking it sits under the requested profile's prefix
+ * (the staging layout is contract knowledge; readers follow stored keys, never
+ * derive them). A record whose key names another profile is omitted, never
+ * signed or served.
  *
  * Delete rows are read but never served: removing a file from a vault is a
  * product decision that has not been made, so a delete only advances the
@@ -70,7 +73,11 @@ export async function buildFeed(options: BuildFeedOptions): Promise<FeedResult> 
     await Promise.all(
       stagedItemIds(changes).map((itemId) => options.index.get(options.profileId, itemId)),
     )
-  ).filter((record): record is StagedRecord => record !== null);
+  ).filter(
+    (record): record is StagedRecord =>
+      record !== null &&
+      isStagingKeyForProfile({ profileId: options.profileId, s3Key: record.s3Key }),
+  );
   const files = await Promise.all(
     records.map((record) =>
       entryFromRecord(record, options.objectStore, options.presignTtlSeconds),
@@ -114,6 +121,9 @@ export async function resolveOwnedEntry(options: {
   for (const profileId of options.profileIds) {
     const record = await options.index.get(profileId, options.itemId);
     if (record === null) {
+      continue;
+    }
+    if (!isStagingKeyForProfile({ profileId, s3Key: record.s3Key })) {
       continue;
     }
     return entryFromRecord(record, options.objectStore, options.presignTtlSeconds);

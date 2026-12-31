@@ -1,55 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
-import { DeleteCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
-import { DynamoDBStagedChangeLog, type ChangeLogDocumentClient } from "./change-log-ddb.js";
-import type { StagedChangeInput } from "./change-log.js";
-
-function createChange(overrides: Partial<StagedChangeInput> = {}): StagedChangeInput {
-  return {
-    profileId: "p1",
-    subscriptionId: "subscription-1",
-    changeId: "p1:item-1:file:etag-1",
-    itemId: "item-1",
-    kind: "stage",
-    relativePath: "notes",
-    name: "a.pdf",
-    mimeType: "application/pdf",
-    s3Key: "staging/v1/p1/notes/a.pdf",
-    recordedAt: "2026-09-01T00:00:00.000Z",
-    ...overrides,
-  };
-}
-
-interface CommandInput {
-  [key: string]: unknown;
-}
-
-function inputAt(send: ReturnType<typeof vi.fn>, index: number): CommandInput {
-  return (send.mock.calls[index] as [{ input: CommandInput }])[0].input;
-}
-
-type SendResult = Awaited<ReturnType<ChangeLogDocumentClient["send"]>>;
-
-function createStore(send: (command: unknown) => Promise<SendResult>): DynamoDBStagedChangeLog {
-  const client: ChangeLogDocumentClient = {
-    send(command) {
-      return send(command);
-    },
-  };
-  return new DynamoDBStagedChangeLog({
-    client,
-    tableName: "petroglyph-staged-changes",
-  });
-}
-
-/** A real cancellation: the transaction wrote nothing and named each item's reason. */
-function transactionCancelled(...codes: string[]): TransactionCanceledException {
-  return new TransactionCanceledException({
-    message: `Transaction cancelled because of ${codes.join(", ")}`,
-    $metadata: {},
-    CancellationReasons: codes.map((code) => ({ Code: code, Message: code })),
-  });
-}
+import { BatchWriteCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  createChange,
+  createStore,
+  inputAt,
+  transactionCancelled,
+  type SendResult,
+} from "./test-support.js";
 
 const GUARD = {
   tableName: "petroglyph-sync-profiles",
@@ -265,6 +222,28 @@ describe("DynamoDBStagedChangeLog.read", () => {
     });
   });
 
+  it("returns no rows when the cursor is at the maximum seq instead of querying past it", async () => {
+    const send = vi.fn();
+
+    const changes = await createStore(send).read({ profileId: "p1", after: 10 ** 20 - 1 });
+
+    expect(changes).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("reads from the next key after the largest exact integer cursor", async () => {
+    const send = vi.fn().mockResolvedValueOnce({ Items: [] });
+
+    await createStore(send).read({ profileId: "p1", after: Number.MAX_SAFE_INTEGER });
+
+    expect(inputAt(send, 0)).toMatchObject({
+      ExpressionAttributeValues: {
+        ":from": "00009007199254740992",
+        ":to": ":",
+      },
+    });
+  });
+
   it("unpads a stored seq back to a number so the cursor arithmetic stays numeric", async () => {
     const send = vi.fn().mockResolvedValueOnce({
       Items: [
@@ -288,6 +267,15 @@ describe("DynamoDBStagedChangeLog.read", () => {
   });
 });
 
+function batchDeleteKeys(command: BatchWriteCommand): { [attribute: string]: unknown }[] {
+  const requests = command.input.RequestItems?.["petroglyph-staged-changes"] ?? [];
+  return requests.flatMap((request) =>
+    request.DeleteRequest === undefined || request.DeleteRequest.Key === undefined
+      ? []
+      : [request.DeleteRequest.Key],
+  );
+}
+
 describe("DynamoDBStagedChangeLog.purgeProfile", () => {
   it("deletes every row in the profile partition, including the counter and markers", async () => {
     const deletedKeys: unknown[] = [];
@@ -304,8 +292,8 @@ describe("DynamoDBStagedChangeLog.purgeProfile", () => {
             : [];
         return Promise.resolve({ Items: items.slice(0, limit) });
       }
-      if (command instanceof DeleteCommand) {
-        deletedKeys.push(command.input.Key);
+      if (command instanceof BatchWriteCommand) {
+        deletedKeys.push(...batchDeleteKeys(command));
         return Promise.resolve({});
       }
       return Promise.reject(new Error("unexpected command"));
@@ -319,6 +307,18 @@ describe("DynamoDBStagedChangeLog.purgeProfile", () => {
       { profileId: "p1", seq: "~change#change-1" },
       { profileId: "p1", seq: "00000000000000000001" },
     ]);
+  });
+
+  it("queries the partition with a strongly consistent read", async () => {
+    const send = vi.fn().mockResolvedValueOnce({ Items: [] });
+
+    await createStore(send).purgeProfile("p1");
+
+    expect(inputAt(send, 0)).toMatchObject({
+      KeyConditionExpression: "profileId = :profileId",
+      ExpressionAttributeValues: { ":profileId": "p1" },
+      ConsistentRead: true,
+    });
   });
 
   it("rejects a partition row whose seq is not a non-empty string", async () => {
@@ -340,14 +340,15 @@ describe("DynamoDBStagedChangeLog.purgeProfile", () => {
         const seqs = (storedRows.get(profileId) ?? []).slice(0, limit);
         return Promise.resolve({ Items: seqs.map((seq) => ({ profileId, seq })) });
       }
-      if (command instanceof DeleteCommand) {
-        const key = command.input.Key;
-        const profileId = String(key?.["profileId"]);
-        const seq = String(key?.["seq"]);
-        storedRows.set(
-          profileId,
-          (storedRows.get(profileId) ?? []).filter((value) => value !== seq),
-        );
+      if (command instanceof BatchWriteCommand) {
+        for (const key of batchDeleteKeys(command)) {
+          const profileId = String(key["profileId"]);
+          const seq = String(key["seq"]);
+          storedRows.set(
+            profileId,
+            (storedRows.get(profileId) ?? []).filter((value) => value !== seq),
+          );
+        }
         return Promise.resolve({});
       }
       return Promise.reject(new Error("unexpected command"));

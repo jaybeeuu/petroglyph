@@ -1,4 +1,5 @@
 import {
+  isStagingKeyForProfile,
   subscriptionIdOf,
   type FileDeletedData,
   type FileStagedData,
@@ -28,6 +29,11 @@ export interface ApplyStagedOptions {
 
 export async function applyStaged(options: ApplyStagedOptions): Promise<ApplyOutcome> {
   const { data } = options;
+  if (!isStagingKeyForProfile({ profileId: data.profileId, s3Key: data.s3Key })) {
+    throw new Error(
+      `Staged event key outside prefix for profileId=${data.profileId} itemId=${data.itemId}`,
+    );
+  }
   const createdAt = options.createdAt ?? new Date().toISOString();
   const subscriptionId = subscriptionIdOf(data);
   const record: StagedRecord = {
@@ -82,6 +88,7 @@ export interface ApplyDeletedOptions {
   createdAt?: string;
   /** When present, log writes commit only while the profile row is still live. */
   guard?: LiveProfileGuard;
+  log?: (message: string) => void;
 }
 
 /**
@@ -89,6 +96,11 @@ export interface ApplyDeletedOptions {
  * never touches S3). The object is named by the STORED record's `s3Key`, never
  * by the event: the adapter does not own the key, and a null or absent event
  * key must not remove the record while leaving the object behind.
+ *
+ * An object is deleted only when its stored key sits under the profile's
+ * staging prefix; a row naming another profile's object is logged with only
+ * the `profileId` and `itemId`, its object is left alone, and the row is still
+ * removed (matching the purge's mismatch rule).
  *
  * A record that was never staged is a true no-op for storage — the re-delete of
  * an already removed record included. Every delete still appends a log row, so
@@ -107,11 +119,18 @@ export interface ApplyDeletedOptions {
  */
 export async function applyDeleted(options: ApplyDeletedOptions): Promise<ApplyOutcome> {
   const { data } = options;
+  const log = options.log ?? console.warn;
   const recordedAt = options.createdAt ?? new Date().toISOString();
   const subscriptionId = subscriptionIdOf(data);
   const existing = await options.index.get(data.profileId, data.itemId);
   if (existing !== null) {
-    await options.objectStore.delete(existing.s3Key);
+    if (isStagingKeyForProfile({ profileId: data.profileId, s3Key: existing.s3Key })) {
+      await options.objectStore.delete(existing.s3Key);
+    } else {
+      log(
+        `[index-apply] key outside prefix for profileId=${data.profileId} itemId=${data.itemId}; deleting the row only`,
+      );
+    }
   }
   await options.index.remove(data.profileId, data.itemId);
   const itemOutcome = await options.changeLog.append(
@@ -133,7 +152,13 @@ export async function applyDeleted(options: ApplyDeletedOptions): Promise<ApplyO
   if (data.relativePath !== undefined && (data.s3Key === undefined || data.s3Key === null)) {
     const under = await options.index.listUnderPath(data.profileId, data.relativePath);
     for (const record of under) {
-      await options.objectStore.delete(record.s3Key);
+      if (isStagingKeyForProfile({ profileId: record.profileId, s3Key: record.s3Key })) {
+        await options.objectStore.delete(record.s3Key);
+      } else {
+        log(
+          `[index-apply] key outside prefix for profileId=${record.profileId} itemId=${record.itemId}; deleting the row only`,
+        );
+      }
     }
     for (const record of under) {
       const outcome = await options.changeLog.append(

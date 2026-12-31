@@ -3,6 +3,7 @@ import { normalizeSourceFolderPath } from "@petroglyph/core";
 import { eTagSchema, type LiveProfileGuard } from "@petroglyph/staging-contracts";
 import type { GraphClient } from "../tokens/graph-client.js";
 import type { DeltaCursorStore } from "./delta-cursor-store.js";
+import { isLiveProfile, type ProfileLivenessCheck } from "../liveness.js";
 
 /**
  * A parsed driveItem carrying the `file` facet. `name` and `mimeType` are
@@ -145,7 +146,7 @@ export type FileChangeEvent =
       isFolder: boolean;
     };
 
-export type DeltaWalkOutcome = "continued" | "reset" | "failed" | "deferred";
+export type DeltaWalkOutcome = "continued" | "reset" | "failed" | "deferred" | "cancelled";
 
 /**
  * Why a walk failed. Carried on the result so the caller can log the cause
@@ -260,6 +261,12 @@ export interface DeltaWalkOptions {
    * next page's body.
    */
   handlePage: (events: FileChangeEvent[]) => Promise<void>;
+  /**
+   * Strong read of the profile row, re-read for each page so a walk stops when
+   * its profile is soft-deleted. Only consulted when the profile carries a
+   * guard.
+   */
+  isProfileLive?: ProfileLivenessCheck;
 }
 
 /**
@@ -374,6 +381,8 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
   let driveRootItemCount = 0;
   let pagesCompleted = 0;
 
+  const profileGuard = profile.guard;
+
   /**
    * Request a page and apply the reset rule once: a rejected token clears the
    * stored token, re-enumerates from `initialUrl`, and reports `didReset`; a
@@ -385,7 +394,7 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
     if (!isResetResponse(response.status, body)) {
       return { kind: "page", status: response.status, body, didReset: false };
     }
-    await options.store.clear(options.profile.profileId);
+    await options.store.clear(options.profile.profileId, profileGuard);
     const fresh = await options.client.request(options.initialUrl);
     const freshBody: unknown = await fresh.json().catch(() => null);
     if (isResetResponse(fresh.status, freshBody)) {
@@ -399,6 +408,14 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
     outcome: "failed",
     unresolvedPathCount,
     failure,
+    driveRootItemCount,
+    didReset,
+    pagesCompleted,
+  });
+
+  const cancelled = (): DeltaWalkResult => ({
+    outcome: "cancelled",
+    unresolvedPathCount,
     driveRootItemCount,
     didReset,
     pagesCompleted,
@@ -419,9 +436,13 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
     };
   };
 
-  let page = await requestPage(options.resumeLink ?? stored?.deltaLink ?? options.initialUrl);
+  let requestUrl = options.resumeLink ?? stored?.deltaLink ?? options.initialUrl;
 
   while (true) {
+    if (!(await isLiveProfile(profileGuard, options.isProfileLive))) {
+      return cancelled();
+    }
+    const page = await requestPage(requestUrl);
     if (page.kind === "unavailable") {
       return failed(pageFailure("token-rejected", page.status, page.body));
     }
@@ -454,6 +475,12 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
     // before the next page exists, and the token below moves only once they are
     // handled (petroglyph-63vq).
     await options.handlePage(dedupePage(classified.events));
+    if (!(await isLiveProfile(profileGuard, options.isProfileLive))) {
+      // The profile can be deleted while its page is handled. Re-reading here
+      // stops the walk before it commits a terminal cursor or schedules a
+      // continuation for a profile that no longer exists.
+      return cancelled();
+    }
 
     const deltaLink = parsed.data["@odata.deltaLink"];
     if (deltaLink !== undefined) {
@@ -500,7 +527,7 @@ export async function walkDelta(options: DeltaWalkOptions): Promise<DeltaWalkRes
         resumeLink: nextLink,
       };
     }
-    page = await requestPage(nextLink);
+    requestUrl = nextLink;
   }
 }
 

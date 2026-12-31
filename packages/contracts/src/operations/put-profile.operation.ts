@@ -16,15 +16,8 @@ export const putProfileBodySchema = z
     sourceFolderPath: z.string().optional(),
     pollingIntervalMinutes: z.number().int().positive().optional(),
     enabled: z.boolean().optional(),
-    initialSyncEnabled: z.boolean().optional(),
-    active: z.boolean().optional(),
   })
   .strict();
-
-/** The profile as stored, plus the profiles the update deactivated to activate it. */
-const putProfileResponseSchema = syncProfileResponseSchema.extend({
-  deactivatedProfileIds: z.array(z.string()),
-});
 
 export const putProfile = defineOperation({
   id: "putProfile",
@@ -38,10 +31,9 @@ export const putProfile = defineOperation({
     rejection: { error: "Invalid request body", includeIssues: true },
   },
   responses: {
-    200: putProfileResponseSchema,
+    200: syncProfileResponseSchema,
     400: flatErrorSchema,
     404: flatErrorSchema,
-    409: flatErrorSchema,
     410: flatErrorSchema,
   },
 });

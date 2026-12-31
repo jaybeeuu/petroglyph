@@ -1,6 +1,7 @@
 > **SUPERSEDED.** This plan records the first design and is kept as history. The current sync lifecycle
 > is [docs/sync-lifecycle.md](../docs/sync-lifecycle.md); `/files/changes`, `/sync/run`, `file_records`
-> and `sync_jobs` here describe the legacy surface that Delivery 3 retires (`petroglyph-m0jc.3`).
+> and `sync_jobs` here describe the legacy surface. `/files/changes` and `/sync/run` are deleted, and
+> `sync_jobs` was removed in `petroglyph-n20i.17`.
 
 # Plan: Petroglyph — Phase 1 PDF Sync
 

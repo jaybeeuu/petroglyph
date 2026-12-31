@@ -33,11 +33,6 @@ output "ingest_dlq_arn" {
   value       = aws_sqs_queue.ingest_dlq.arn
 }
 
-output "sync_jobs_stream_arn" {
-  description = "ARN of the DynamoDB stream on the sync-jobs table"
-  value       = aws_dynamodb_table.sync_jobs.stream_arn
-}
-
 output "staged_events_queue_url" {
   description = "URL of the staging internal FIFO queue (forwarder → dispatch)"
   value       = aws_sqs_queue.staged_events.url

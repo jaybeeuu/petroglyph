@@ -7,7 +7,7 @@ import {
 } from "@aws-sdk/client-sqs";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { deltaTriggerSchema, type DeltaTrigger } from "@petroglyph/contracts";
-import { getProfile, putProfile } from "@petroglyph/core";
+import { getProfile } from "@petroglyph/core";
 import type { SyncProfile } from "@petroglyph/core";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
@@ -35,10 +35,10 @@ interface ErrorEnvelope {
 
 /** The profile row a request names. The fields that decide eligibility and deletion matter here. */
 type ProfileRow = Pick<SyncProfile, "userId" | "profileId"> &
-  Partial<Pick<SyncProfile, "deletedAt" | "enabled" | "active">>;
+  Partial<Pick<SyncProfile, "deletedAt" | "enabled">> & { legacy?: { [key: string]: unknown } };
 
 describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQS", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let endpoint: string;
   let dynamo: DynamoDBClient;
   let documents: DynamoDBDocumentClient;
@@ -108,7 +108,7 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
     vi.unstubAllEnvs();
     resetKeyCache();
   }, 30_000);
@@ -168,19 +168,23 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
 
   /** A stored profile, as `POST /profiles` writes it, or a soft-deleted one. */
   async function storeProfile(row: ProfileRow): Promise<void> {
-    await putProfile(documents, PROFILES_TABLE, {
-      profileId: row.profileId,
-      userId: row.userId,
-      name: "Main",
-      sourceFolderPath: "notes",
-      pollingIntervalMinutes: 5,
-      enabled: row.enabled ?? true,
-      active: row.active ?? true,
-      initialSyncEnabled: true,
-      createdAt: "2026-09-01T00:00:00.000Z",
-      updatedAt: "2026-09-01T00:00:00.000Z",
-      ...(row.deletedAt === undefined ? {} : { deletedAt: row.deletedAt }),
-    });
+    await documents.send(
+      new PutCommand({
+        TableName: PROFILES_TABLE,
+        Item: {
+          profileId: row.profileId,
+          userId: row.userId,
+          name: "Main",
+          sourceFolderPath: "notes",
+          pollingIntervalMinutes: 5,
+          enabled: row.enabled ?? true,
+          createdAt: "2026-09-01T00:00:00.000Z",
+          updatedAt: "2026-09-01T00:00:00.000Z",
+          ...(row.deletedAt === undefined ? {} : { deletedAt: row.deletedAt }),
+          ...row.legacy,
+        },
+      }),
+    );
   }
 
   async function post(userId: string, profileId = "profile-1"): Promise<Response> {
@@ -268,35 +272,40 @@ describe("POST /profiles/{id}/sync-trigger against LocalStack DynamoDB + FIFO SQ
     );
   }, 60_000);
 
-  it.each([
-    { name: "inactive", enabled: true, active: false },
-    { name: "disabled", enabled: false, active: true },
-  ])(
-    "rejects an $name profile with profile_inactive and walks no other profile",
-    async ({ enabled, active }) => {
-      await storeProfile({
-        userId: "user-ineligible",
-        profileId: "profile-ineligible",
-        enabled,
-        active,
-      });
-      await storeProfile({
-        userId: "user-ineligible",
-        profileId: "profile-eligible",
-        enabled: true,
-        active: true,
-      });
-      await storeConnection({ userId: "user-ineligible", reconnectRequired: false });
+  it("rejects a disabled profile with profile_inactive and walks no other profile", async () => {
+    await storeProfile({
+      userId: "user-ineligible",
+      profileId: "profile-ineligible",
+      enabled: false,
+    });
+    await storeProfile({
+      userId: "user-ineligible",
+      profileId: "profile-eligible",
+      enabled: true,
+    });
+    await storeConnection({ userId: "user-ineligible", reconnectRequired: false });
 
-      const response = await post("user-ineligible", "profile-ineligible");
-      const body = (await response.json()) as ErrorEnvelope;
+    const response = await post("user-ineligible", "profile-ineligible");
+    const body = (await response.json()) as ErrorEnvelope;
 
-      expect(response.status).toBe(409);
-      expect(body.error.code).toBe("profile_inactive");
-      expect(await drainBells()).toStrictEqual([]);
-    },
-    60_000,
-  );
+    expect(response.status).toBe(409);
+    expect(body.error.code).toBe("profile_inactive");
+    expect(await drainBells()).toStrictEqual([]);
+  }, 60_000);
+
+  it("accepts an enabled profile whose legacy row still carries active: false", async () => {
+    await storeProfile({
+      userId: "user-legacy-active",
+      profileId: "profile-1",
+      legacy: { active: false, initialSyncEnabled: true },
+    });
+    await storeConnection({ userId: "user-legacy-active", reconnectRequired: false });
+
+    const response = await post("user-legacy-active");
+
+    expect(response.status).toBe(202);
+    expect(await drainBells()).toHaveLength(1);
+  }, 60_000);
 
   it("answers 410 with profile_deleted and enqueues nothing once the profile is soft-deleted", async () => {
     await storeProfile({

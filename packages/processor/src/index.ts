@@ -80,8 +80,8 @@ export const ingestQueueMessageSchema = z.object({
 });
 
 /**
- * Messages already in the queue before the sync-worker started sending userId
- * have the old shape. Let them skip visibly instead of retrying to the DLQ.
+ * Messages already in the queue before producers started sending userId have
+ * the old shape. Let them skip visibly instead of retrying to the DLQ.
  */
 const legacyIngestQueueMessageSchema = ingestQueueMessageSchema.extend({
   userId: z.string().min(1).optional(),

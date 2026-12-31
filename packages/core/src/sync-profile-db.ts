@@ -5,7 +5,6 @@ import {
   ScanCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import {
   profileLivenessRowSchema,
   profilePurgeStateSchema,
@@ -35,6 +34,15 @@ export function isConditionalCheckFailure(error: unknown): boolean {
   return error instanceof Error && error.name === "ConditionalCheckFailedException";
 }
 
+/** The narrow slice of the document client the profile reads and writes use. */
+export interface ProfileDocumentClient {
+  send(command: GetCommand | PutCommand | QueryCommand | UpdateCommand): Promise<{
+    Item?: { [key: string]: unknown };
+    Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
+  }>;
+}
+
 /** The narrow slice of the document client the profileId-index lookup uses. */
 export interface ProfileIndexDocumentClient {
   send(command: QueryCommand): Promise<{
@@ -52,7 +60,7 @@ export interface ProfileScanDocumentClient {
 }
 
 export async function getProfile(
-  client: DynamoDBDocumentClient,
+  client: ProfileDocumentClient,
   tableName: string,
   userId: string,
   profileId: string,
@@ -73,7 +81,7 @@ export async function getProfile(
 }
 
 export async function listProfiles(
-  client: DynamoDBDocumentClient,
+  client: ProfileDocumentClient,
   tableName: string,
   userId: string,
   options: { includeDeleted?: boolean } = {},
@@ -188,7 +196,7 @@ export async function scanDeletedUnpurgedProfiles(
  * writes every attribute and deletes any attribute it does not name.
  */
 export async function putProfile(
-  client: DynamoDBDocumentClient,
+  client: ProfileDocumentClient,
   tableName: string,
   profile: SyncProfile,
 ): Promise<void> {
@@ -236,7 +244,7 @@ export type ProfileChanges = {
  * wins over a concurrent write. A create keeps using {@link putProfile}.
  */
 export async function updateProfile(
-  client: DynamoDBDocumentClient,
+  client: ProfileDocumentClient,
   tableName: string,
   userId: string,
   profileId: string,
@@ -297,7 +305,7 @@ export type ProfileSoftDelete = "deleted" | "already-deleted" | "missing";
  * the timestamp of the first delete survives.
  */
 export async function softDeleteProfile(
-  client: DynamoDBDocumentClient,
+  client: ProfileDocumentClient,
   tableName: string,
   userId: string,
   profileId: string,
@@ -340,7 +348,7 @@ export type ProfilePurgeCompletion = "purged" | "already-purged" | "not-deleted"
  * own edge.
  */
 export async function markProfilePurged(
-  client: DynamoDBDocumentClient,
+  client: ProfileDocumentClient,
   tableName: string,
   userId: string,
   profileId: string,

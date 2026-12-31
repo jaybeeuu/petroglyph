@@ -26,8 +26,6 @@ const profile: SyncProfile = {
   sourceFolderPath: "notes",
   pollingIntervalMinutes: 5,
   enabled: true,
-  active: true,
-  initialSyncEnabled: true,
   createdAt: "2026-09-01T00:00:00.000Z",
   updatedAt: "2026-09-01T00:00:00.000Z",
 };
@@ -38,7 +36,7 @@ interface FeedBody {
 }
 
 describe("delivery surface /profiles/{id}/files against LocalStack S3 + DDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let index: StagedIndexStore;
   let changeLog: StagedChangeLog;
   let objectStore: StagedObjectStore;
@@ -116,11 +114,11 @@ describe("delivery surface /profiles/{id}/files against LocalStack S3 + DDB", ()
   async function fetchPage(
     target: Hono<{ Variables: FilesRouterVariables }>,
     profileId: string,
-    nextToken: string | null,
+    after: string | null,
     limit?: number,
   ): Promise<FeedBody> {
     const params = [limit === undefined ? "" : `limit=${String(limit)}`];
-    if (nextToken !== null) params.push(`nextToken=${encodeURIComponent(nextToken)}`);
+    if (after !== null) params.push(`after=${encodeURIComponent(after)}`);
     const query = params.filter((part) => part !== "").join("&");
     const response = await target.request(
       `/profiles/${profileId}/files${query === "" ? "" : `?${query}`}`,
@@ -192,7 +190,7 @@ describe("delivery surface /profiles/{id}/files against LocalStack S3 + DDB", ()
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("M6: feed-issued presigned GET downloads the real object with a filename override", async () => {

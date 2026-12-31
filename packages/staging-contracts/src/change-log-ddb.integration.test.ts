@@ -25,7 +25,7 @@ function change(overrides: Partial<StagedChangeInput> = {}): StagedChangeInput {
 }
 
 describe("change log against LocalStack DynamoDB", () => {
-  let container: StartedTestContainer;
+  let container: StartedTestContainer | undefined;
   let client: DynamoDBDocumentClient;
   let log: DynamoDBStagedChangeLog;
 
@@ -69,7 +69,7 @@ describe("change log against LocalStack DynamoDB", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await container.stop();
+    await container?.stop();
   }, 30_000);
 
   it("orders by seq, not by itemId, across a page that crosses the single-digit boundary", async () => {

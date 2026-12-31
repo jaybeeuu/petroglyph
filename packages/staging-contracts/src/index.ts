@@ -6,7 +6,12 @@ export {
 } from "./events.js";
 export type { FileStagedData, FileDeletedData } from "./events.js";
 export { eTagSchema } from "./e-tag.js";
-export { deriveStagingKey, deriveStagingPrefix, STAGING_LAYOUT_VERSION } from "./keys.js";
+export {
+  deriveStagingKey,
+  deriveStagingPrefix,
+  isStagingKeyForProfile,
+  STAGING_LAYOUT_VERSION,
+} from "./keys.js";
 export { detectType } from "./type.js";
 export type { MimeType } from "./type.js";
 export { stage } from "./stage.js";
@@ -18,6 +23,7 @@ export type {
   StagedObjectStorePresignGetOptions,
   StagedObjectStorePutResult,
 } from "./object-store.js";
+export { batchDeleteItems } from "./batch-delete-ddb.js";
 export { stagedRecordSchema } from "./record.js";
 export type { StagedRecord } from "./record.js";
 export {

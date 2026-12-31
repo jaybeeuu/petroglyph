@@ -4,19 +4,19 @@ import { createProfilePurgeHandler } from "./profile-purge-lambda.js";
 
 function createStreamRecord(options: {
   eventName: "INSERT" | "MODIFY" | "REMOVE";
-  sequenceNumber: string;
+  sequenceNumber?: string;
   newImage?: { [attribute: string]: { S: string } };
   oldImage?: { [attribute: string]: { S: string } };
 }): DynamoDBRecord {
   return {
-    eventID: `event-${options.sequenceNumber}`,
+    eventID: `event-${options.sequenceNumber ?? "missing"}`,
     eventName: options.eventName,
     eventVersion: "1.1",
     eventSource: "aws:dynamodb",
     awsRegion: "eu-west-2",
     dynamodb: {
       ApproximateCreationDateTime: 1_700_000_000,
-      SequenceNumber: options.sequenceNumber,
+      ...(options.sequenceNumber === undefined ? {} : { SequenceNumber: options.sequenceNumber }),
       SizeBytes: 100,
       StreamViewType: "NEW_AND_OLD_IMAGES",
       ...(options.newImage === undefined ? {} : { NewImage: options.newImage }),
@@ -40,13 +40,12 @@ function profileImage(deletedAt?: string): { [attribute: string]: { S: string } 
   };
 }
 
-describe("profile purge handler", () => {
+describe("profile purge stream handler", () => {
   const PROFILE = { userId: "user-1", profileId: "profile-1" };
 
-  it("purges the profile a deletion transition names and marks it purged once complete", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "complete" });
-    const markPurged = vi.fn().mockResolvedValue("purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
+  it("enqueues one purge message for a deletion transition and acknowledges the record", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
     const response = await handler(
       createStreamEvent([
@@ -59,15 +58,14 @@ describe("profile purge handler", () => {
       ]),
     );
 
-    expect(purge).toHaveBeenCalledWith(PROFILE);
-    expect(markPurged).toHaveBeenCalledWith(PROFILE);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(PROFILE);
     expect(response.batchItemFailures).toEqual([]);
   });
 
-  it("does not purge on a rename, an edit or a later change to a deleted profile", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "complete" });
-    const markPurged = vi.fn().mockResolvedValue("purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
+  it("does not enqueue on a rename of a live profile", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
     const response = await handler(
       createStreamEvent([
@@ -77,6 +75,38 @@ describe("profile purge handler", () => {
           oldImage: profileImage(),
           newImage: { ...profileImage(), name: { S: "Renamed" } },
         }),
+      ]),
+    );
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("does not enqueue on an edit of a live profile that leaves deletedAt unset", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
+        createStreamRecord({
+          eventName: "MODIFY",
+          sequenceNumber: "1",
+          oldImage: profileImage(),
+          newImage: { ...profileImage(), sourceFolderPath: { S: "other" } },
+        }),
+      ]),
+    );
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("does not enqueue on a later change to an already-deleted profile", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
         createStreamRecord({
           eventName: "MODIFY",
           sequenceNumber: "2",
@@ -86,19 +116,30 @@ describe("profile purge handler", () => {
       ]),
     );
 
-    expect(purge).not.toHaveBeenCalled();
-    expect(markPurged).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
     expect(response.batchItemFailures).toEqual([]);
   });
 
-  it("ignores an INSERT and a REMOVE of a profile row", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "complete" });
-    const markPurged = vi.fn().mockResolvedValue("purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
+  it("ignores an INSERT of a profile row", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
     const response = await handler(
       createStreamEvent([
         createStreamRecord({ eventName: "INSERT", sequenceNumber: "1", newImage: profileImage() }),
+      ]),
+    );
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("ignores a REMOVE of a profile row", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
         createStreamRecord({
           eventName: "REMOVE",
           sequenceNumber: "2",
@@ -107,15 +148,13 @@ describe("profile purge handler", () => {
       ]),
     );
 
-    expect(purge).not.toHaveBeenCalled();
-    expect(markPurged).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
     expect(response.batchItemFailures).toEqual([]);
   });
 
   it("skips a record whose image carries no usable profileId", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "complete" });
-    const markPurged = vi.fn().mockResolvedValue("purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
     const response = await handler(
       createStreamEvent([
@@ -128,15 +167,13 @@ describe("profile purge handler", () => {
       ]),
     );
 
-    expect(purge).not.toHaveBeenCalled();
-    expect(markPurged).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
     expect(response.batchItemFailures).toEqual([]);
   });
 
-  it("does not purge when OldImage is missing or unparseable (fails closed)", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "complete" });
-    const markPurged = vi.fn().mockResolvedValue("purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
+  it("does not enqueue when OldImage is missing or unparseable (fails closed)", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
     const response = await handler(
       createStreamEvent([
@@ -154,18 +191,43 @@ describe("profile purge handler", () => {
       ]),
     );
 
-    expect(purge).not.toHaveBeenCalled();
-    expect(markPurged).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
     expect(response.batchItemFailures).toEqual([]);
   });
 
-  it("hands an exhausted purge back to the stream without marking it purged", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "exhausted" });
-    const markPurged = vi.fn().mockResolvedValue("purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
+  it("acknowledges a record when the enqueue fails and the record has no sequence number", async () => {
+    const enqueue = vi.fn().mockRejectedValue(new Error("SQS unavailable"));
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
 
     const response = await handler(
       createStreamEvent([
+        createStreamRecord({
+          eventName: "MODIFY",
+          oldImage: profileImage(),
+          newImage: profileImage("2024-05-05T00:00:00.000Z"),
+        }),
+      ]),
+    );
+
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(response.batchItemFailures).toEqual([]);
+  });
+
+  it("fails the stream record for retry when the enqueue fails, leaving the rest acknowledged", async () => {
+    const enqueue = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("SQS unavailable"));
+    const handler = createProfilePurgeHandler({ enqueue, log: () => undefined });
+
+    const response = await handler(
+      createStreamEvent([
+        createStreamRecord({
+          eventName: "MODIFY",
+          sequenceNumber: "41",
+          oldImage: profileImage(),
+          newImage: profileImage("2024-05-05T00:00:00.000Z"),
+        }),
         createStreamRecord({
           eventName: "MODIFY",
           sequenceNumber: "42",
@@ -175,66 +237,7 @@ describe("profile purge handler", () => {
       ]),
     );
 
-    expect(markPurged).not.toHaveBeenCalled();
+    expect(enqueue).toHaveBeenCalledTimes(2);
     expect(response.batchItemFailures).toEqual([{ itemIdentifier: "42" }]);
-  });
-
-  it("hands a failed purge back to the stream", async () => {
-    const purge = vi.fn().mockRejectedValue(new Error("S3 unavailable"));
-    const markPurged = vi.fn().mockResolvedValue("purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
-
-    const response = await handler(
-      createStreamEvent([
-        createStreamRecord({
-          eventName: "MODIFY",
-          sequenceNumber: "43",
-          oldImage: profileImage(),
-          newImage: profileImage("2024-05-05T00:00:00.000Z"),
-        }),
-      ]),
-    );
-
-    expect(markPurged).not.toHaveBeenCalled();
-    expect(response.batchItemFailures).toEqual([{ itemIdentifier: "43" }]);
-  });
-
-  it("treats an already-purged profile as a completed purge without reporting a failure", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "complete" });
-    const markPurged = vi.fn().mockResolvedValue("already-purged");
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
-
-    const response = await handler(
-      createStreamEvent([
-        createStreamRecord({
-          eventName: "MODIFY",
-          sequenceNumber: "45",
-          oldImage: profileImage(),
-          newImage: profileImage("2024-05-05T00:00:00.000Z"),
-        }),
-      ]),
-    );
-
-    expect(markPurged).toHaveBeenCalledWith(PROFILE);
-    expect(response.batchItemFailures).toEqual([]);
-  });
-
-  it("hands a failed purgedAt write back to the stream", async () => {
-    const purge = vi.fn().mockResolvedValue({ status: "complete" });
-    const markPurged = vi.fn().mockRejectedValue(new Error("DynamoDB unavailable"));
-    const handler = createProfilePurgeHandler({ purge, markPurged, log: () => undefined });
-
-    const response = await handler(
-      createStreamEvent([
-        createStreamRecord({
-          eventName: "MODIFY",
-          sequenceNumber: "44",
-          oldImage: profileImage(),
-          newImage: profileImage("2024-05-05T00:00:00.000Z"),
-        }),
-      ]),
-    );
-
-    expect(response.batchItemFailures).toEqual([{ itemIdentifier: "44" }]);
   });
 });

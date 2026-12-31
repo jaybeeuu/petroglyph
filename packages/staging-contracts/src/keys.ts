@@ -39,6 +39,15 @@ export function deriveStagingPrefix(input: { profileId: string }): string {
 }
 
 /**
+ * Whether a stored key sits under the profile's own staging subtree. Every
+ * delete and presign outside purge checks this first, so a forged or corrupt
+ * row cannot reach another profile's object.
+ */
+export function isStagingKeyForProfile(input: { profileId: string; s3Key: string }): boolean {
+  return input.s3Key.startsWith(deriveStagingPrefix({ profileId: input.profileId }));
+}
+
+/**
  * staging/v1/<profileId>/<relativePath>/<name> — the layout version lives in
  * the key so layout changes are additive (never a coordinated deploy).
  * `name` is kept verbatim; no extension surgery.

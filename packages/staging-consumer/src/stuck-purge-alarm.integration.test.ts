@@ -87,7 +87,7 @@ describe("stuck-purge alarm against LocalStack sync_profiles", () => {
     const candidates = await scanner.scanPurgeCandidates();
 
     expect(candidates.map((candidate) => candidate.profileId).sort()).toEqual(["recent", "stuck"]);
-  });
+  }, 30_000);
 
   it("publishes one stuck profile when the scan sees one deletion older than an hour", async () => {
     const publishStuckPurgeCount = vi.fn().mockResolvedValue(undefined);
@@ -100,5 +100,5 @@ describe("stuck-purge alarm against LocalStack sync_profiles", () => {
     await handler();
 
     expect(publishStuckPurgeCount).toHaveBeenCalledWith(1);
-  });
+  }, 30_000);
 });

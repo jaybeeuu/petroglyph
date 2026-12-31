@@ -112,7 +112,7 @@ The line drawn: a step is covered by executing it whenever it ends in a command 
 
 An idle QA still costs money. A Lambda SQS event source mapping long-polls its queue whether or not a message exists, and **every empty receive is a billed request**: polling measured 937,587 empty receives a month across both workspaces against a 1,000,000/month free tier ([Auditing idle SQS requests](#auditing-idle-sqs-requests)). The mappings are therefore Terraform-managed state, not a manual afterthought — `enabled = local.sqs_esm_enabled`, which resolves to `false` in the `qa` workspace while `var.qa_quiesced` keeps its default of `true`. The local only honours the variable for the `qa` workspace, so production's four SQS mappings are enabled whatever the variable says.
 
-Four mappings are covered (`processor_ingest_queue`, `sync_worker_queue`, `adapter_delta_trigger_queue`, `staging_dispatch_staged_events`). The three DynamoDB-stream mappings (`event_log`, `sync_profiles`, `sync_jobs`) are not: stream polling is not billed, and disabling it risks a stale iterator. The `sync_profiles` one drives the profile purge janitor, so a quiesced QA still cleans up after a deleted profile.
+Four mappings are covered (`processor_ingest_queue`, `adapter_delta_trigger_queue`, `staging_dispatch_staged_events`, `profile_purge_worker_queue`). The two DynamoDB-stream mappings (`event_log`, `sync_profiles`) are not: stream polling is not billed, and disabling it risks a stale iterator. The `sync_profiles` one feeds the profile-purge stream handler, which enqueues to the purge queue; because the purge worker's SQS mapping is quiesced with the rest, a deleted profile waits in that queue while QA is quiesced instead of being purged.
 
 **Normal operation is automatic.** `deploy-qa` applies with `-var="qa_quiesced=false"` so the deployed smoke runs against live mappings, then the `quiesce-qa` job re-applies the QA workspace with the default after `smoke-qa` (`if: always()`, so a failed smoke still leaves QA quiet). `quiesce-qa` does not gate `deploy-production`; it is cost hygiene, not correctness.
 
@@ -150,17 +150,17 @@ terraform workspace select qa
 terraform apply -refresh=false -var="qa_quiesced=false" \
   -var="api_zip_s3_bucket=<LAMBDA_ARTIFACT_BUCKET>" -var="api_zip_s3_key=<current key>" \
   -target=aws_lambda_event_source_mapping.processor_ingest_queue \
-  -target=aws_lambda_event_source_mapping.sync_worker_queue \
   -target=aws_lambda_event_source_mapping.adapter_delta_trigger_queue \
-  -target=aws_lambda_event_source_mapping.staging_dispatch_staged_events
+  -target=aws_lambda_event_source_mapping.staging_dispatch_staged_events \
+  -target=aws_lambda_event_source_mapping.profile_purge_worker_queue
 
 # Quiesce again when finished (the default, so dropping the flag is enough).
 terraform apply -refresh=false \
   -var="api_zip_s3_bucket=<LAMBDA_ARTIFACT_BUCKET>" -var="api_zip_s3_key=<current key>" \
   -target=aws_lambda_event_source_mapping.processor_ingest_queue \
-  -target=aws_lambda_event_source_mapping.sync_worker_queue \
   -target=aws_lambda_event_source_mapping.adapter_delta_trigger_queue \
-  -target=aws_lambda_event_source_mapping.staging_dispatch_staged_events
+  -target=aws_lambda_event_source_mapping.staging_dispatch_staged_events \
+  -target=aws_lambda_event_source_mapping.profile_purge_worker_queue
 ```
 
 Do not disable the mappings in the AWS console — that is drift the next `terraform apply` reverts. Change `var.qa_quiesced` through Terraform so the state and the account agree.
@@ -260,11 +260,12 @@ DLQ depth is the SQS metric `ApproximateNumberOfMessagesVisible`. One loop cover
 ```sh
 for queue in \
   petroglyph-ingest-dlq-production \
-  petroglyph-sync-jobs-dlq-production \
   petroglyph-staged-events-dlq-production.fifo \
   petroglyph-delta-trigger-dlq-production.fifo \
-  petroglyph-ingest-dlq-qa petroglyph-sync-jobs-dlq-qa \
-  petroglyph-staged-events-dlq-qa.fifo petroglyph-delta-trigger-dlq-qa.fifo; do
+  petroglyph-profile-purge-dlq-production \
+  petroglyph-ingest-dlq-qa \
+  petroglyph-staged-events-dlq-qa.fifo petroglyph-delta-trigger-dlq-qa.fifo \
+  petroglyph-profile-purge-dlq-qa; do
   url=$(aws sqs get-queue-url --region eu-west-2 --profile petroglyph-admin \
     --queue-name "$queue" --query QueueUrl --output text 2>/dev/null) \
     || { echo "$queue absent"; continue; }
@@ -297,7 +298,7 @@ Every SSM parameter is namespaced by Terraform workspace: `/petroglyph/<workspac
 - **Granular policy**: the deploy managed policies (`petroglyph-github-actions-deploy-production` and its `-workloads` sibling) are explicit-actions-only. Never add `"Action": "*"`. The workload statements — `DynamoDbProjectTables`, `LambdaProjectFunctions`, `ProjectQueues` — grant on **environment-scoped wildcards** (`table/petroglyph-*-<env>`, `function:petroglyph-*-<env>`, queue `petroglyph-*-<env>(.fifo)`) so a new table, function or queue needs no bootstrap run and no policy edit. The policy is per environment, so the wildcard cannot reach the other environment; `petroglyph-terraform-locks` is named explicitly because its name carries no environment. Everything outside those statements is named by hand, and a new _kind_ of resource or AWS service still extends `bootstrap.sh`. Statements whose actions cannot be resource-scoped (for example `dynamodb:ListTables`, `logs:DescribeLogGroups`) use `"Resource": "*"`, which is unavoidable. The authored permission set exceeds IAM's 6144-character managed-policy limit, so `bootstrap.sh` splits it across the two policies by SID (`WORKLOAD_SIDS`); a new statement lands on the platform policy unless its SID is added there.
 - **Event-source-mapping ARNs are mostly scoped, with two unscopable actions**: `LambdaProjectFunctions` and `ProjectQueues` use the environment-scoped wildcard above. `LambdaEventSourceMappings` scopes to `arn:aws:lambda:eu-west-2:<ACCOUNT_ID>:event-source-mapping:*` for `DeleteEventSourceMapping`, `GetEventSourceMapping`, `ListTags`, `TagResource`, `UntagResource` and `UpdateEventSourceMapping`. The Lambda API does not support resource-level permissions for `CreateEventSourceMapping` or `ListEventSourceMappings`, so those two actions live in the separate `LambdaEventSourceMappingUnscopable` statement under `"Resource": "*"`. Revisit it if AWS adds a resource-level or tag condition for create.
 - **Resource additions**: a new table, Lambda function or SQS queue under `packages/infra/*.tf` needs no `bootstrap.sh` change — the workload wildcards cover it. A new **kind** of resource or AWS service must add the required ARNs and actions to `bootstrap.sh` in the same commit, and the `Deploy-policy drift` check will hold the PR until `bootstrap.sh` is re-run.
-- **`ProjectCloudWatchAlarms` outlives the alarms it was written for**: `packages/infra` defines one `aws_cloudwatch_metric_alarm` — the hourly stuck-purge alarm — which is metric-only by accepted decision: it has no `alarm_actions`, and `packages/infra` defines no `aws_sns_topic`, so it notifies nobody. Wave-2 `petroglyph-n20i.23` replaces the 1000-retry stream handoff with an SQS handoff. `bootstrap.sh` still grants its six `cloudwatch:*` actions; they stay so that re-adding a CloudWatch alarm is a Terraform-only change, with no bootstrap edit and no policy re-run — see the [re-enable path](../ARCHITECTURE.md#observability).
+- **`ProjectCloudWatchAlarms` outlives the alarms it was written for**: `packages/infra` defines one `aws_cloudwatch_metric_alarm` — the hourly stuck-purge alarm — which is metric-only by accepted decision: it has no `alarm_actions`, and `packages/infra` defines no `aws_sns_topic`, so it notifies nobody. Petroglyph-n20i.23 has replaced the 1000-retry stream handoff with an SQS handoff. `bootstrap.sh` still grants its six `cloudwatch:*` actions; they stay so that re-adding a CloudWatch alarm is a Terraform-only change, with no bootstrap edit and no policy re-run — see the [re-enable path](../ARCHITECTURE.md#observability).
 - **The `delta-states` table retires under the workload wildcard**: `packages/infra/dynamodb.tf` no longer declares `aws_dynamodb_table.delta_states` (2026-11-22, `petroglyph-n20i.11`), so the next deploy destroys it. `DynamoDbProjectTables` grants on the environment-scoped wildcard `table/petroglyph-*-<workspace>`, which already covers `petroglyph-delta-states-<workspace>` for `DeleteTable`; no explicit ARN is needed, and none should be added.
 - **Single source of truth**: `bootstrap.sh` is the source of truth for the deploy policy; the live policy converges to the checked-in document via the node drift-check (commit 4a888fb). Re-run `bootstrap.sh` after any policy change.
 - **Terraform checks run at PR time**: `.github/workflows/terraform.yml` runs on pull requests that touch `packages/infra/**/*.tf` and performs `terraform fmt -check`, `terraform init`, `terraform validate` and a read-only `terraform plan -refresh=false -lock=false -detailed-exitcode` with the same `-var` set as the CD apply (non-empty artifact bucket, placeholder keys). The plan diff is posted to the PR as a collapsed comment that is updated in place. The job fails only when the plan itself errors — exit code 2 (changes present) is the normal outcome for an infra PR. Formatting drift in files the PR does not touch is reported as a warning rather than a failure, so pre-existing drift does not block unrelated changes.
@@ -341,7 +342,7 @@ Until `AWS_PLAN_ROLE_ARN` is set, the terraform plan job skips cleanly rather th
 
 Petroglyph Lambdas are deployed from zipped artifacts stored in S3. Any Lambda package must include its runtime dependencies in the zip — bare `node_modules` are **not** deployed.
 
-- **Bundled Lambdas (ESM)**: The API, ingest-onedrive, sync-worker, sync-relay, processor, staging-consumer (staging forwarder, dispatch consumer and profile purge) and staging-delivery Lambdas are bundled with esbuild to **ESM** output so runtime dependencies (for example `zod`) are included. The ingest-onedrive zip carries **two esbuild entries** — the webhook receiver (`dist/index.handler`) and the OneDrive adapter (`dist/lambda.handler`) — from a single `pnpm package` run. The staging-consumer zip likewise carries **three esbuild entries** — the forwarder (`dist/lambda.handler`), the dispatch consumer (`dist/dispatch-lambda.handler`) and the profile purge janitor (`dist/profile-purge-lambda.handler`).
+- **Bundled Lambdas (ESM)**: The API, ingest-onedrive, processor, staging-consumer (staging forwarder, dispatch consumer, profile-purge stream handler, profile-purge worker and stuck-purge alarm) and staging-delivery Lambdas are bundled with esbuild to **ESM** output so runtime dependencies (for example `zod`) are included. The ingest-onedrive zip carries **two esbuild entries** — the webhook receiver (`dist/index.handler`) and the OneDrive adapter (`dist/lambda.handler`) — from a single `pnpm package` run. The staging-consumer zip likewise carries **five esbuild entries** — the forwarder (`dist/lambda.handler`), the dispatch consumer (`dist/dispatch-lambda.handler`), the profile-purge stream handler (`dist/profile-purge-lambda.handler`), the profile-purge worker (`dist/profile-purge-worker-lambda.handler`) and the stuck-purge alarm (`dist/stuck-purge-alarm-lambda.handler`).
 - **Non-Lambda packages (ESM)**: Keep these as bare **ESM** modules to preserve tree-shaking. Do not emit CommonJS builds.
 - **Packaging entrypoint**: `pnpm package` runs each package’s `package` script (via `--if-present`) before deploy.
 
@@ -364,16 +365,16 @@ Every parameter in `packages/infra/ssm.tf` is read by deployed code, and the tab
 
 ### Who reads what
 
-| Parameter (`/petroglyph/<workspace>/…`) | Read by                                                                                                           | Source                                               | Rotation                                             |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------- |
-| `github/client-id`                      | `api` at cold start                                                                                               | GitHub OAuth App                                     | SSM write, cold start                                |
-| `github/client-secret`                  | `api` at cold start                                                                                               | GitHub OAuth App → _Regenerate_                      | SSM write, cold start                                |
-| `jwt/private-key`                       | `api` at cold start; the QA smoke mints with it                                                                   | generated                                            | SSM write with `jwt/public-key`, cold start          |
-| `jwt/public-key`                        | `api` and `staging-delivery` at cold start                                                                        | derived from the private key                         | write **together** with `jwt/private-key`            |
-| `onedrive/client-id`                    | `api` at cold start; `adapter-onedrive` per invocation; **baked into `processor` and `sync-worker` at plan time** | Entra ID app registration                            | SSM write **and `terraform apply`**, then cold start |
-| `onedrive/client-secret`                | `api`, `processor` and `sync-worker` at cold start; `adapter-onedrive` per invocation                             | Entra ID app registration → _Certificates & secrets_ | SSM write, cold start                                |
+| Parameter (`/petroglyph/<workspace>/…`) | Read by                                                                                         | Source                                               | Rotation                                             |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------- |
+| `github/client-id`                      | `api` at cold start                                                                             | GitHub OAuth App                                     | SSM write, cold start                                |
+| `github/client-secret`                  | `api` at cold start                                                                             | GitHub OAuth App → _Regenerate_                      | SSM write, cold start                                |
+| `jwt/private-key`                       | `api` at cold start; the QA smoke mints with it                                                 | generated                                            | SSM write with `jwt/public-key`, cold start          |
+| `jwt/public-key`                        | `api` and `staging-delivery` at cold start                                                      | derived from the private key                         | write **together** with `jwt/private-key`            |
+| `onedrive/client-id`                    | `api` at cold start; `adapter-onedrive` per invocation; **baked into `processor` at plan time** | Entra ID app registration                            | SSM write **and `terraform apply`**, then cold start |
+| `onedrive/client-secret`                | `api` and `processor` at cold start; `adapter-onedrive` per invocation                          | Entra ID app registration → _Certificates & secrets_ | SSM write, cold start                                |
 
-**Read timing is the part that bites.** `api`, `processor` and `sync-worker` load their SSM parameters once per cold start (a rejected read retries on the next invocation), and `staging-delivery` caches the public key for the life of the process, so writing SSM without a cold start leaves the old value serving traffic. `adapter-onedrive` re-reads on every invocation, so it needs no cold start. The OneDrive client secret is read from SSM at runtime by all four readers; the OneDrive client id in `processor` and `sync-worker` is still baked into their environment from a plan-time data source, which is why rotating `onedrive/client-id` needs an apply.
+**Read timing is the part that bites.** `api` and `processor` load their SSM parameters once per cold start (a rejected read retries on the next invocation), and `staging-delivery` caches the public key for the life of the process, so writing SSM without a cold start leaves the old value serving traffic. `adapter-onedrive` re-reads on every invocation, so it needs no cold start. The OneDrive client secret is read from SSM at runtime by all three readers; the OneDrive client id in `processor` is still baked into its environment from a plan-time data source, which is why rotating `onedrive/client-id` needs an apply.
 
 Force a cold start with a no-op configuration update:
 

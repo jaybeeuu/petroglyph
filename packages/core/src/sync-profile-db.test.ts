@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
-import { GetCommand, UpdateCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { describe, expect, it } from "vitest";
+import { GetCommand, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import type { UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import {
   getProfile,
   listProfiles,
@@ -7,254 +8,399 @@ import {
   putProfile,
   softDeleteProfile,
   updateProfile,
+  type ProfileDocumentClient,
 } from "./sync-profile-db.js";
 import type { SyncProfile } from "./sync-profile.js";
 
 const TABLE_NAME = "test-sync-profiles";
 
-const makeClient = (sendImpl: (cmd: unknown) => unknown): DynamoDBDocumentClient =>
-  ({ send: vi.fn().mockImplementation(sendImpl) }) as unknown as DynamoDBDocumentClient;
+/** The one conditional-failure error shape DynamoDB returns. */
+function createConditionalCheckFailure(): Error {
+  return Object.assign(new Error("The conditional request failed"), {
+    name: "ConditionalCheckFailedException",
+  });
+}
 
-const testProfile: SyncProfile = {
-  profileId: "prof-1",
-  userId: "user-1",
-  name: "My Profile",
-  sourceFolderPath: "/source",
-  pollingIntervalMinutes: 5,
-  enabled: true,
-  active: false,
-  initialSyncEnabled: true,
-  createdAt: "2024-01-01T00:00:00.000Z",
-  updatedAt: "2024-01-01T00:00:00.000Z",
-};
+function createProfile(overrides: Partial<SyncProfile> = {}): SyncProfile {
+  return {
+    profileId: "prof-1",
+    userId: "user-1",
+    name: "My Profile",
+    sourceFolderPath: "source",
+    pollingIntervalMinutes: 5,
+    enabled: true,
+    createdAt: "2024-01-01T00:00:00.000Z",
+    updatedAt: "2024-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+type StoredRow = { [attribute: string]: unknown };
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+/**
+ * A small DynamoDB document-client double for the profile table. It evaluates
+ * the condition and update expressions the real adapter sends, so a test
+ * proves the stored outcome instead of echoing an expression string.
+ */
+class InMemoryProfileTable implements ProfileDocumentClient {
+  readonly #rows = new Map<string, StoredRow>();
+  #nextFailure: Error | undefined;
+  #queryPageSize: number | undefined;
+  queryCalls = 0;
+
+  seed(...profiles: StoredRow[]): void {
+    for (const profile of profiles) {
+      const userId = stringValue(profile["userId"]);
+      const profileId = stringValue(profile["profileId"]);
+      this.#rows.set(this.#key(userId, profileId), { ...profile });
+    }
+  }
+
+  row(userId: string, profileId: string): StoredRow | undefined {
+    const found = this.#rows.get(this.#key(userId, profileId));
+    return found === undefined ? undefined : { ...found };
+  }
+
+  failNext(error: Error): void {
+    this.#nextFailure = error;
+  }
+
+  pageQueriesBy(size: number): void {
+    this.#queryPageSize = size;
+  }
+
+  send(command: GetCommand | PutCommand | QueryCommand | UpdateCommand): Promise<{
+    Item?: { [key: string]: unknown };
+    Items?: { [key: string]: unknown }[];
+    LastEvaluatedKey?: { [key: string]: unknown };
+  }> {
+    const failure = this.#nextFailure;
+    if (failure !== undefined) {
+      this.#nextFailure = undefined;
+      return Promise.reject(failure);
+    }
+
+    if (command instanceof GetCommand) {
+      const key = command.input.Key;
+      const row = this.#rows.get(
+        this.#key(stringValue(key?.["userId"]), stringValue(key?.["profileId"])),
+      );
+      return Promise.resolve(row === undefined ? {} : { Item: { ...row } });
+    }
+
+    if (command instanceof PutCommand) {
+      const item = command.input.Item;
+      if (item === undefined) {
+        return Promise.reject(new Error("PutCommand carried no Item"));
+      }
+      this.seed({ ...item });
+      return Promise.resolve({});
+    }
+
+    if (command instanceof QueryCommand) {
+      this.queryCalls += 1;
+      const input = command.input;
+      const keyMatch = /(\w+)\s*=\s*(:\w+)/.exec(input.KeyConditionExpression ?? "");
+      if (keyMatch === null) {
+        return Promise.reject(
+          new Error(`unexpected key condition ${String(input.KeyConditionExpression)}`),
+        );
+      }
+      const keyAttribute = keyMatch[1] ?? "";
+      const keyPlaceholder = keyMatch[2] ?? "";
+      const keyValue: unknown = input.ExpressionAttributeValues?.[keyPlaceholder];
+      const matching = [...this.#rows.values()]
+        .filter((row) => row[keyAttribute] === keyValue)
+        .filter((row) => this.#filterHolds(input.FilterExpression, row))
+        .sort((left, right) =>
+          stringValue(left["profileId"]).localeCompare(stringValue(right["profileId"])),
+        );
+
+      const startValue: unknown = input.ExclusiveStartKey?.["profileId"];
+      const remaining =
+        typeof startValue !== "string"
+          ? matching
+          : matching.filter((row) => stringValue(row["profileId"]) > startValue);
+      const pageSize = this.#queryPageSize;
+      if (pageSize === undefined) {
+        return Promise.resolve({ Items: remaining.map((row) => ({ ...row })) });
+      }
+      const page = remaining.slice(0, pageSize);
+      const last = page.at(-1);
+      const hasMore = remaining.length > page.length;
+      return Promise.resolve({
+        Items: page.map((row) => ({ ...row })),
+        ...(hasMore && last !== undefined
+          ? { LastEvaluatedKey: { userId: last["userId"], profileId: last["profileId"] } }
+          : {}),
+      });
+    }
+
+    // UpdateCommand
+    const key = command.input.Key;
+    const userId = stringValue(key?.["userId"]);
+    const profileId = stringValue(key?.["profileId"]);
+    const storageKey = this.#key(userId, profileId);
+    const existing = this.#rows.get(storageKey);
+    if (!this.#conditionHolds(command.input.ConditionExpression, existing)) {
+      return Promise.reject(createConditionalCheckFailure());
+    }
+    if (existing === undefined) {
+      return Promise.reject(
+        new Error("an update without a stored row should have failed its condition"),
+      );
+    }
+    this.#applyUpdate(existing, command);
+    return Promise.resolve({});
+  }
+
+  #key(userId: string, profileId: string): string {
+    return `${userId}\u0000${profileId}`;
+  }
+
+  #conditionHolds(expression: string | undefined, row: StoredRow | undefined): boolean {
+    if (expression === undefined) {
+      return true;
+    }
+    for (const match of expression.matchAll(
+      /(attribute_exists|attribute_not_exists)\(([^)]+)\)/g,
+    )) {
+      const predicate = match[1];
+      const attribute = match[2] ?? "";
+      const present = row !== undefined && row[attribute] !== undefined;
+      if (predicate === "attribute_exists" && !present) return false;
+      if (predicate === "attribute_not_exists" && present) return false;
+    }
+    return true;
+  }
+
+  #filterHolds(expression: string | undefined, row: StoredRow): boolean {
+    return this.#conditionHolds(expression, row);
+  }
+
+  #applyUpdate(row: StoredRow, command: UpdateCommand): void {
+    const expression = command.input.UpdateExpression ?? "";
+    const names = command.input.ExpressionAttributeNames ?? {};
+    const values = command.input.ExpressionAttributeValues ?? {};
+    const resolveName = (placeholder: string): string => names[placeholder] ?? placeholder;
+
+    const setMatch = /SET\s+(.+?)(?=\s+REMOVE\b|$)/.exec(expression);
+    if (setMatch !== null) {
+      for (const assignment of (setMatch[1] ?? "").split(",")) {
+        const [namePart, valuePart] = assignment.split("=").map((part) => part.trim());
+        if (namePart === undefined || valuePart === undefined) {
+          throw new Error(`unexpected SET assignment ${assignment}`);
+        }
+        row[resolveName(namePart)] = values[valuePart];
+      }
+    }
+
+    const removeMatch = /REMOVE\s+(.+?)(?=\s+SET\b|$)/.exec(expression);
+    if (removeMatch !== null) {
+      for (const namePart of (removeMatch[1] ?? "").split(",")) {
+        Reflect.deleteProperty(row, resolveName(namePart.trim()));
+      }
+    }
+  }
+}
 
 describe("getProfile", () => {
-  it("returns the profile when found", async () => {
-    const client = makeClient(() => ({ Item: testProfile }));
-    const result = await getProfile(client, TABLE_NAME, "user-1", "prof-1");
-    expect(result).toEqual(testProfile);
+  it("returns the stored profile and null for a missing row", async () => {
+    const table = new InMemoryProfileTable();
+    const profile = createProfile();
+    table.seed(profile);
+
+    await expect(getProfile(table, TABLE_NAME, "user-1", "prof-1")).resolves.toEqual(profile);
+    await expect(getProfile(table, TABLE_NAME, "user-1", "missing")).resolves.toBeNull();
   });
 
-  it("keeps the purge completion marker a purge wrote", async () => {
-    const client = makeClient(() => ({
-      Item: {
-        ...testProfile,
-        deletedAt: "2024-03-03T00:00:00.000Z",
-        purgedAt: "2024-03-03T01:00:00.000Z",
-      },
-    }));
+  it("tolerates a legacy row carrying active and initialSyncEnabled and drops them", async () => {
+    const table = new InMemoryProfileTable();
+    const profile = createProfile();
+    table.seed({ ...profile, active: true, initialSyncEnabled: true });
 
-    const result = await getProfile(client, TABLE_NAME, "user-1", "prof-1");
+    await expect(getProfile(table, TABLE_NAME, "user-1", "prof-1")).resolves.toEqual(profile);
+  });
 
-    expect(result).toMatchObject({
+  it("keeps the purge completion marker a purge wrote on a deleted profile", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed({
+      ...createProfile(),
       deletedAt: "2024-03-03T00:00:00.000Z",
       purgedAt: "2024-03-03T01:00:00.000Z",
     });
-  });
 
-  it("returns null when item not found", async () => {
-    const client = makeClient(() => ({}));
-    const result = await getProfile(client, TABLE_NAME, "user-1", "prof-1");
-    expect(result).toBeNull();
-  });
-
-  it("sends GetCommand with correct keys", async () => {
-    const client = makeClient(() => ({ Item: testProfile }));
-    await getProfile(client, TABLE_NAME, "user-1", "prof-1");
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    expect(send).toHaveBeenCalledOnce();
-    const call = send.mock.calls[0] as [{ input: unknown }];
-    expect(call[0].input).toEqual({
-      TableName: TABLE_NAME,
-      Key: { userId: "user-1", profileId: "prof-1" },
-      ConsistentRead: true,
+    await expect(getProfile(table, TABLE_NAME, "user-1", "prof-1")).resolves.toMatchObject({
+      deletedAt: "2024-03-03T00:00:00.000Z",
+      purgedAt: "2024-03-03T01:00:00.000Z",
     });
   });
 });
 
 describe("listProfiles", () => {
-  it("returns all profiles for a user", async () => {
-    const client = makeClient(() => ({ Items: [testProfile] }));
-    const result = await listProfiles(client, TABLE_NAME, "user-1");
-    expect(result).toEqual([testProfile]);
-  });
-
-  it("returns empty array when no profiles exist", async () => {
-    const client = makeClient(() => ({ Items: [] }));
-    const result = await listProfiles(client, TABLE_NAME, "user-1");
-    expect(result).toEqual([]);
-  });
-
-  it("sends QueryCommand with correct expression", async () => {
-    const client = makeClient(() => ({ Items: [] }));
-    await listProfiles(client, TABLE_NAME, "user-1");
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    const call = send.mock.calls[0] as [{ input: unknown }];
-    expect(call[0].input).toEqual({
-      TableName: TABLE_NAME,
-      KeyConditionExpression: "userId = :userId",
-      FilterExpression: "attribute_not_exists(deletedAt)",
-      ExpressionAttributeValues: { ":userId": "user-1" },
-      ExclusiveStartKey: undefined,
+  it("returns only live profiles for the user", async () => {
+    const table = new InMemoryProfileTable();
+    const live = createProfile({ profileId: "prof-live" });
+    const deleted = createProfile({
+      profileId: "prof-deleted",
+      deletedAt: "2024-03-03T00:00:00.000Z",
     });
+    const otherUser = createProfile({ userId: "user-2", profileId: "prof-other" });
+    table.seed(live, deleted, otherUser);
+
+    await expect(listProfiles(table, TABLE_NAME, "user-1")).resolves.toEqual([live]);
   });
 
-  it("handles multi-page pagination by fetching all pages", async () => {
-    const profile2: SyncProfile = { ...testProfile, profileId: "prof-2" };
-    const lastKey = { userId: "user-1", profileId: "prof-1" };
-    let callCount = 0;
-    const client = makeClient(() => {
-      callCount += 1;
-      if (callCount === 1) {
-        return { Items: [testProfile], LastEvaluatedKey: lastKey };
-      }
-      return { Items: [profile2] };
+  it("returns a user's deleted profiles when the caller asks to include them", async () => {
+    const table = new InMemoryProfileTable();
+    const live = createProfile({ profileId: "prof-a" });
+    const deleted = createProfile({
+      profileId: "prof-b",
+      deletedAt: "2024-03-03T00:00:00.000Z",
     });
+    table.seed(live, deleted);
 
-    const result = await listProfiles(client, TABLE_NAME, "user-1");
+    await expect(
+      listProfiles(table, TABLE_NAME, "user-1", { includeDeleted: true }),
+    ).resolves.toEqual([live, deleted]);
+  });
 
-    expect(result).toEqual([testProfile, profile2]);
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    expect(send).toHaveBeenCalledTimes(2);
-    const secondCall = send.mock.calls[1] as [{ input: { ExclusiveStartKey: unknown } }];
-    expect(secondCall[0].input.ExclusiveStartKey).toEqual(lastKey);
+  it("returns an empty list when the user has no profiles", async () => {
+    const table = new InMemoryProfileTable();
+
+    await expect(listProfiles(table, TABLE_NAME, "user-1")).resolves.toEqual([]);
+  });
+
+  it("follows the query across pages until the result is exhausted", async () => {
+    const table = new InMemoryProfileTable();
+    const first = createProfile({ profileId: "prof-a" });
+    const second = createProfile({ profileId: "prof-b" });
+    table.seed(first, second);
+    table.pageQueriesBy(1);
+
+    await expect(listProfiles(table, TABLE_NAME, "user-1")).resolves.toEqual([first, second]);
+    expect(table.queryCalls).toBe(2);
   });
 });
 
 describe("putProfile", () => {
-  it("sends PutCommand with the profile", async () => {
-    const client = makeClient(() => ({}));
-    await putProfile(client, TABLE_NAME, testProfile);
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    const call = send.mock.calls[0] as [{ input: unknown }];
-    expect(call[0].input).toEqual({
-      TableName: TABLE_NAME,
-      Item: testProfile,
-    });
+  it("stores the whole profile and replaces an existing row", async () => {
+    const table = new InMemoryProfileTable();
+    const original = createProfile();
+    const replacement = createProfile({ name: "Replaced" });
+    table.seed(original);
+
+    await putProfile(table, TABLE_NAME, replacement);
+
+    await expect(getProfile(table, TABLE_NAME, "user-1", "prof-1")).resolves.toEqual(replacement);
   });
 });
 
 describe("updateProfile", () => {
-  it("sets the change on the profile's key without replacing the item", async () => {
-    const client = makeClient(() => ({}));
+  it("updates only the named attributes and leaves every other stored attribute alone", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed({ ...createProfile(), retainedFlag: true, retainedText: "kept" });
 
-    await updateProfile(client, TABLE_NAME, "user-1", "prof-1", {
+    await updateProfile(table, TABLE_NAME, "user-1", "prof-1", {
       name: "Renamed",
       updatedAt: "2024-02-02T00:00:00.000Z",
     });
 
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    const call = send.mock.calls[0] as [{ input: unknown }];
-    expect(call[0].input).toEqual({
-      TableName: TABLE_NAME,
-      Key: { userId: "user-1", profileId: "prof-1" },
-      UpdateExpression: "SET #attribute0 = :value0, #attribute1 = :value1",
-      ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
-      ExpressionAttributeNames: { "#attribute0": "name", "#attribute1": "updatedAt" },
-      ExpressionAttributeValues: { ":value0": "Renamed", ":value1": "2024-02-02T00:00:00.000Z" },
+    expect(table.row("user-1", "prof-1")).toMatchObject({
+      name: "Renamed",
+      updatedAt: "2024-02-02T00:00:00.000Z",
+      retainedFlag: true,
+      retainedText: "kept",
     });
   });
 
-  it("clears an attribute mapped to null with a REMOVE clause", async () => {
-    const client = makeClient(() => ({}));
+  it("clears an attribute mapped to null", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed(createProfile());
 
-    await updateProfile(client, TABLE_NAME, "user-1", "prof-1", { enabled: null });
+    await updateProfile(table, TABLE_NAME, "user-1", "prof-1", { enabled: null });
 
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    const call = send.mock.calls[0] as [{ input: unknown }];
-    expect(call[0].input).toEqual({
-      TableName: TABLE_NAME,
-      Key: { userId: "user-1", profileId: "prof-1" },
-      UpdateExpression: "REMOVE #attribute0",
-      ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
-      ExpressionAttributeNames: { "#attribute0": "enabled" },
-    });
+    expect(table.row("user-1", "prof-1")).not.toHaveProperty("enabled");
   });
 
-  it("guards the update so a missing profile is rejected, not created", async () => {
-    const client = makeClient(() => ({}));
+  it("rejects an update on a missing row instead of creating a partial row", async () => {
+    const table = new InMemoryProfileTable();
 
-    await updateProfile(client, TABLE_NAME, "user-1", "prof-1", { name: "Renamed" });
-
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    const call = send.mock.calls[0] as [{ input: { ConditionExpression?: string } }];
-    expect(call[0].input.ConditionExpression).toBe(
-      "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
-    );
+    await expect(
+      updateProfile(table, TABLE_NAME, "user-1", "missing", { name: "Renamed" }),
+    ).rejects.toMatchObject({ name: "ConditionalCheckFailedException" });
+    expect(table.row("user-1", "missing")).toBeUndefined();
   });
 
-  it("sends no command when no attribute is named", async () => {
-    const client = makeClient(() => ({}));
+  it("rejects an update on a deleted row and leaves it unchanged", async () => {
+    const table = new InMemoryProfileTable();
+    const deleted = {
+      ...createProfile(),
+      deletedAt: "2024-03-03T00:00:00.000Z",
+    };
+    table.seed(deleted);
 
-    await updateProfile(client, TABLE_NAME, "user-1", "prof-1", {});
+    await expect(
+      updateProfile(table, TABLE_NAME, "user-1", "prof-1", { name: "Renamed" }),
+    ).rejects.toMatchObject({ name: "ConditionalCheckFailedException" });
+    expect(table.row("user-1", "prof-1")).toEqual(deleted);
+  });
 
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    expect(send).not.toHaveBeenCalled();
+  it("writes nothing when no attribute is named", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed(createProfile());
+
+    await updateProfile(table, TABLE_NAME, "user-1", "prof-1", {});
+
+    await expect(
+      updateProfile(table, TABLE_NAME, "user-1", "missing", {}),
+    ).resolves.toBeUndefined();
+    expect(table.row("user-1", "missing")).toBeUndefined();
   });
 });
 
 describe("softDeleteProfile", () => {
   const DELETED_AT = "2024-03-03T00:00:00.000Z";
 
-  it("sets deletedAt on a profile that is not deleted yet", async () => {
-    const client = makeClient(() => ({}));
+  it("sets deletedAt on a live profile and reports the row deleted", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed(createProfile());
 
-    const outcome = await softDeleteProfile(client, TABLE_NAME, "user-1", "prof-1", DELETED_AT);
-
-    expect(outcome).toBe("deleted");
-    const { send } = client as unknown as { send: ReturnType<typeof vi.fn> };
-    const call = send.mock.calls[0] as [{ input: unknown }];
-    expect(call[0].input).toEqual({
-      TableName: TABLE_NAME,
-      Key: { userId: "user-1", profileId: "prof-1" },
-      UpdateExpression: "SET #attribute0 = :value0",
-      ConditionExpression: "attribute_exists(userId) AND attribute_not_exists(deletedAt)",
-      ExpressionAttributeNames: { "#attribute0": "deletedAt" },
-      ExpressionAttributeValues: { ":value0": DELETED_AT },
-    });
+    await expect(
+      softDeleteProfile(table, TABLE_NAME, "user-1", "prof-1", DELETED_AT),
+    ).resolves.toBe("deleted");
+    expect(table.row("user-1", "prof-1")).toHaveProperty("deletedAt", DELETED_AT);
   });
 
-  it("reports a profile deleted by an earlier call when the condition fails", async () => {
-    const client = makeClient((command: unknown) => {
-      const name = (command as { constructor: { name: string } }).constructor.name;
-      if (name === "UpdateCommand") {
-        return Promise.reject(
-          Object.assign(new Error("The conditional request failed"), {
-            name: "ConditionalCheckFailedException",
-          }),
-        );
-      }
-      return { Item: { ...testProfile, deletedAt: DELETED_AT } };
-    });
+  it("reports a profile deleted by an earlier call and keeps the first deletedAt", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed({ ...createProfile(), deletedAt: DELETED_AT });
 
-    const outcome = await softDeleteProfile(client, TABLE_NAME, "user-1", "prof-1", DELETED_AT);
-
-    expect(outcome).toBe("already-deleted");
+    await expect(
+      softDeleteProfile(table, TABLE_NAME, "user-1", "prof-1", "2024-04-04T00:00:00.000Z"),
+    ).resolves.toBe("already-deleted");
+    expect(table.row("user-1", "prof-1")).toHaveProperty("deletedAt", DELETED_AT);
   });
 
-  it("reports a profile that is not there when the condition fails", async () => {
-    const client = makeClient((command: unknown) => {
-      const name = (command as { constructor: { name: string } }).constructor.name;
-      if (name === "UpdateCommand") {
-        return Promise.reject(
-          Object.assign(new Error("The conditional request failed"), {
-            name: "ConditionalCheckFailedException",
-          }),
-        );
-      }
-      return {};
-    });
+  it("reports a profile that is not there as missing", async () => {
+    const table = new InMemoryProfileTable();
 
-    const outcome = await softDeleteProfile(client, TABLE_NAME, "user-1", "prof-1", DELETED_AT);
-
-    expect(outcome).toBe("missing");
+    await expect(
+      softDeleteProfile(table, TABLE_NAME, "user-1", "prof-1", DELETED_AT),
+    ).resolves.toBe("missing");
   });
 
   it("rethrows a failure that is not the condition", async () => {
-    const client = makeClient(() => Promise.reject(new Error("throughput exceeded")));
+    const table = new InMemoryProfileTable();
+    table.seed(createProfile());
+    table.failNext(new Error("throughput exceeded"));
 
     await expect(
-      softDeleteProfile(client, TABLE_NAME, "user-1", "prof-1", DELETED_AT),
+      softDeleteProfile(table, TABLE_NAME, "user-1", "prof-1", DELETED_AT),
     ).rejects.toThrow("throughput exceeded");
   });
 });
@@ -264,57 +410,25 @@ describe("markProfilePurged", () => {
   const PURGED_AT = "2024-03-03T01:00:00.000Z";
 
   it("sets purgedAt on a deleted profile that is not purged yet", async () => {
-    let sentUpdate: UpdateCommand | undefined;
-    const client = makeClient((command) => {
-      if (command instanceof UpdateCommand) {
-        sentUpdate = command;
-        return {};
-      }
-      throw new Error("unexpected command");
-    });
+    const table = new InMemoryProfileTable();
+    table.seed({ ...createProfile(), deletedAt: DELETED_AT });
 
-    const outcome = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
-
-    expect(outcome).toBe("purged");
-    expect(sentUpdate?.input).toMatchObject({
-      TableName: TABLE_NAME,
-      Key: { userId: "user-1", profileId: "prof-1" },
-      UpdateExpression: "SET #attribute0 = :value0",
-      ConditionExpression: "attribute_exists(deletedAt) AND attribute_not_exists(purgedAt)",
-      ExpressionAttributeNames: { "#attribute0": "purgedAt" },
-      ExpressionAttributeValues: { ":value0": PURGED_AT },
+    await expect(markProfilePurged(table, TABLE_NAME, "user-1", "prof-1", PURGED_AT)).resolves.toBe(
+      "purged",
+    );
+    expect(table.row("user-1", "prof-1")).toMatchObject({
+      deletedAt: DELETED_AT,
+      purgedAt: PURGED_AT,
     });
   });
 
-  it("is a no-op on a second purge once purgedAt is set", async () => {
-    let storedPurgedAt: string | undefined;
-    const client = makeClient((command) => {
-      if (command instanceof UpdateCommand) {
-        if (storedPurgedAt !== undefined) {
-          return Promise.reject(
-            Object.assign(new Error("The conditional request failed"), {
-              name: "ConditionalCheckFailedException",
-            }),
-          );
-        }
-        storedPurgedAt = PURGED_AT;
-        return {};
-      }
-      if (command instanceof GetCommand) {
-        return {
-          Item: {
-            ...testProfile,
-            deletedAt: DELETED_AT,
-            ...(storedPurgedAt === undefined ? {} : { purgedAt: storedPurgedAt }),
-          },
-        };
-      }
-      throw new Error("unexpected command");
-    });
+  it("is a no-op on a second purge once purgedAt is set, keeping the first timestamp", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed({ ...createProfile(), deletedAt: DELETED_AT });
 
-    const first = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
+    const first = await markProfilePurged(table, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
     const second = await markProfilePurged(
-      client,
+      table,
       TABLE_NAME,
       "user-1",
       "prof-1",
@@ -323,48 +437,34 @@ describe("markProfilePurged", () => {
 
     expect(first).toBe("purged");
     expect(second).toBe("already-purged");
-    expect(storedPurgedAt).toBe(PURGED_AT);
+    expect(table.row("user-1", "prof-1")).toHaveProperty("purgedAt", PURGED_AT);
   });
 
-  it("reports a live profile as not-deleted", async () => {
-    const client = makeClient((command) => {
-      if (command instanceof UpdateCommand) {
-        return Promise.reject(
-          Object.assign(new Error("The conditional request failed"), {
-            name: "ConditionalCheckFailedException",
-          }),
-        );
-      }
-      return { Item: testProfile };
-    });
+  it("reports a live profile as not-deleted without writing purgedAt", async () => {
+    const table = new InMemoryProfileTable();
+    table.seed(createProfile());
 
-    const outcome = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
-
-    expect(outcome).toBe("not-deleted");
+    await expect(markProfilePurged(table, TABLE_NAME, "user-1", "prof-1", PURGED_AT)).resolves.toBe(
+      "not-deleted",
+    );
+    expect(table.row("user-1", "prof-1")).not.toHaveProperty("purgedAt");
   });
 
   it("reports a missing profile as missing", async () => {
-    const client = makeClient((command) => {
-      if (command instanceof UpdateCommand) {
-        return Promise.reject(
-          Object.assign(new Error("The conditional request failed"), {
-            name: "ConditionalCheckFailedException",
-          }),
-        );
-      }
-      return {};
-    });
+    const table = new InMemoryProfileTable();
 
-    const outcome = await markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT);
-
-    expect(outcome).toBe("missing");
+    await expect(markProfilePurged(table, TABLE_NAME, "user-1", "prof-1", PURGED_AT)).resolves.toBe(
+      "missing",
+    );
   });
 
   it("rethrows a failure that is not the condition", async () => {
-    const client = makeClient(() => Promise.reject(new Error("throughput exceeded")));
+    const table = new InMemoryProfileTable();
+    table.seed({ ...createProfile(), deletedAt: DELETED_AT });
+    table.failNext(new Error("throughput exceeded"));
 
     await expect(
-      markProfilePurged(client, TABLE_NAME, "user-1", "prof-1", PURGED_AT),
+      markProfilePurged(table, TABLE_NAME, "user-1", "prof-1", PURGED_AT),
     ).rejects.toThrow("throughput exceeded");
   });
 });

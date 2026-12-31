@@ -154,53 +154,59 @@ async function makePluginWithDestination(destinationVaultPath: string): Promise<
  * A fetch stub for the URLs one sync touches: the sync trigger, GET /files and
  * the presigned download, so one test can drive the whole write path.
  */
+function fetchRequestUrl(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
+
+function fetchStub(
+  implementation: (url: string) => Promise<Response>,
+): ReturnType<typeof vi.fn<typeof fetch>> {
+  return vi
+    .fn<typeof fetch>()
+    .mockImplementation((input) => implementation(fetchRequestUrl(input)));
+}
+
 function stubSyncFetch(files: FeedEntry[]): typeof fetch {
-  return vi.fn((url: string) => {
+  return fetchStub((url) => {
     if (url.includes("/sync-trigger")) return Promise.resolve(queuedTrigger());
     if (url.includes("/files")) {
-      return Promise.resolve({ ok: true, json: () => Promise.resolve({ files, nextToken: null }) });
+      return Promise.resolve(jsonResponse({ files, nextToken: null }));
     }
-    return Promise.resolve({
-      ok: true,
-      arrayBuffer: () => Promise.resolve(new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer),
-    });
-  }) as unknown as typeof fetch;
+    return Promise.resolve(bytesResponse());
+  });
 }
 
 /** A URL that answers with a JSON body. */
 function jsonResponse(body: unknown): Response {
-  return { ok: true, json: () => Promise.resolve(body) } as unknown as Response;
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 /** A URL that answers with PDF bytes. */
 function bytesResponse(): Response {
-  return {
-    ok: true,
-    arrayBuffer: () => Promise.resolve(new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer),
-  } as unknown as Response;
+  return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]));
 }
 
 /** A URL that answers with an error status. */
 function failureResponse(status: number): Response {
-  return { ok: false, status } as unknown as Response;
+  return new Response(null, { status });
 }
 
 /** A URL that answers with a status and a JSON body. */
 function statusResponse(status: number, body: unknown): Response {
-  return {
-    ok: status >= 200 && status < 300,
+  return new Response(JSON.stringify(body), {
     status,
-    json: () => Promise.resolve(body),
-  } as unknown as Response;
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 /** A URL that answers with an error status and a body that is not JSON. */
 function unparseableResponse(status: number): Response {
-  return {
-    ok: false,
-    status,
-    json: () => Promise.reject(new SyntaxError("Unexpected token < in JSON")),
-  } as unknown as Response;
+  return new Response("<html>not json</html>", { status });
 }
 
 /** A `/files` page with nothing left to read. */
@@ -223,11 +229,11 @@ function stubTriggerFetch(
   answer: (url: string) => Promise<Response>,
 ): { files: string[] } {
   const files: string[] = [];
-  global.fetch = vi.fn((url: string) => {
+  global.fetch = fetchStub((url) => {
     if (url.endsWith("/sync-trigger")) return Promise.resolve(trigger);
     if (url.includes("/files")) files.push(url);
     return answer(url);
-  }) as unknown as typeof fetch;
+  });
   return { files };
 }
 
@@ -714,21 +720,17 @@ describe("openOneDriveAuthUrl", () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
     vi.stubGlobal("window", { open: vi.fn() });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ url: "https://onedrive.auth.url" }),
-    });
+    const fetchMock = fetchStub(() =>
+      Promise.resolve(jsonResponse({ url: "https://onedrive.auth.url" })),
+    );
+    global.fetch = fetchMock;
 
     await plugin.openOneDriveAuthUrl();
 
-    expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/onedrive/auth-url",
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: "Bearer jwt-token" }) as unknown as {
-          [key: string]: string;
-        },
-      }),
-    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.petroglyph.page/onedrive/auth-url");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      headers: { Authorization: "Bearer jwt-token" },
+    });
     expect(window.open).toHaveBeenCalledWith("https://onedrive.auth.url", "_blank");
   });
 
@@ -792,29 +794,26 @@ describe("handleOneDriveCallback", () => {
   it("calls POST /onedrive/connect with JWT Bearer and params", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
 
-    global.fetch = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    const fetchMock = fetchStub(() => Promise.resolve(jsonResponse({})));
+    global.fetch = fetchMock;
 
     await plugin.handleOneDriveCallback({ code: "abc", state: "xyz" });
 
-    expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/onedrive/connect",
-      expect.objectContaining({
-        method: "POST",
-        headers: expect.objectContaining({ Authorization: "Bearer jwt-token" }) as unknown as {
-          [key: string]: string;
-        },
-        body: JSON.stringify({ code: "abc", state: "xyz" }),
-      }),
-    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.petroglyph.page/onedrive/connect");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: "POST",
+      headers: { Authorization: "Bearer jwt-token" },
+      body: JSON.stringify({ code: "abc", state: "xyz" }),
+    });
   });
 
   it("prompts for a profile and starts no sync poll when the list is empty", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
     const startSyncPolling = vi.spyOn(plugin, "startSyncPolling").mockImplementation(() => {});
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.endsWith("/profiles")) return Promise.resolve(jsonResponse([]));
       return Promise.resolve(jsonResponse({ status: "connected" }));
-    }) as unknown as typeof fetch;
+    });
 
     await plugin.handleOneDriveCallback({ code: "abc", state: "xyz" });
 
@@ -826,7 +825,7 @@ describe("handleOneDriveCallback", () => {
   it("starts the sync poll and claims only the connection when a profile exists", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
     const startSyncPolling = vi.spyOn(plugin, "startSyncPolling").mockImplementation(() => {});
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.endsWith("/profiles")) {
         return Promise.resolve(
           jsonResponse([
@@ -841,7 +840,7 @@ describe("handleOneDriveCallback", () => {
         );
       }
       return Promise.resolve(jsonResponse({ status: "connected" }));
-    }) as unknown as typeof fetch;
+    });
 
     await plugin.handleOneDriveCallback({ code: "abc", state: "xyz" });
 
@@ -881,21 +880,17 @@ describe("pollStatus", () => {
   it("calls GET /status with JWT Bearer", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", refreshToken: "r", username: "alice" });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ oneDrive: { connected: true } }),
-    });
+    const fetchMock = fetchStub(() =>
+      Promise.resolve(jsonResponse({ oneDrive: { connected: true } })),
+    );
+    global.fetch = fetchMock;
 
     await plugin.pollStatus();
 
-    expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/status",
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: "Bearer jwt-token" }) as unknown as {
-          [key: string]: string;
-        },
-      }),
-    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.petroglyph.page/status");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      headers: { Authorization: "Bearer jwt-token" },
+    });
   });
 
   it("updates oneDriveConnected from response and saves data", async () => {
@@ -1355,6 +1350,25 @@ describe("syncNow", () => {
     expect(recorder.files).toEqual([]);
   });
 
+  it("shows the server message and does not drain when the profile is disabled", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      profileDestinations: { "profile-1": "handwritten" },
+    });
+    const message = "This profile is disabled. Enable it before syncing.";
+    const recorder = stubTriggerFetch(
+      statusResponse(409, { error: { code: "profile_inactive", message } }),
+      () => Promise.resolve(jsonResponse(emptyFeed())),
+    );
+
+    await plugin.syncNow();
+
+    expect(Notice).toHaveBeenCalledWith(message);
+    expect(recorder.files).toEqual([]);
+  });
+
   it("shows the not-connected notice and does not drain when the trigger answers 401", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
@@ -1497,7 +1511,7 @@ describe("syncNow", () => {
     });
     const files: string[] = [];
     let answerTrigger: (response: Response) => void = () => undefined;
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.endsWith("/sync-trigger")) {
         return new Promise<Response>((resolve) => {
           answerTrigger = resolve;
@@ -1505,7 +1519,7 @@ describe("syncNow", () => {
       }
       files.push(url);
       return Promise.resolve(jsonResponse(emptyFeed()));
-    }) as unknown as typeof fetch;
+    });
 
     const sync = plugin.syncNow();
     await vi.advanceTimersByTimeAsync(0);
@@ -1531,7 +1545,7 @@ describe("syncNow", () => {
     plugin.app = { vault };
     const files: string[] = [];
     let answerDrain: (response: Response) => void = () => undefined;
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.endsWith("/sync-trigger")) return Promise.resolve(queuedTrigger());
       if (url.includes("/files")) {
         files.push(url);
@@ -1540,7 +1554,7 @@ describe("syncNow", () => {
         });
       }
       return Promise.resolve(bytesResponse());
-    }) as unknown as typeof fetch;
+    });
 
     const sync = plugin.syncNow();
     await vi.advanceTimersByTimeAsync(0);
@@ -1705,11 +1719,11 @@ describe("syncNow", () => {
       profileDestinations: { "profile-1": "handwritten" },
     });
     const files: string[] = [];
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.endsWith("/sync-trigger")) return Promise.reject(new Error("offline"));
       files.push(url);
       return Promise.resolve(jsonResponse(emptyFeed()));
-    }) as unknown as typeof fetch;
+    });
 
     await runSync(plugin);
 
@@ -1906,6 +1920,30 @@ describe("syncNow", () => {
     expect(feedRequests).toBe(2);
     expect(plugin.data.feedCursors?.["profile-1"]).toBe("stale-cursor");
   });
+
+  it("stops on a 409 profile_inactive without pruning or clearing the stored cursor", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      profileDestinations: { "profile-1": "handwritten" },
+      feedCursors: { "profile-1": "cursor-1" },
+    });
+    const recorder = stubTriggerFetch(queuedTrigger(), (url) => {
+      if (!url.includes("/files")) return Promise.resolve(bytesResponse());
+      return Promise.resolve(
+        statusResponse(409, {
+          error: { code: "profile_inactive", message: "This profile is disabled." },
+        }),
+      );
+    });
+
+    await plugin.syncNow();
+
+    expect(Notice).toHaveBeenCalledWith("Sync stopped: this profile is disabled");
+    expect(recorder.files).toHaveLength(1);
+    expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
+  });
 });
 
 describe("feed sync", () => {
@@ -1955,9 +1993,7 @@ describe("feed sync", () => {
       oneDriveConnected: true,
       feedCursors: { "profile-1": "cursor-1" },
     });
-    global.fetch = vi.fn(() =>
-      Promise.resolve(jsonResponse(emptyFeed())),
-    ) as unknown as typeof fetch;
+    global.fetch = fetchStub(() => Promise.resolve(jsonResponse(emptyFeed())));
 
     await plugin.performSync();
 
@@ -1967,7 +2003,31 @@ describe("feed sync", () => {
     expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
   });
 
-  it("stops polling a deleted profile on a deleted drain and adopts the promoted live profile while /status stays 200", async () => {
+  it("surfaces a disabled profile once on a poll and keeps its cursor", async () => {
+    const { plugin } = await makePlugin({
+      jwt: "jwt-token",
+      oneDriveConnected: true,
+      activeProfileId: "profile-1",
+      profileDestinations: { "profile-1": "handwritten" },
+      feedCursors: { "profile-1": "cursor-1" },
+    });
+    global.fetch = fetchStub(() =>
+      Promise.resolve(
+        statusResponse(409, {
+          error: { code: "profile_inactive", message: "This profile is disabled." },
+        }),
+      ),
+    );
+
+    await plugin.performSync();
+    await plugin.performSync();
+
+    expect(Notice).toHaveBeenCalledTimes(1);
+    expect(Notice).toHaveBeenCalledWith("Sync stopped: this profile is disabled");
+    expect(plugin.data.feedCursors?.["profile-1"]).toBe("cursor-1");
+  });
+
+  it("stops polling a deleted profile on a deleted drain and selects the remaining live profile while /status stays 200", async () => {
     const setIntervalMock = vi.fn().mockReturnValue(101);
     const clearIntervalMock = vi.fn();
     vi.stubGlobal("window", {
@@ -1985,20 +2045,18 @@ describe("feed sync", () => {
           name: "Deleted",
           sourceFolderPath: "old",
           destinationVaultPath: "old",
-          active: true,
         },
         {
           profileId: "profile-2",
           name: "Live",
           sourceFolderPath: "live",
           destinationVaultPath: "live",
-          active: false,
         },
       ],
       profileDestinations: { "profile-1": "old", "profile-2": "live" },
     });
     const feedRequests: string[] = [];
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.endsWith("/status")) {
         return Promise.resolve(
           statusResponse(200, { oneDrive: { connected: true }, oneDriveStatus: "connected" }),
@@ -2006,9 +2064,7 @@ describe("feed sync", () => {
       }
       if (url.endsWith("/profiles")) {
         return Promise.resolve(
-          jsonResponse([
-            { profileId: "profile-2", name: "Live", sourceFolderPath: "live", active: true },
-          ]),
+          jsonResponse([{ profileId: "profile-2", name: "Live", sourceFolderPath: "live" }]),
         );
       }
       if (url.includes("/profiles/profile-1/files")) {
@@ -2020,7 +2076,7 @@ describe("feed sync", () => {
         return Promise.resolve(jsonResponse(emptyFeed()));
       }
       return Promise.resolve(failureResponse(404));
-    }) as unknown as typeof fetch;
+    });
 
     plugin.startSyncPolling();
     await plugin.pollStatus();
@@ -2047,31 +2103,26 @@ describe("feed sync", () => {
     });
 
     const mockPdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url === "string" && url.includes("/files")) {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              files: [
-                {
-                  itemId: "item-1",
-                  name: "note.pdf",
-                  relativePath: "notes/2026",
-                  mimeType: "application/pdf",
-                  s3PresignedUrl: "https://s3.example.com/file.pdf",
-                  createdAt: "2026-04-11T10:00:00Z",
-                },
-              ],
-              nextToken: null,
-            }),
-        });
+        return Promise.resolve(
+          jsonResponse({
+            files: [
+              {
+                itemId: "item-1",
+                name: "note.pdf",
+                relativePath: "notes/2026",
+                mimeType: "application/pdf",
+                s3PresignedUrl: "https://s3.example.com/file.pdf",
+                createdAt: "2026-04-11T10:00:00Z",
+              },
+            ],
+            nextToken: null,
+          }),
+        );
       }
-      return Promise.resolve({
-        ok: true,
-        arrayBuffer: () => Promise.resolve(mockPdfBytes.buffer),
-      });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(new Response(mockPdfBytes.buffer));
+    });
 
     const mockVault = {
       adapter: {
@@ -2106,31 +2157,26 @@ describe("feed sync", () => {
       profileDestinations: { "profile-1": "handwritten" },
     });
 
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url === "string" && url.includes("/files")) {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              files: [
-                {
-                  itemId: "item-1",
-                  name: "note.pdf",
-                  relativePath: "subfolder",
-                  mimeType: "application/pdf",
-                  s3PresignedUrl: "https://s3.example.com/file.pdf",
-                  createdAt: "2026-04-11T10:00:00Z",
-                },
-              ],
-              nextToken: null,
-            }),
-        });
+        return Promise.resolve(
+          jsonResponse({
+            files: [
+              {
+                itemId: "item-1",
+                name: "note.pdf",
+                relativePath: "subfolder",
+                mimeType: "application/pdf",
+                s3PresignedUrl: "https://s3.example.com/file.pdf",
+                createdAt: "2026-04-11T10:00:00Z",
+              },
+            ],
+            nextToken: null,
+          }),
+        );
       }
-      return Promise.resolve({
-        ok: true,
-        arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)),
-      });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(new Response(new ArrayBuffer(4)));
+    });
 
     const mockVault = {
       adapter: {
@@ -2159,31 +2205,26 @@ describe("feed sync", () => {
     });
 
     const currentBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url === "string" && url.includes("/files")) {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              files: [
-                {
-                  itemId: "item-1",
-                  name: "note.pdf",
-                  relativePath: "",
-                  mimeType: "application/pdf",
-                  s3PresignedUrl: "https://s3.example.com/file.pdf",
-                  createdAt: "2026-04-11T10:00:00Z",
-                },
-              ],
-              nextToken: null,
-            }),
-        });
+        return Promise.resolve(
+          jsonResponse({
+            files: [
+              {
+                itemId: "item-1",
+                name: "note.pdf",
+                relativePath: "",
+                mimeType: "application/pdf",
+                s3PresignedUrl: "https://s3.example.com/file.pdf",
+                createdAt: "2026-04-11T10:00:00Z",
+              },
+            ],
+            nextToken: null,
+          }),
+        );
       }
-      return Promise.resolve({
-        ok: true,
-        arrayBuffer: () => Promise.resolve(currentBytes.buffer),
-      });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(new Response(currentBytes.buffer));
+    });
 
     const mockVault = {
       adapter: {
@@ -2204,7 +2245,7 @@ describe("feed sync", () => {
     expect(mockVault.adapter.write).not.toHaveBeenCalled();
   });
 
-  it("pages through the feed using nextToken", async () => {
+  it("pages through the feed using the after sequence", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
@@ -2213,51 +2254,44 @@ describe("feed sync", () => {
     });
 
     let callCount = 0;
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url === "string" && url.includes("/files")) {
         callCount++;
         if (callCount === 1) {
-          return Promise.resolve({
-            ok: true,
-            json: () =>
-              Promise.resolve({
-                files: [
-                  {
-                    itemId: "item-1",
-                    name: "note1.pdf",
-                    relativePath: "",
-                    mimeType: "application/pdf",
-                    s3PresignedUrl: "https://s3.example.com/file1.pdf",
-                    createdAt: "2026-04-11T10:00:00Z",
-                  },
-                ],
-                nextToken: "page-2-cursor",
-              }),
-          });
-        }
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
+          return Promise.resolve(
+            jsonResponse({
               files: [
                 {
-                  itemId: "item-2",
-                  name: "note2.pdf",
+                  itemId: "item-1",
+                  name: "note1.pdf",
                   relativePath: "",
                   mimeType: "application/pdf",
-                  s3PresignedUrl: "https://s3.example.com/file2.pdf",
-                  createdAt: "2026-04-11T11:00:00Z",
+                  s3PresignedUrl: "https://s3.example.com/file1.pdf",
+                  createdAt: "2026-04-11T10:00:00Z",
                 },
               ],
-              nextToken: null,
+              nextToken: "page-2-cursor",
             }),
-        });
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            files: [
+              {
+                itemId: "item-2",
+                name: "note2.pdf",
+                relativePath: "",
+                mimeType: "application/pdf",
+                s3PresignedUrl: "https://s3.example.com/file2.pdf",
+                createdAt: "2026-04-11T11:00:00Z",
+              },
+            ],
+            nextToken: null,
+          }),
+        );
       }
-      return Promise.resolve({
-        ok: true,
-        arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)),
-      });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(new Response(new ArrayBuffer(4)));
+    });
 
     const mockVault = {
       adapter: {
@@ -2275,7 +2309,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=page-2-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=page-2-cursor",
       expect.anything(),
     );
     expect(mockVault.adapter.writeBinary).toHaveBeenCalledTimes(2);
@@ -2297,7 +2331,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(global.fetch).toHaveBeenCalledWith(
-      "https://api.petroglyph.page/profiles/p2/files?nextToken=after-p2",
+      "https://api.petroglyph.page/profiles/p2/files?after=after-p2",
       expect.anything(),
     );
   });
@@ -2312,35 +2346,30 @@ describe("feed sync", () => {
     });
 
     const requestedUrls: string[] = [];
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url !== "string" || !url.includes("/files")) {
-        return Promise.resolve({
-          ok: true,
-          arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)),
-        });
+        return Promise.resolve(new Response(new ArrayBuffer(4)));
       }
       requestedUrls.push(url);
-      if (url.includes("nextToken=stale-cursor")) {
-        return Promise.resolve({ ok: false, status: 400 });
+      if (url.includes("after=stale-cursor")) {
+        return Promise.resolve(failureResponse(400));
       }
-      return Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            files: [
-              {
-                itemId: "item-1",
-                name: "note.pdf",
-                relativePath: "",
-                mimeType: "application/pdf",
-                s3PresignedUrl: "https://s3.example.com/file.pdf",
-                createdAt: "2026-04-11T10:00:00Z",
-              },
-            ],
-            nextToken: null,
-          }),
-      });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(
+        jsonResponse({
+          files: [
+            {
+              itemId: "item-1",
+              name: "note.pdf",
+              relativePath: "",
+              mimeType: "application/pdf",
+              s3PresignedUrl: "https://s3.example.com/file.pdf",
+              createdAt: "2026-04-11T10:00:00Z",
+            },
+          ],
+          nextToken: null,
+        }),
+      );
+    });
 
     const mockVault = {
       adapter: {
@@ -2358,7 +2387,7 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=stale-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=stale-cursor",
       "https://api.petroglyph.page/profiles/profile-1/files",
     ]);
     expect(mockVault.adapter.writeBinary).toHaveBeenCalledWith(
@@ -2385,24 +2414,21 @@ describe("feed sync", () => {
     });
 
     const requestedUrls: string[] = [];
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url !== "string" || !url.includes("/files")) {
-        return Promise.resolve({
-          ok: true,
-          arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)),
-        });
+        return Promise.resolve(new Response(new ArrayBuffer(4)));
       }
       requestedUrls.push(url);
-      if (url.includes(`nextToken=${legacyCursor}`)) {
-        return Promise.resolve({ ok: false, status: 400 });
+      if (url.includes(`after=${legacyCursor}`)) {
+        return Promise.resolve(failureResponse(400));
       }
-      return Promise.resolve({ ok: true, json: () => Promise.resolve(emptyFeed()) });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(jsonResponse(emptyFeed()));
+    });
 
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      `https://api.petroglyph.page/profiles/profile-1/files?nextToken=${legacyCursor}`,
+      `https://api.petroglyph.page/profiles/profile-1/files?after=${legacyCursor}`,
       "https://api.petroglyph.page/profiles/profile-1/files",
     ]);
     expect(plugin.data.feedCursors?.["profile-1"]).toBeUndefined();
@@ -2432,16 +2458,13 @@ describe("feed sync", () => {
       feedCursors: { "profile-1": "old-cursor" },
     });
     const requestedUrls: string[] = [];
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url === "string" && url.includes("/files")) {
         requestedUrls.push(url);
-        return Promise.resolve({
-          ok: true,
-          json: () => Promise.resolve({ files: [], nextToken: null }),
-        });
+        return Promise.resolve(jsonResponse({ files: [], nextToken: null }));
       }
-      return Promise.resolve({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(new Response(new ArrayBuffer(0)));
+    });
 
     await plugin.performSync();
     expect(plugin.data.feedCursors?.["profile-1"]).toBe("old-cursor");
@@ -2449,8 +2472,8 @@ describe("feed sync", () => {
     await plugin.performSync();
 
     expect(requestedUrls).toEqual([
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=old-cursor",
-      "https://api.petroglyph.page/profiles/profile-1/files?nextToken=old-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=old-cursor",
+      "https://api.petroglyph.page/profiles/profile-1/files?after=old-cursor",
     ]);
   });
 
@@ -2462,19 +2485,16 @@ describe("feed sync", () => {
       profileDestinations: { "profile-1": "handwritten" },
     });
     let callCount = 0;
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (typeof url === "string" && url.includes("/files")) {
         callCount++;
         if (callCount === 1) {
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve({ files: [], nextToken: "page-2-cursor" }),
-          });
+          return Promise.resolve(jsonResponse({ files: [], nextToken: "page-2-cursor" }));
         }
-        return Promise.resolve({ ok: false, status: 500 });
+        return Promise.resolve(failureResponse(500));
       }
-      return Promise.resolve({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(new Response(new ArrayBuffer(0)));
+    });
 
     await plugin.performSync();
 
@@ -2819,7 +2839,7 @@ describe("failed downloads", () => {
       profileDestinations: { "profile-1": "handwritten" },
     });
     const filesRequests: string[] = [];
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.includes("/files")) {
         filesRequests.push(url);
         return Promise.resolve(
@@ -2827,7 +2847,7 @@ describe("failed downloads", () => {
         );
       }
       return Promise.resolve(failureResponse(403));
-    }) as unknown as typeof fetch;
+    });
     // @ts-expect-error — minimal stub
     plugin.app = { vault: makeVaultStub() };
 
@@ -2845,7 +2865,7 @@ describe("failed downloads", () => {
       profileDestinations: { "profile-1": "handwritten" },
     });
     let page = 0;
-    global.fetch = vi.fn((url: string) => {
+    global.fetch = fetchStub((url: string) => {
       if (url.includes("/files")) {
         page += 1;
         return Promise.resolve(
@@ -2857,7 +2877,7 @@ describe("failed downloads", () => {
         );
       }
       return Promise.resolve(failureResponse(403));
-    }) as unknown as typeof fetch;
+    });
     // @ts-expect-error — minimal stub
     plugin.app = { vault: makeVaultStub() };
 
@@ -2886,7 +2906,7 @@ describe("sync poller", () => {
       activeProfileId: "profile-1",
       profileDestinations: { "profile-1": "handwritten" },
     });
-    global.fetch = vi.fn().mockResolvedValue(
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse([
         {
           profileId: "profile-1",
@@ -2896,7 +2916,7 @@ describe("sync poller", () => {
           active: true,
         },
       ]),
-    ) as unknown as typeof fetch;
+    );
 
     const setIntervalSpy = vi.spyOn(window, "setInterval");
     await plugin.onload();
@@ -2911,7 +2931,7 @@ describe("sync poller", () => {
       activeProfileId: "profile-1",
       profileDestinations: { "profile-1": "handwritten" },
     });
-    global.fetch = vi.fn().mockResolvedValue(jsonResponse([])) as unknown as typeof fetch;
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse([]));
 
     const setIntervalSpy = vi.spyOn(window, "setInterval");
     await plugin.onload();
@@ -3067,51 +3087,44 @@ describe("loadProfiles", () => {
     expect(plugin.data.feedCursors?.["p2"]).toBeUndefined();
   });
 
-  it("syncs activeProfileId from the profile returned with active: true", async () => {
+  it("selects the first listed profile when no local selection is stored", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token" });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve([
-          {
-            profileId: "p1",
-            name: "Profile 1",
-            sourceFolderPath: "/src",
-            destinationVaultPath: "/dst",
-            active: false,
-          },
-          {
-            profileId: "p2",
-            name: "Profile 2",
-            sourceFolderPath: "/src2",
-            destinationVaultPath: "/dst2",
-            active: true,
-          },
-        ]),
-    });
+    global.fetch = vi.fn().mockResolvedValue(
+      jsonResponse([
+        { profileId: "p1", name: "Profile 1", sourceFolderPath: "/src" },
+        { profileId: "p2", name: "Profile 2", sourceFolderPath: "/src2" },
+      ]),
+    );
+
+    await plugin.loadProfiles();
+
+    expect(plugin.data.activeProfileId).toBe("p1");
+  });
+
+  it("keeps the local activeProfileId across a list read and ignores a legacy server active flag", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p2" });
+
+    global.fetch = vi.fn().mockResolvedValue(
+      jsonResponse([
+        { profileId: "p1", name: "Profile 1", sourceFolderPath: "/src", active: true },
+        { profileId: "p2", name: "Profile 2", sourceFolderPath: "/src2", active: false },
+      ]),
+    );
 
     await plugin.loadProfiles();
 
     expect(plugin.data.activeProfileId).toBe("p2");
   });
 
-  it("does not overwrite activeProfileId when no profile is active in API response", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p1" });
+  it("switches to a listed profile when the local selection is no longer listed", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p2" });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve([
-          {
-            profileId: "p1",
-            name: "Profile 1",
-            sourceFolderPath: "/src",
-            destinationVaultPath: "/dst",
-            active: false,
-          },
-        ]),
-    });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse([{ profileId: "p1", name: "Profile 1", sourceFolderPath: "/src" }]),
+      );
 
     await plugin.loadProfiles();
 
@@ -3144,7 +3157,6 @@ describe("loadProfiles", () => {
         name: "Profile 1",
         sourceFolderPath: "/src",
         destinationVaultPath: "twiy-proof",
-        active: false,
       },
     ]);
   });
@@ -3184,7 +3196,6 @@ describe("loadProfiles", () => {
         name: "Proofs",
         sourceFolderPath: "onyx/proofs",
         destinationVaultPath: "twiy-proof",
-        active: false,
       },
     ]);
   });
@@ -3232,67 +3243,13 @@ describe("setActiveProfile", () => {
     vi.unstubAllGlobals();
   });
 
-  it("does nothing when no jwt is set", async () => {
-    const { plugin } = await makePlugin();
+  it("stores the local selection and saves without calling the API", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token" });
     global.fetch = vi.fn();
+
     await plugin.setActiveProfile("p1");
+
     expect(global.fetch).not.toHaveBeenCalled();
-  });
-
-  it("PUTs the id a profile loaded from the server carries", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn((url: string) => {
-      if (url.endsWith("/profiles")) {
-        return Promise.resolve(
-          jsonResponse([
-            {
-              profileId: "p1",
-              name: "Proofs",
-              sourceFolderPath: "onyx/proofs",
-              destinationVaultPath: "twiy-proof",
-              active: false,
-            },
-          ]),
-        );
-      }
-      return Promise.resolve({ ok: true } as unknown as Response);
-    }) as unknown as typeof fetch;
-
-    await plugin.loadProfiles();
-    const loadedProfileId = plugin.data.profiles?.[0]?.profileId ?? "";
-    await plugin.setActiveProfile(loadedProfileId);
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/profiles/p1"),
-      expect.objectContaining({
-        method: "PUT",
-        body: JSON.stringify({ active: true }),
-      }),
-    );
-    expect(plugin.data.activeProfileId).toBe("p1");
-  });
-
-  it("calls PUT /profiles/{id} with active: true", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue({ ok: true });
-
-    await plugin.setActiveProfile("p1");
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/profiles/p1"),
-      expect.objectContaining({
-        method: "PUT",
-        body: JSON.stringify({ active: true }),
-      }),
-    );
-  });
-
-  it("stores activeProfileId in data and saves", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue({ ok: true });
-
-    await plugin.setActiveProfile("p1");
-
     expect(plugin.data.activeProfileId).toBe("p1");
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(plugin.saveData).toHaveBeenCalledWith(
@@ -3300,54 +3257,23 @@ describe("setActiveProfile", () => {
     );
   });
 
-  it("shows notice on failure", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue({ ok: false });
+  it("works without a JWT because selection is local", async () => {
+    const { plugin } = await makePlugin();
+    global.fetch = vi.fn();
 
     await plugin.setActiveProfile("p1");
 
-    expect(Notice).toHaveBeenCalledWith("Failed to set active profile");
-    expect(plugin.data.activeProfileId).toBeUndefined();
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(plugin.data.activeProfileId).toBe("p1");
   });
 
-  it("shows the server's message, so a 409 reads differently from a 404", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi
-      .fn()
-      .mockResolvedValueOnce(statusResponse(404, { error: "Profile not found" }))
-      .mockResolvedValueOnce(
-        statusResponse(409, {
-          error: "Cannot deactivate the active profile; activate another profile instead",
-        }),
-      ) as unknown as typeof fetch;
+  it("ignores an empty profile id", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p1" });
+    global.fetch = vi.fn();
 
-    await plugin.setActiveProfile("missing");
-    await plugin.setActiveProfile("p1");
+    await plugin.setActiveProfile("");
 
-    const [notFoundNotice, conflictNotice] = Notice.mock.calls.map((call) => call[0]);
-    expect(notFoundNotice).toContain("Profile not found");
-    expect(conflictNotice).toContain("Cannot deactivate the active profile");
-    expect(conflictNotice).not.toBe(notFoundNotice);
-  });
-
-  it("shows a readable message for a 401 instead of the middleware's code", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue(statusResponse(401, { error: "UNAUTHORIZED" }));
-
-    await plugin.setActiveProfile("p1");
-
-    expect(Notice).toHaveBeenCalledWith(
-      "Failed to set active profile: session expired; sign in again",
-    );
-  });
-
-  it("keeps the generic notice when the body is not JSON", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token" });
-    global.fetch = vi.fn().mockResolvedValue(unparseableResponse(404));
-
-    await plugin.setActiveProfile("p1");
-
-    expect(Notice).toHaveBeenCalledWith("Failed to set active profile");
+    expect(plugin.data.activeProfileId).toBe("p1");
   });
 });
 
@@ -3539,15 +3465,13 @@ describe("createProfile", () => {
     expect(plugin.data.profiles).toHaveLength(1);
   });
 
-  it("starts the sync poll when the first profile is created", async () => {
+  it("selects and starts the sync poll when the first profile is created", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token", oneDriveConnected: true });
     global.fetch = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse({ profileId: "p1" }))
       .mockResolvedValueOnce(
-        jsonResponse([
-          { profileId: "p1", name: "My Profile", sourceFolderPath: "/src", active: true },
-        ]),
+        jsonResponse([{ profileId: "p1", name: "My Profile", sourceFolderPath: "/src" }]),
       );
     const setIntervalSpy = vi.spyOn(window, "setInterval");
 
@@ -3557,30 +3481,30 @@ describe("createProfile", () => {
       destinationVaultPath: "/dst",
     });
 
+    expect(plugin.data.activeProfileId).toBe("p1");
     const syncCalls = setIntervalSpy.mock.calls.filter((call) => call[1] === 5 * 60 * 1000);
     expect(syncCalls).toHaveLength(1);
   });
 
-  it("starts no sync poll when the created profile is not active", async () => {
-    const { plugin } = await makePlugin({ jwt: "jwt-token", oneDriveConnected: true });
+  it("keeps the existing local selection when a second profile is created", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "existing" });
     global.fetch = vi
       .fn()
-      .mockResolvedValueOnce(jsonResponse({ profileId: "p1" }))
+      .mockResolvedValueOnce(jsonResponse({ profileId: "p2" }))
       .mockResolvedValueOnce(
         jsonResponse([
-          { profileId: "p1", name: "My Profile", sourceFolderPath: "/src", active: false },
+          { profileId: "existing", name: "Existing", sourceFolderPath: "/old" },
+          { profileId: "p2", name: "Second", sourceFolderPath: "/new" },
         ]),
       );
-    const setIntervalSpy = vi.spyOn(window, "setInterval");
 
     await plugin.createProfile({
-      name: "My Profile",
-      sourceFolderPath: "/src",
+      name: "Second",
+      sourceFolderPath: "/new",
       destinationVaultPath: "/dst",
     });
 
-    const syncCalls = setIntervalSpy.mock.calls.filter((call) => call[1] === 5 * 60 * 1000);
-    expect(syncCalls).toHaveLength(0);
+    expect(plugin.data.activeProfileId).toBe("existing");
   });
 
   it("shows notice and does not call loadProfiles on API failure", async () => {
@@ -3754,13 +3678,13 @@ describe("editProfile", () => {
   it("shows the server's message, so a 409 reads differently from a 404", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token" });
     global.fetch = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(statusResponse(404, { error: "Profile not found" }))
       .mockResolvedValueOnce(
         statusResponse(409, {
           error: "Cannot deactivate the active profile; activate another profile instead",
         }),
-      ) as unknown as typeof fetch;
+      );
 
     await plugin.editProfile("missing", { name: "Renamed" });
     await plugin.editProfile("p1", { name: "Renamed" });
@@ -3865,14 +3789,12 @@ describe("deleteProfile", () => {
         name: "P1",
         sourceFolderPath: "src",
         destinationVaultPath: "",
-        active: false,
       },
       {
         profileId: "p2",
         name: "P2",
         sourceFolderPath: "src2",
         destinationVaultPath: "kept",
-        active: false,
       },
     ]);
   });
@@ -3901,6 +3823,20 @@ describe("deleteProfile", () => {
     expect(plugin.data.activeProfileId).toBe("p2");
   });
 
+  it("selects a remaining profile when the locally selected profile is deleted", async () => {
+    const { plugin } = await makePlugin({ jwt: "jwt-token", activeProfileId: "p1" });
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce(
+        jsonResponse([{ profileId: "p2", name: "P2", sourceFolderPath: "src2" }]),
+      );
+
+    await plugin.deleteProfile("p1");
+
+    expect(plugin.data.activeProfileId).toBe("p2");
+  });
+
   it("shows notice and does not call loadProfiles on API failure", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token" });
     global.fetch = vi.fn().mockResolvedValue({ ok: false });
@@ -3914,11 +3850,11 @@ describe("deleteProfile", () => {
   it("shows the server's message, so a 409 reads differently from a 404", async () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token" });
     global.fetch = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(statusResponse(404, { error: "Profile not found" }))
       .mockResolvedValueOnce(
         statusResponse(409, { error: "Cannot delete a profile that is still syncing" }),
-      ) as unknown as typeof fetch;
+      );
 
     await plugin.deleteProfile("missing");
     await plugin.deleteProfile("p1");
@@ -4049,32 +3985,30 @@ describe("diagnostics log", () => {
       profileDestinations: { "profile-1": "handwritten" },
     });
 
-    global.fetch = vi.fn((url) => {
+    global.fetch = fetchStub((url) => {
       if (
         typeof url === "string" &&
         url.startsWith("https://api.petroglyph.page/profiles/profile-1/files")
       ) {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              files: [
-                {
-                  itemId: "item-1",
-                  name: "note.pdf",
-                  relativePath: "",
-                  mimeType: "application/pdf",
-                  s3PresignedUrl:
-                    "https://petroglyph.blob.core.windows.net/files/note.pdf?sig=capability-secret",
-                  createdAt: "2026-04-11T10:00:00Z",
-                },
-              ],
-              nextToken: null,
-            }),
-        });
+        return Promise.resolve(
+          jsonResponse({
+            files: [
+              {
+                itemId: "item-1",
+                name: "note.pdf",
+                relativePath: "",
+                mimeType: "application/pdf",
+                s3PresignedUrl:
+                  "https://petroglyph.blob.core.windows.net/files/note.pdf?sig=capability-secret",
+                createdAt: "2026-04-11T10:00:00Z",
+              },
+            ],
+            nextToken: null,
+          }),
+        );
       }
-      return Promise.resolve({ ok: false, status: 403 });
-    }) as unknown as typeof fetch;
+      return Promise.resolve(failureResponse(403));
+    });
 
     const files: { [path: string]: string } = {};
     const adapter = {
@@ -4156,7 +4090,7 @@ describe("diagnostics log", () => {
     });
     // @ts-expect-error — minimal stub
     plugin.app = { vault: { adapter } };
-    global.fetch = vi.fn(() => Promise.reject(new Error("offline"))) as unknown as typeof fetch;
+    global.fetch = fetchStub(() => Promise.reject(new Error("offline")));
     await plugin.onload();
     await plugin.performRefresh();
     await vi.advanceTimersByTimeAsync(2000);
@@ -4176,9 +4110,7 @@ describe("diagnostics log", () => {
     });
     // @ts-expect-error — minimal stub
     plugin.app = { vault: { adapter } };
-    global.fetch = vi.fn(() =>
-      Promise.resolve({ ok: false, status: 401 }),
-    ) as unknown as typeof fetch;
+    global.fetch = fetchStub(() => Promise.resolve(failureResponse(401)));
     await plugin.onload();
     await plugin.performRefresh();
     await vi.advanceTimersByTimeAsync(2000);
@@ -4213,9 +4145,7 @@ describe("diagnostics log", () => {
     const { plugin } = await makePlugin({ jwt: "jwt-token" });
     // @ts-expect-error — minimal stub
     plugin.app = { vault: { adapter } };
-    global.fetch = vi.fn(() =>
-      Promise.resolve({ ok: false, status: 502 }),
-    ) as unknown as typeof fetch;
+    global.fetch = fetchStub(() => Promise.resolve(failureResponse(502)));
     await plugin.onload();
     await plugin.handleOneDriveCallback({ code: "code-1", state: "state-1" });
     await vi.advanceTimersByTimeAsync(2000);
@@ -4616,16 +4546,19 @@ describe("version reconciliation", () => {
     });
     const vault = makeVaultStub();
     attachVault(plugin, vault);
+    let feedRequests = 0;
+    let downloadRequests = 0;
     global.fetch = (input) => {
       const url = requestUrl(input);
       if (url.includes("/files")) {
-        const afterCursor = new URL(url).searchParams.get("nextToken");
+        feedRequests += 1;
+        const afterCursor = new URL(url).searchParams.get("after");
         if (afterCursor === null) {
           return Promise.resolve(
             new Response(
               JSON.stringify({
                 files: [makeFeedEntry({ itemId: "item-1", eTag: OLD_VERSION })],
-                nextToken: "seq-2",
+                nextToken: "2",
               }),
             ),
           );
@@ -4639,11 +4572,14 @@ describe("version reconciliation", () => {
           ),
         );
       }
+      downloadRequests += 1;
       return Promise.resolve(new Response("failed", { status: 500 }));
     };
 
     await plugin.performSync();
 
+    expect(feedRequests).toBe(2);
+    expect(downloadRequests).toBe(1);
     expect(plugin.data.feedEtags?.["profile-1"]).toEqual({
       "item-1": recordedVersion(OLD_VERSION),
       "item-later": recordedVersion(OLD_VERSION, "handwritten/later.pdf"),
@@ -4700,7 +4636,7 @@ describe("version reconciliation", () => {
     });
   });
 
-  it("clears every profile's cursor and recorded versions on Full Reset", async () => {
+  it("clears only the selected profile's cursor and recorded versions on Full Reset", async () => {
     const { plugin } = await makePlugin({
       jwt: "jwt-token",
       oneDriveConnected: true,
@@ -4712,14 +4648,14 @@ describe("version reconciliation", () => {
         "profile-2": { "item-2": recordedVersion(OLD_VERSION) },
       },
     });
-    global.fetch = vi
-      .fn()
-      .mockResolvedValue(statusResponse(200, { resetToken: true })) as unknown as typeof fetch;
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
 
     await plugin.fullReset();
 
-    expect(plugin.data.feedCursors).toEqual({});
-    expect(plugin.data.feedEtags).toEqual({});
+    expect(plugin.data.feedCursors).toEqual({ "profile-2": "cursor-2" });
+    expect(plugin.data.feedEtags).toEqual({
+      "profile-2": { "item-2": recordedVersion(OLD_VERSION) },
+    });
   });
 
   it("re-compares bytes for a non-default profile on the drain after Reset Plugin State", async () => {

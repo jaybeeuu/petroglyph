@@ -32,30 +32,6 @@ variable "processor_zip_s3_key" {
   default     = ""
 }
 
-variable "sync_worker_zip_s3_bucket" {
-  description = "S3 bucket containing the sync-worker Lambda deployment zip. Empty string disables the Lambda."
-  type        = string
-  default     = ""
-}
-
-variable "sync_worker_zip_s3_key" {
-  description = "S3 key of the sync-worker Lambda deployment zip. Empty string disables the Lambda."
-  type        = string
-  default     = ""
-}
-
-variable "sync_relay_zip_s3_bucket" {
-  description = "S3 bucket containing the sync-relay Lambda deployment zip. Empty string disables the Lambda."
-  type        = string
-  default     = ""
-}
-
-variable "sync_relay_zip_s3_key" {
-  description = "S3 key of the sync-relay Lambda deployment zip. Empty string disables the Lambda."
-  type        = string
-  default     = ""
-}
-
 variable "forwarder_zip_s3_bucket" {
   description = "S3 bucket containing the staging forwarder Lambda deployment zip. Empty string disables the Lambda."
   type        = string

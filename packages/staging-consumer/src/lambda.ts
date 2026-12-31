@@ -4,6 +4,7 @@ import type { CloudEvent, EventSource } from "@petroglyph/events";
 import { createDdbStreamEventSource } from "./ddb-stream-event-source.js";
 import { forwardStreamRecords } from "./forwarder.js";
 import { createSqsQueue, type Queue } from "./queue.js";
+import { errorLabel } from "./error-label.js";
 
 /**
  * 6.5.2.2 forwarder lambda: event-log DDB Streams → the staging domain's
@@ -29,7 +30,7 @@ export function createForwarderHandler(deps: {
           log,
         });
       } catch (error) {
-        log(`[forwarder] failed to forward row: ${String(error)}`);
+        log(`[forwarder] failed to forward row: ${errorLabel(error)}`);
         const sequenceNumber = record.dynamodb?.SequenceNumber;
         if (sequenceNumber !== undefined) {
           batchItemFailures.push({ itemIdentifier: sequenceNumber });

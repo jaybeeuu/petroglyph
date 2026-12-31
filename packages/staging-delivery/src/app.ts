@@ -8,10 +8,9 @@ import type {
   StagedIndexStore,
   StagedObjectStore,
 } from "@petroglyph/staging-contracts";
-import { Hono } from "hono";
-import { z } from "zod";
+import { Hono, type MiddlewareHandler } from "hono";
 import { decodeFeedCursor, type FeedCursor } from "./cursor.js";
-import { buildFeed, resolveOwnedEntry, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from "./feed.js";
+import { buildFeed, resolveOwnedEntry } from "./feed.js";
 
 export interface FilesRouterVariables {
   userId: string;
@@ -30,23 +29,6 @@ export interface FilesRouterDependencies {
   presignTtlSeconds?: number;
 }
 
-/**
- * The `/files` query. The cursor is `nextToken`, the same name the response
- * body uses, so a caller can echo the token back without translating it.
- * `.strict()` is deliberate: a zod object otherwise strips an unknown key and
- * a misspelled cursor parameter degrades to "start again at page 1".
- */
-const feedQuerySchema = z
-  .object({
-    nextToken: z.string().min(1).optional(),
-    limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
-  })
-  .strict();
-
-type FeedQuery = z.infer<typeof feedQuerySchema>;
-
-type FeedQueryResult = { ok: true; data: FeedQuery } | { ok: false; error: z.ZodError };
-
 /** The profile a page is read from, plus the log seq to resume after. */
 interface FeedScope {
   profileId: string;
@@ -61,6 +43,13 @@ const PROFILE_DELETED = {
   error: {
     code: "profile_deleted",
     message: "This profile has been deleted. Stop syncing it.",
+  },
+};
+
+const PROFILE_DISABLED = {
+  error: {
+    code: "profile_inactive",
+    message: "This profile is disabled. Enable it before syncing.",
   },
 };
 
@@ -80,56 +69,44 @@ function mount<OperationDefinition extends Operation>(
   app: Hono<FilesRouterEnv>,
   operation: OperationDefinition,
   handler: EndpointHandler<OperationDefinition, FilesRouterEnv>,
+  before?: MiddlewareHandler<FilesRouterEnv>,
 ): void {
-  const [first, ...rest] = defineEndpoint(operation, handler);
+  const endpoint = defineEndpoint(operation, handler);
+  const [first, ...rest] = before === undefined ? endpoint : [before, ...endpoint];
   if (first === undefined) {
     throw new Error(`Operation "${operation.id}" produced no handlers`);
   }
   app.on(operation.method.toUpperCase(), toHonoPath(operation.path), first, ...rest);
 }
 
-function parseFeedQuery(query: { [key: string]: string }): FeedQueryResult {
-  const parsed = feedQuerySchema.safeParse(query);
-  return parsed.success ? { ok: true, data: parsed.data } : { ok: false, error: parsed.error };
-}
-
-const FEED_QUERY_CONSTRAINTS: { [field: string]: string } = {
-  nextToken: "must be a non-empty string",
-  limit: `must be an integer between 1 and ${MAX_PAGE_SIZE}`,
-};
-
-/** Reports the offending field and its constraint — never the raw input. */
-function describeFeedQueryError(error: z.ZodError): string {
-  const details = error.issues.map((issue) => {
-    if (issue.code === "unrecognized_keys") {
-      return issue.keys.map((key) => `${key} is not a supported parameter`).join("; ");
-    }
-    const field = issue.path.join(".") || "query";
-    return `${field} ${FEED_QUERY_CONSTRAINTS[field] ?? "is invalid"}`;
-  });
-  return `Invalid files query: ${[...new Set(details)].join("; ")}`;
-}
-
 /**
- * Pins the whole pagination run to the named profile: a cursor naming any other
- * profile — or one this release cannot decode, including a cursor from an older
- * internal format — is rejected, so a cursor cannot silently re-scope the feed
- * to a profile the caller did not name.
+ * Resolves `after` to a change-log seq for the named profile. A bare positive
+ * safe integer is that seq; an opaque cursor must decode and name the same
+ * profile, so a cursor from another profile or an older format answers 400.
  */
-function resolveFeedScope(query: FeedQuery, profileId: string): FeedScope | null {
-  if (query.nextToken === undefined) {
-    return { profileId };
+function parseAfter(value: string, profileId: string): number | null {
+  if (/^[0-9]+$/.test(value)) {
+    const seq = Number(value);
+    return Number.isSafeInteger(seq) && seq >= 1 ? seq : null;
   }
   let decoded: FeedCursor;
   try {
-    decoded = decodeFeedCursor(query.nextToken);
+    decoded = decodeFeedCursor(value);
   } catch {
     return null;
   }
-  if (decoded.profileId !== profileId) {
-    return null;
+  return decoded.profileId === profileId ? decoded.seq : null;
+}
+
+function resolveFeedScope(
+  query: { after?: string | undefined },
+  profileId: string,
+): FeedScope | null {
+  if (query.after === undefined) {
+    return { profileId };
   }
-  return { profileId, after: decoded.seq };
+  const after = parseAfter(query.after, profileId);
+  return after === null ? null : { profileId, after };
 }
 
 function presignTtlOptions(ttlSeconds: number | undefined): { presignTtlSeconds?: number } {
@@ -147,8 +124,8 @@ type ProfileScope =
  * Resolves the profile named in the path. An unknown profile answers `404`; a
  * soft-deleted one answers `410` from the moment `deletedAt` is written, so a
  * deleted profile is never served as an empty feed — the client's prune step
- * would read that as "every file vanished". `enabled` gates the feed, and a
- * disabled profile serves nothing.
+ * would read that as "every file vanished". `enabled` gates the feed too, and
+ * a disabled profile answers `409`, never an empty page.
  */
 async function resolveProfileScope(
   deps: FilesRouterDependencies,
@@ -179,12 +156,12 @@ export function createFilesRouter(deps: FilesRouterDependencies): Hono<{
 }> {
   const app = new Hono<{ Variables: FilesRouterVariables }>();
 
-  mount(app, listFiles, async (input, c) => {
-    // The profile answers first. A deleted profile must stop a client, and a 400
-    // for the query would let the client clear its cursor before it ever reads
-    // the 410, so every profile-scoped route decides the profile before it
-    // validates anything else.
-    const profile = await resolveProfileScope(deps, c.get("userId"), input.params.id);
+  // The profile answers before the query schema validates: a deleted profile
+  // must stop a client, and a 400 for the query would let the client clear its
+  // cursor before it ever reads the 410. The gate runs before the declaration's
+  // validators so the declared query schema still governs the route.
+  const requireServedProfile: MiddlewareHandler<FilesRouterEnv> = async (c, next) => {
+    const profile = await resolveProfileScope(deps, c.get("userId"), c.req.param("id") ?? "");
     if (profile.kind === "missing") {
       return c.json(PROFILE_NOT_FOUND, 404);
     }
@@ -192,30 +169,34 @@ export function createFilesRouter(deps: FilesRouterDependencies): Hono<{
       return c.json(PROFILE_DELETED, 410);
     }
     if (profile.kind === "disabled") {
-      return c.json({ files: [], nextToken: null });
+      return c.json(PROFILE_DISABLED, 409);
     }
+    return next();
+  };
 
-    const query = parseFeedQuery(c.req.query());
-    if (!query.ok) {
-      return c.json({ error: describeFeedQueryError(query.error) }, 400);
-    }
+  mount(
+    app,
+    listFiles,
+    async (input, c) => {
+      const query = input.query;
+      const scope = resolveFeedScope(query, input.params.id);
+      if (scope === null) {
+        return c.json(INVALID_CURSOR, 400);
+      }
 
-    const scope = resolveFeedScope(query.data, profile.profileId);
-    if (scope === null) {
-      return c.json(INVALID_CURSOR, 400);
-    }
-
-    const result = await buildFeed({
-      changeLog: deps.changeLog,
-      index: deps.index,
-      objectStore: deps.objectStore,
-      profileId: scope.profileId,
-      limit: query.data.limit,
-      ...(scope.after === undefined ? {} : { after: scope.after }),
-      ...presignTtlOptions(deps.presignTtlSeconds),
-    });
-    return c.json({ files: result.files, nextToken: result.nextToken });
-  });
+      const result = await buildFeed({
+        changeLog: deps.changeLog,
+        index: deps.index,
+        objectStore: deps.objectStore,
+        profileId: scope.profileId,
+        limit: query.limit,
+        ...(scope.after === undefined ? {} : { after: scope.after }),
+        ...presignTtlOptions(deps.presignTtlSeconds),
+      });
+      return c.json({ files: result.files, nextToken: result.nextToken });
+    },
+    requireServedProfile,
+  );
 
   mount(app, getFile, async (input, c) => {
     const profile = await resolveProfileScope(deps, c.get("userId"), input.params.id);

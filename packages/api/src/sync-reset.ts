@@ -1,7 +1,8 @@
-import { BatchWriteCommand, QueryCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
+import { BatchWriteCommand, DeleteCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { defineEndpoint } from "@petroglyph/contracts/hono";
 import { resetSync } from "@petroglyph/contracts/operations";
-import { listProfiles } from "@petroglyph/core";
+import { getProfile, isDeletedProfile } from "@petroglyph/core";
+import { z } from "zod";
 import type { AppContext } from "./auth-middleware.js";
 import { docClient } from "./db.js";
 import { syncProfilesTableName } from "./tables.js";
@@ -9,10 +10,20 @@ import { syncProfilesTableName } from "./tables.js";
 const BATCH_DELETE_LIMIT = 25;
 const MAX_BATCH_DELETE_ATTEMPTS = 5;
 
-interface FileRecordKey {
-  profileId: string;
-  fileId: string;
-}
+const fileRecordKeySchema = z.object({
+  profileId: z.string().min(1),
+  fileId: z.string().min(1),
+});
+
+type FileRecordKey = z.infer<typeof fileRecordKeySchema>;
+
+const unprocessedDeleteRequestSchema = z.object({
+  DeleteRequest: z.object({
+    Key: fileRecordKeySchema,
+  }),
+});
+
+const unprocessedTableRequestsSchema = z.record(z.string(), z.array(z.unknown()));
 
 interface DynamoKey {
   [key: string]: unknown;
@@ -40,19 +51,8 @@ function parseFileRecordKeys(items: unknown[] | undefined): FileRecordKey[] {
   }
 
   return items.flatMap((item) => {
-    const value = item as { [key: string]: unknown };
-
-    if (
-      typeof item !== "object" ||
-      item === null ||
-      Array.isArray(item) ||
-      typeof value["profileId"] !== "string" ||
-      typeof value["fileId"] !== "string"
-    ) {
-      return [];
-    }
-
-    return [{ profileId: value["profileId"], fileId: value["fileId"] }];
+    const parsed = fileRecordKeySchema.safeParse(item);
+    return parsed.success ? [parsed.data] : [];
   });
 }
 
@@ -60,48 +60,25 @@ function parseUnprocessedFileRecordKeys(
   unprocessedItems: unknown,
   tableName: string,
 ): FileRecordKey[] {
-  if (
-    typeof unprocessedItems !== "object" ||
-    unprocessedItems === null ||
-    Array.isArray(unprocessedItems)
-  ) {
+  const parsedTableRequests = unprocessedTableRequestsSchema.safeParse(unprocessedItems);
+  if (!parsedTableRequests.success) {
     return [];
   }
 
-  const tableRequests = (unprocessedItems as { [key: string]: unknown })[tableName];
-  if (!Array.isArray(tableRequests)) {
-    return [];
-  }
-
+  const tableRequests = parsedTableRequests.data[tableName] ?? [];
   return tableRequests.flatMap((tableRequest) => {
-    if (typeof tableRequest !== "object" || tableRequest === null || Array.isArray(tableRequest)) {
-      return [];
-    }
-
-    const deleteRequest = (tableRequest as { [key: string]: unknown })["DeleteRequest"];
-    if (
-      typeof deleteRequest !== "object" ||
-      deleteRequest === null ||
-      Array.isArray(deleteRequest)
-    ) {
-      return [];
-    }
-
-    const key = (deleteRequest as { [key: string]: unknown })["Key"];
-    if (typeof key !== "object" || key === null || Array.isArray(key)) {
-      return [];
-    }
-
-    const value = key as { [key: string]: unknown };
-    if (typeof value["profileId"] !== "string" || typeof value["fileId"] !== "string") {
-      return [];
-    }
-
-    return [{ profileId: value["profileId"], fileId: value["fileId"] }];
+    const parsedRequest = unprocessedDeleteRequestSchema.safeParse(tableRequest);
+    return parsedRequest.success ? [parsedRequest.data.DeleteRequest.Key] : [];
   });
 }
 
-async function deleteDeltaToken(profileId: string): Promise<void> {
+/**
+ * Deletes the profile's adapter delta cursor so the next walk starts from
+ * scratch. The adapter owns the `delta_tokens` row (`deltaLink` and
+ * `updatedAt`), and the profile-scoped reset is the explicit reset path that
+ * removes it. Deleting a missing row is a successful no-op.
+ */
+async function deleteDeltaCursor(profileId: string): Promise<void> {
   try {
     await docClient().send(
       new DeleteCommand({
@@ -173,13 +150,19 @@ async function deleteFileRecords(profileId: string): Promise<void> {
 }
 
 export const resetSyncEndpoint = defineEndpoint(resetSync, async (input, c: AppContext) => {
-  // Every profile owns its own delta token and file records, so a reset clears
-  // the caller's profiles one by one. A user with no profile has nothing here.
-  const profiles = await listProfiles(docClient(), syncProfilesTableName(), c.get("userId"));
-  for (const profile of profiles) {
-    await deleteDeltaToken(profile.profileId);
-    await deleteFileRecords(profile.profileId);
+  const userId = c.get("userId");
+  const profile = await getProfile(docClient(), syncProfilesTableName(), userId, input.params.id);
+  if (profile === null || profile.userId !== userId) {
+    return c.json({ error: "Profile not found" }, 404);
+  }
+  if (isDeletedProfile(profile)) {
+    return c.json({ error: "This profile has been deleted." }, 410);
   }
 
-  return input.body.scope === "full" ? c.json({ resetToken: true }) : c.json({ resetToken: false });
+  // The profile owns its delta cursor and file records, and nothing else is
+  // touched. Resetting a disabled profile is allowed: it only clears state.
+  await deleteDeltaCursor(profile.profileId);
+  await deleteFileRecords(profile.profileId);
+
+  return new Response(null, { status: 200 });
 });

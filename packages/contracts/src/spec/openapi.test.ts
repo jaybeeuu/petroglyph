@@ -217,6 +217,48 @@ describe("response schemas in the document", () => {
 });
 
 describe("the document generated from the registry", () => {
+  it("describes purgedAt and deletedAt as optional fields of the profile response", () => {
+    const document = buildOpenApiDocument(operations, openApiInfo);
+    const schema =
+      document.paths["/profiles/{id}"]?.get?.responses?.["200"]?.content?.["application/json"]
+        ?.schema;
+
+    expect(schema?.["properties"]).toMatchObject({
+      purgedAt: { type: "string", minLength: 1 },
+      deletedAt: { type: "string", minLength: 1 },
+    });
+    expect(schema?.["required"]).not.toContain("purgedAt");
+    expect(schema?.["required"]).not.toContain("deletedAt");
+  });
+
+  it("emits the feed after and limit query parameters declared by listFiles", () => {
+    const document = buildOpenApiDocument(operations, openApiInfo);
+    const parameters = document.paths["/profiles/{id}/files"]?.get?.parameters;
+
+    expect(parameters).toContainEqual({
+      name: "after",
+      in: "query",
+      required: false,
+      schema: { type: "string", minLength: 1 },
+    });
+    expect(parameters).toContainEqual({
+      name: "limit",
+      in: "query",
+      required: false,
+      schema: { default: 25, type: "integer", minimum: 1, maximum: 100 },
+    });
+  });
+
+  it("serves sync reset under the profile path with no request body or success schema", () => {
+    const document = buildOpenApiDocument(operations, openApiInfo);
+    const resetOperation = document.paths["/profiles/{id}/sync/reset"]?.post;
+
+    expect(document.paths["/sync/reset"]).toBeUndefined();
+    expect(resetOperation?.operationId).toBe("resetSync");
+    expect(resetOperation?.requestBody).toBeUndefined();
+    expect(resetOperation?.responses?.["200"]).toBeUndefined();
+  });
+
   it("gives every operation a response schema", () => {
     const document = buildOpenApiDocument(operations, openApiInfo);
     const withoutSchema = Object.values(document.paths).flatMap((pathItem) =>

@@ -13,8 +13,6 @@ export const syncProfileResponseSchema = z.object({
   sourceFolderPath: z.string().min(1),
   pollingIntervalMinutes: z.number().int().positive(),
   enabled: z.boolean(),
-  active: z.boolean(),
-  initialSyncEnabled: z.boolean(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
   /**
@@ -22,4 +20,9 @@ export const syncProfileResponseSchema = z.object({
    * which still answers `200`; the profile-scoped routes answer `410` instead.
    */
   deletedAt: z.string().min(1).optional(),
+  /**
+   * Set by the purge consumer once the profile's stored content is gone, so a
+   * purged profile read by id still validates against this schema.
+   */
+  purgedAt: z.string().min(1).optional(),
 });

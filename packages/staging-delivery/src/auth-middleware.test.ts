@@ -1,6 +1,5 @@
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { z } from "zod";
 
 /** The mocked DynamoDB call, typed at the edge so a test can read what was asked. */
 const mockSend = vi.hoisted(() =>
@@ -98,8 +97,6 @@ describe("staging delivery auth middleware", () => {
         sourceFolderPath: "notes",
         pollingIntervalMinutes: 5,
         enabled: true,
-        active: true,
-        initialSyncEnabled: true,
         createdAt: "2026-09-01T00:00:00.000Z",
         updatedAt: "2026-09-01T00:00:00.000Z",
       },
@@ -111,9 +108,8 @@ describe("staging delivery auth middleware", () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ files: [], nextToken: null });
-    const read = z
-      .object({ input: z.object({ Key: z.object({ userId: z.string(), profileId: z.string() }) }) })
-      .parse(mockSend.mock.calls[0]?.[0]);
-    expect(read.input.Key).toEqual({ userId: "user-123", profileId: "p1" });
+    expect(mockSend.mock.calls[0]?.[0]).toMatchObject({
+      input: { Key: { userId: "user-123", profileId: "p1" } },
+    });
   });
 });
